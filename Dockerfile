@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends nginx && rm -rf
 RUN useradd --system --uid 10001 --create-home node \
     && mkdir -p /data /run/nginx /var/lib/nginx /var/log/nginx \
     && chown -R node:node /data /run/nginx /var/lib/nginx /var/log/nginx
-COPY --from=builder /app/target/release/blockchain-node /usr/local/bin/blockchain-node
+COPY --from=builder /app/target/release/weyachain-node /usr/local/bin/weyachain-node
 COPY --from=builder /app/genesis.json /app/genesis.json
 COPY web /usr/share/nginx/html
 RUN chown -R node:node /usr/share/nginx/html
@@ -23,4 +23,4 @@ ENV RPC_BIND=127.0.0.1:8081
 VOLUME ["/data"]
 USER node
 EXPOSE 80 8080
-CMD ["/bin/sh", "-c", "nginx -g 'daemon off;' & exec /usr/local/bin/blockchain-node node"]
+CMD ["/bin/sh", "-c", "nginx -g 'daemon off;' & exec /usr/local/bin/weyachain-node node"]

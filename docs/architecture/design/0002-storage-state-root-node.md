@@ -17,7 +17,7 @@
 | Queries | `height_of`, `blocks_by_hash`, `cumulative_work_at` linearly scan the block vector; `immature_balance` and maturity logic read the last `coinbase_maturity` blocks. | No indexes. No lookup by transaction hash or address (explorer blindly trusts the API, Phase 4). |
 | State commitment | Header contains only `merkle_root` (transactions). | A light client cannot prove balances; fast sync from a snapshot cannot be verified. |
 | Sidecar files | `<data>.pending.json` (pool, atomic), `<data>.nodekey`, `<data>.peers.json`. | No issue; locations are consolidated in §10. |
-| Process | Single container: nginx (static web + proxy) and one `blockchain-node serve` process (P2P + HTTP API + `/mine` + `/mining-job`). State is behind one `Mutex<NodeState>`. | Public API, mining, and consensus run in the same process and share the same lock. |
+| Process | Single container: nginx (static web + proxy) and one `weyachain-node serve` process (P2P + HTTP API + `/mine` + `/mining-job`). State is behind one `Mutex<NodeState>`. | Public API, mining, and consensus run in the same process and share the same lock. |
 | Configuration | Environment only: `CHAIN_DATA`, `GENESIS_CONFIG`, `CHECKPOINTS`, `PEER_*`, `ALLOW_REMOTE_API`, `MINER_ADDRESS`, `DEV_FAUCET_SEED`. No network concept; `chain_id` comes from `genesis.json` (`browser-first-local-devnet-v2`). | No mainnet/testnet/devnet separation or protection against starting with the wrong genesis. |
 
 Positive aspect: Hello already carries `chain_id`, `protocol_version`, and `genesis_hash`, and drops the connection on mismatch; the P2P side of network separation is ready.
@@ -199,7 +199,7 @@ Current: nginx and one node process (P2P, HTTP API, `/mine`, `/mining-job`, pool
 
 ```mermaid
 flowchart LR
-  subgraph core[blockchain-node core]
+  subgraph core[weyachain-node core]
     P2P[P2P] --- CS[ChainService]
     CS --- DB[(redb)]
     RPC[Yerel RPC: loopback / unix soket]
@@ -220,7 +220,7 @@ flowchart LR
 
 Kararlar:
 - Only the core process opens the database. redb's single-process lock enforces this, but the decision is sound independent of KV choice: one writer, one consensus view.
-- Initially, use one binary with subcommands: `blockchain-node node | gateway | miner`. One image, separate compose services. Split into separate crates/binaries later if needed.
+- Initially, use one binary with subcommands: `weyachain-node node | gateway | miner`. One image, separate compose services. Split into separate crates/binaries later if needed.
 - Inside the core, replace the single `Mutex<NodeState>` with writes from one `ChainService` thread (queued through a channel) and reads through redb read transactions + header cache. API reads do not wait for block acceptance.
 - Keep nginx for static web; in production, use a TLS terminator in front of or instead of the gateway (Phase 7).
 
@@ -280,7 +280,7 @@ Data directory layout: `chain.redb`, `nodekey`, `peers.json` under `<data_dir>/<
 - `meta.schema_version` (u32). Schema v1 = §4 of this note.
 - At startup:
   - DB version > version known to the binary: refuse to start ("this data was written by a newer version"). No downgrade.
-  - DB version < version known to the binary: refuse to start and require `blockchain-node db migrate`. No automatic migration (so operators can back up first). A `--auto-migrate` flag may be available for devnet.
+  - DB version < version known to the binary: refuse to start and require `weyachain-node db migrate`. No automatic migration (so operators can back up first). A `--auto-migrate` flag may be available for devnet.
 - Migration steps are sequential functions (v1→v2, v2→v3, ...). Small migrations use one write transaction; large ones (e.g. converting all bodies to binary) can proceed in batches and resume from `meta.migration_progress`.
 - Commands: `db migrate`, `db info` (schema, network, tip, mode, size), `db reindex` (rebuild indexes from bodies), `db replay` (= `--replay`), `db prune` (immediate cleanup for the selected mode), `db backup <target>` (consistent copy of the redb file while the node is stopped).
 - A consensus upgrade (hard fork) is not a schema migration: rules change through the activation-height design in `docs/PROTOCOL.md`; storage format is versioned separately if needed.

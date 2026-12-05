@@ -118,7 +118,7 @@ async function backupWallet() {
   const keyMaterial = await crypto.subtle.importKey('raw', utf8.encode(password), 'PBKDF2', false, ['deriveKey']);
   const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 310000, hash: 'SHA-256' }, keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
   const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, state.wallet.privateKey);
-  const payload = { format: 'blockspace-wallet-backup-v1', address: state.wallet.address, public_key: hex(state.wallet.publicKey), salt: hex(salt), iv: hex(iv), ciphertext: hex(ciphertext) };
+  const payload = { format: 'weyachain-wallet-backup-v1', address: state.wallet.address, public_key: hex(state.wallet.publicKey), salt: hex(salt), iv: hex(iv), ciphertext: hex(ciphertext) };
   const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })); link.download = `blockspace-${state.wallet.address.slice(0, 12)}.json`; link.click(); URL.revokeObjectURL(link.href);
   $('#wallet-status').textContent = 'Encrypted wallet backup downloaded. Store the password and file separately.';
 }
@@ -128,7 +128,7 @@ async function importWallet(event) {
   const form = event.currentTarget; if (!form.reportValidity()) return;
   try {
     const file = $('#backup-file').files[0]; if (file.size > 16_384) throw new Error('Backup file is larger than expected.');
-    const payload = JSON.parse(await file.text()); if (payload.format !== 'blockspace-wallet-backup-v1') throw new Error('Unsupported backup format.');
+    const payload = JSON.parse(await file.text()); if (!['weyachain-wallet-backup-v1', 'blockspace-wallet-backup-v1'].includes(payload.format)) throw new Error('Unsupported backup format.');
     const keyMaterial = await crypto.subtle.importKey('raw', utf8.encode($('#backup-password').value), 'PBKDF2', false, ['deriveKey']);
     const salt = fromHex(payload.salt); const iv = fromHex(payload.iv);
     const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 310000, hash: 'SHA-256' }, keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);

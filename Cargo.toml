@@ -1,5 +1,5 @@
 [package]
-name = "blockchain-core"
+name = "weyachain"
 version = "0.1.0"
 edition = "2024"
 description = "A proof-of-work blockchain with a browser wallet, explorer and miner"
@@ -22,7 +22,7 @@ redb = "5.0.1"
 snow = "0.9"
 
 [[bin]]
-name = "blockchain-node"
+name = "weyachain-node"
 path = "src/main.rs"
 
 [dev-dependencies]

@@ -3,9 +3,9 @@
 //! data; the node validates everything it sends.
 
 use crate::httpc;
-use blockchain_core::Transaction;
-use blockchain_core::block::{BlockHeader, MiningError, mine_block_with};
 use std::time::Duration;
+use weyachain::Transaction;
+use weyachain::block::{BlockHeader, MiningError, mine_block_with};
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -160,10 +160,10 @@ pub fn run(args: &[String]) -> R<()> {
 mod tests {
     use super::*;
     use crate::{NodeState, handle_http};
-    use blockchain_core::Chain;
-    use blockchain_core::chain::{ChainParams, CoinMetadata, genesis_block};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
+    use weyachain::Chain;
+    use weyachain::chain::{ChainParams, CoinMetadata, genesis_block};
 
     fn node(difficulty: u32) -> (String, Arc<Mutex<NodeState>>) {
         let params = ChainParams {

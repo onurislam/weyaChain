@@ -1,5 +1,5 @@
 {
-  "name": "blockspace-local-devnet-web",
+  "name": "weyachain-web",
   "private": true,
   "description": "Browser client tests for WeyaChain",
   "license": "AGPL-3.0-only",

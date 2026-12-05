@@ -5,12 +5,12 @@
 //! Noise static public key inside the handshake payload, so the peer ID (the Ed25519 public
 //! key) cannot be spoofed and a connection cannot be hijacked or replayed.
 
-use blockchain_core::Keypair;
 use snow::{Builder, TransportState};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Mutex;
 use std::time::Duration;
+use weyachain::Keypair;
 
 pub type PeerId = [u8; 32];
 
@@ -73,7 +73,7 @@ fn verify_identity(payload: &[u8], remote_noise_static: &[u8]) -> std::io::Resul
     signature.copy_from_slice(&payload[32..]);
     let mut message = IDENTITY_DOMAIN.to_vec();
     message.extend_from_slice(remote_noise_static);
-    if !blockchain_core::crypto::verify(&pubkey, &message, &signature) {
+    if !weyachain::crypto::verify(&pubkey, &message, &signature) {
         return Err(invalid("peer identity signature is invalid"));
     }
     Ok(pubkey)

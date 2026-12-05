@@ -1,6 +1,6 @@
 # Project and coin names: candidates and collision checks
 
-Status: **Proposed, not decided.** No names have been changed in code (currently `blockchain-core`, coin "Browser Coin"/BRC). Checks were performed on 2026-12-04.
+Status: **Project name decided: WeyaChain** (the repository, crate `weyachain`, binary `weyachain-node`). The coin name and ticker are still open; the chain ID prefix `brc` and the `BLOCKCHAIN-CORE-*` domain-separation tags are kept as-is until the genesis is regenerated. The candidate checks below were performed on 2026-12-04.
 
 ## How the checks were performed
 - **crates.io / npm:** Registry APIs were queried directly (HTTP 404 = available, 200 = taken).

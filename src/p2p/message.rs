@@ -1,7 +1,7 @@
 //! Peer-to-peer wire messages (JSON inside the encrypted transport).
 
-use blockchain_core::{Block, Transaction, block::BlockHeader};
 use serde::{Deserialize, Serialize};
+use weyachain::{Block, Transaction, block::BlockHeader};
 
 /// Bumped on any incompatible change to the messages or their meaning.
 pub const P2P_VERSION: u32 = 2;

@@ -41,7 +41,7 @@ async function waitUp() {
     console.log(`round ${round}: mined ${mined} before the kill; acknowledged>=${acknowledged}, restarted at ${after.height}`);
     acknowledged = after.height;
   }
-  const out = docker('exec', '-T', 'node', '/usr/local/bin/blockchain-node', 'validate', '/data/chain.json');
+  const out = docker('exec', '-T', 'node', '/usr/local/bin/weyachain-node', 'validate', '/data/chain.json');
   if (!out.includes('Valid chain')) throw new Error(`full replay failed: ${out}`);
   console.log(`PASS: ${ROUNDS} kill -9 rounds without losing an acknowledged block; full replay of the final database is valid`);
 })().catch((e) => { console.error(e); process.exitCode = 1; });

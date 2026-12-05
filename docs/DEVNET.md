@@ -71,7 +71,7 @@ Restart a peer without deleting its volume; it must synchronise (headers-first) 
 
 ```sh
 docker compose restart node-peer-2
-docker compose exec -T node-peer-2 /usr/local/bin/blockchain-node status /data/chain.json
+docker compose exec -T node-peer-2 /usr/local/bin/weyachain-node status /data/chain.json
 ```
 
 The P2P listener is exposed on `127.0.0.1:19090`. Raw TCP/JSON frames are no longer accepted there; the port speaks encrypted Noise.
@@ -88,7 +88,7 @@ Note: block timestamps may run at most 120 s ahead of the clock, so the script m
 
 ## Process split (gateway and miner)
 
-`blockchain-node node` is the core (chain, P2P, RPC). `gateway` is the public entry that forwards a fixed route whitelist to the node, rate-limits per client and never exposes `/mine` or `/peers`. `miner` talks RPC only.
+`weyachain-node node` is the core (chain, P2P, RPC). `gateway` is the public entry that forwards a fixed route whitelist to the node, rate-limits per client and never exposes `/mine` or `/peers`. `miner` talks RPC only.
 
 ```sh
 docker compose --profile split up -d node gateway   # gateway on 127.0.0.1:8084
@@ -97,7 +97,7 @@ node scripts/live-split-smoke.cjs                   # whitelist, 404s, 429 flood
 
 ## Configuration, networks, pruning
 
-Settings come from CLI flags, then environment, then a JSON file (`--config` / `CONFIG_FILE`; sections `p2p`, `rpc`, `storage`, `mining`). `NETWORK=devnet|testnet|mainnet` selects ports, genesis and chain ID; testnet and mainnet genesis are embedded and hash-pinned. `PRUNING=archive|full|pruned` with `KEEP_BLOCKS`. Database tools: `blockchain-node db info|verify|prune|migrate|import-json --from chain.json|backup --to PATH` (`--data PATH`; `prune`, `migrate`, `import-json` need the node stopped).
+Settings come from CLI flags, then environment, then a JSON file (`--config` / `CONFIG_FILE`; sections `p2p`, `rpc`, `storage`, `mining`). `NETWORK=devnet|testnet|mainnet` selects ports, genesis and chain ID; testnet and mainnet genesis are embedded and hash-pinned. `PRUNING=archive|full|pruned` with `KEEP_BLOCKS`. Database tools: `weyachain-node db info|verify|prune|migrate|import-json --from chain.json|backup --to PATH` (`--data PATH`; `prune`, `migrate`, `import-json` need the node stopped).
 
 ## Stop
 

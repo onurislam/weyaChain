@@ -22,9 +22,6 @@
 //! updated incrementally with every save). `VerifyMode::Replay` additionally replays every
 //! block from genesis and compares the resulting state with the stored one.
 
-use blockchain_core::block::BlockHeader;
-use blockchain_core::chain::ChainParams;
-use blockchain_core::{Address, Block, Chain, CoinMetadata, Transaction, sha256};
 use redb::{
     Builder, ConcurrencyMode, Database, ReadableDatabase, ReadableTable, ReadableTableMetadata,
     TableDefinition,
@@ -33,6 +30,9 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use weyachain::block::BlockHeader;
+use weyachain::chain::ChainParams;
+use weyachain::{Address, Block, Chain, CoinMetadata, Transaction, sha256};
 
 pub type R<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1013,8 +1013,8 @@ pub fn shared(chain_path: &Path) -> R<Arc<Store>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blockchain_core::Keypair;
-    use blockchain_core::chain::genesis_block;
+    use weyachain::Keypair;
+    use weyachain::chain::genesis_block;
 
     const PARAMS: ChainParams = ChainParams {
         block_reward: 50,
@@ -1405,7 +1405,7 @@ mod tests {
         );
         assert!(matches!(
             loaded.rewound(20),
-            Err(blockchain_core::ChainError::PrunedBlock)
+            Err(weyachain::ChainError::PrunedBlock)
         ));
     }
 

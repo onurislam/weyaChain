@@ -7,8 +7,6 @@ pub mod message;
 pub mod transport;
 
 use crate::{MAX_PENDING_TRANSACTIONS, NodeState};
-use blockchain_core::block::BlockHeader;
-use blockchain_core::{Block, Chain, Keypair, Transaction};
 use message::*;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -17,6 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use transport::{PeerId, SecureConn};
+use weyachain::block::BlockHeader;
+use weyachain::{Block, Chain, Keypair, Transaction};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -1120,9 +1120,9 @@ impl Session {
                     .broadcast(&Message::NewTx { tx }, Some(self.peer.id));
                 Ok(())
             }
-            Err(blockchain_core::ChainError::InvalidSignature)
-            | Err(blockchain_core::ChainError::WrongChainId)
-            | Err(blockchain_core::ChainError::UnexpectedTransactionKind) => {
+            Err(weyachain::ChainError::InvalidSignature)
+            | Err(weyachain::ChainError::WrongChainId)
+            | Err(weyachain::ChainError::UnexpectedTransactionKind) => {
                 Err(fault(20, "invalid transaction relayed"))
             }
             // stale nonce, funds or fee races are normal between honest nodes
@@ -1134,7 +1134,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blockchain_core::chain::{ChainParams, CoinMetadata, genesis_block};
+    use weyachain::chain::{ChainParams, CoinMetadata, genesis_block};
 
     const PARAMS: ChainParams = ChainParams {
         block_reward: 50,

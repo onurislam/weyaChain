@@ -118,7 +118,7 @@ function mine(header) {
   while (Date.now() < deadline) {
     peerResults.length = 0;
     for (const container of ['node-peer', 'node-peer-2']) {
-      const output = execFileSync('docker', ['compose', 'exec', '-T', container, '/usr/local/bin/blockchain-node', 'status', '/data/chain.json'], { encoding: 'utf8' });
+      const output = execFileSync('docker', ['compose', 'exec', '-T', container, '/usr/local/bin/weyachain-node', 'status', '/data/chain.json'], { encoding: 'utf8' });
       const height = Number(output.match(/Height: (\d+)/)?.[1]);
       const tip = output.match(/Tip hash: ([0-9a-f]+)/)?.[1];
       peerResults.push({ container, height, tip });

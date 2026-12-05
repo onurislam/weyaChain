@@ -8,10 +8,10 @@
 //! refused there, so two operators on "testnet" can never end up on different chains by accident.
 
 use crate::store::{Pruning, VerifyMode};
-use blockchain_core::chain::GenesisConfig;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use weyachain::chain::GenesisConfig;
 
 pub type R<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -362,7 +362,7 @@ pub fn genesis_for(config: &NodeConfig) -> R<GenesisConfig> {
 }
 
 /// Builds the network's genesis chain and checks the network rules (chain ID format, pinned hash).
-pub fn build_genesis_chain(config: &NodeConfig) -> R<blockchain_core::Chain> {
+pub fn build_genesis_chain(config: &NodeConfig) -> R<weyachain::Chain> {
     let genesis = genesis_for(config)?;
     if !valid_chain_id(config.network, &genesis.chain_id) {
         return Err(format!(
@@ -379,7 +379,7 @@ pub fn build_genesis_chain(config: &NodeConfig) -> R<blockchain_core::Chain> {
 }
 
 /// For testnet/mainnet the genesis block hash must equal the one pinned in this binary.
-pub fn check_pinned_genesis(network: Network, chain: &blockchain_core::Chain) -> R<()> {
+pub fn check_pinned_genesis(network: Network, chain: &weyachain::Chain) -> R<()> {
     if let Some((_, pinned)) = network.embedded_genesis() {
         let actual = hex::encode(chain.blocks[0].header.hash());
         if actual != pinned {

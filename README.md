@@ -37,20 +37,20 @@ Requires Rust 1.90 or newer.
 
 ```sh
 cargo build --release
-./target/release/blockchain-node help
+./target/release/weyachain-node help
 ```
 
 ```sh
 # create a devnet chain and run a node (RPC on 127.0.0.1:8081)
-./target/release/blockchain-node init --data ./data/chain.json
-./target/release/blockchain-node node --data ./data/chain.json
+./target/release/weyachain-node init --data ./data/chain.json
+./target/release/weyachain-node node --data ./data/chain.json
 
 # mine a block offline, then inspect the chain
-./target/release/blockchain-node mine --to <64-hex-address> --data ./data/chain.json
-./target/release/blockchain-node status --data ./data/chain.json
+./target/release/weyachain-node mine --to <64-hex-address> --data ./data/chain.json
+./target/release/weyachain-node status --data ./data/chain.json
 
 # database tools
-./target/release/blockchain-node db info --data ./data/chain.json
+./target/release/weyachain-node db info --data ./data/chain.json
 ```
 
 Configuration comes from command-line flags, then environment variables, then a JSON file (`--config`). `NETWORK=devnet|testnet|mainnet` selects the genesis and default ports. Details are in [docs/DEVNET.md](docs/DEVNET.md).

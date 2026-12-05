@@ -1,10 +1,10 @@
-//! `blockchain-node db <subcommand>`: inspecting, verifying, converting and pruning the chain
+//! `weyachain-node db <subcommand>`: inspecting, verifying, converting and pruning the chain
 //! database. All of them work on the files only; `info`, `verify` and `backup` also work while
 //! a node is running, `prune`, `migrate` and `import-json` need the node stopped.
 
 use crate::store::{self, Pruning, R, Store, StoreOptions, VerifyMode};
-use blockchain_core::Chain;
 use std::path::{Path, PathBuf};
+use weyachain::Chain;
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.windows(2)
@@ -134,8 +134,8 @@ pub fn import_json(from: &Path, to: &Path) -> R<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blockchain_core::chain::{ChainParams, CoinMetadata, genesis_block};
-    use blockchain_core::{Keypair, Transaction};
+    use weyachain::chain::{ChainParams, CoinMetadata, genesis_block};
+    use weyachain::{Keypair, Transaction};
 
     const PARAMS: ChainParams = ChainParams {
         block_reward: 50,

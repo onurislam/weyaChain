@@ -1,8 +1,8 @@
 services:
   node:
     build: .
-    image: blockchain-node:local
-    container_name: blockchain-node
+    image: weyachain-node:local
+    container_name: weyachain-node
     environment:
       CHAIN_DATA: /data/chain.json
       DEV_FAUCET_SEED: local-test-seed-v1
@@ -23,8 +23,8 @@ services:
           - primary-peer
   node-peer:
     build: .
-    image: blockchain-node:local
-    container_name: blockchain-node-peer
+    image: weyachain-node:local
+    container_name: weyachain-node-peer
     ports:
       - "127.0.0.1:8082:80"
     environment:
@@ -38,8 +38,8 @@ services:
     networks:
       - default
   node-peer-2:
-    image: blockchain-node:local
-    container_name: blockchain-node-peer-2
+    image: weyachain-node:local
+    container_name: weyachain-node-peer-2
     ports:
       - "127.0.0.1:8083:80"
     environment:
@@ -55,10 +55,10 @@ services:
   # Process split (docker compose --profile split up): the gateway is the only public entry,
   # it forwards a whitelist of routes to the node over RPC and rate-limits clients.
   gateway:
-    image: blockchain-node:local
+    image: weyachain-node:local
     profiles: ["split"]
-    container_name: blockchain-gateway
-    entrypoint: ["/usr/local/bin/blockchain-node"]
+    container_name: weyachain-gateway
+    entrypoint: ["/usr/local/bin/weyachain-node"]
     command: ["gateway"]
     environment:
       GATEWAY_BIND: 0.0.0.0:8080
@@ -72,10 +72,10 @@ services:
       - node
   # docker compose --profile mining up miner: a standalone miner that only talks RPC.
   miner:
-    image: blockchain-node:local
+    image: weyachain-node:local
     profiles: ["mining"]
-    container_name: blockchain-miner
-    entrypoint: ["/usr/local/bin/blockchain-node"]
+    container_name: weyachain-miner
+    entrypoint: ["/usr/local/bin/weyachain-node"]
     command: ["miner"]
     environment:
       NODE_RPC: node:8081

@@ -1,12 +1,12 @@
-use blockchain_core::block::{BlockHeader, current_timestamp, mine_block};
-use blockchain_core::chain::ChainError;
-use blockchain_core::{Address, Chain, Keypair, Transaction, TransferTx};
 use std::collections::HashMap;
 use std::env;
 #[cfg(unix)]
 use std::fs::File;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use weyachain::block::{BlockHeader, current_timestamp, mine_block};
+use weyachain::chain::ChainError;
+use weyachain::{Address, Chain, Keypair, Transaction, TransferTx};
 mod config;
 mod dbcmd;
 mod gateway;
@@ -52,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "gateway" => gateway::run(&rest)?,
         "miner" => miner::run(&rest)?,
         other => {
-            return Err(format!("unknown command '{other}'; run 'blockchain-node help'").into());
+            return Err(format!("unknown command '{other}'; run 'weyachain-node help'").into());
         }
     }
     Ok(())
@@ -98,7 +98,7 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     );
     // Optional trusted pins: a JSON file of [{"height": N, "hash": "<64 hex>"}, ...].
     if let Some(checkpoint_file) = cfg.checkpoints_file.as_ref() {
-        let checkpoints: Vec<blockchain_core::chain::Checkpoint> =
+        let checkpoints: Vec<weyachain::chain::Checkpoint> =
             serde_json::from_slice(&fs::read(checkpoint_file)?)?;
         println!(
             "Loaded {} checkpoint(s) from {}",
@@ -347,7 +347,7 @@ fn handle_http(
             )
         }
         ("POST", "/blocks") => {
-            let block: Result<blockchain_core::Block, _> = serde_json::from_slice(body);
+            let block: Result<weyachain::Block, _> = serde_json::from_slice(body);
             match block {
                 Err(error) => json_response(
                     400,
@@ -789,7 +789,7 @@ fn make_block(
     chain: &Chain,
     miner: Address,
     transactions: Vec<Transaction>,
-) -> Result<blockchain_core::Block, String> {
+) -> Result<weyachain::Block, String> {
     let template = make_block_template(chain, miner, transactions)?;
     mine_block(template.header, template.transactions).map_err(|error| error.to_string())
 }
@@ -798,7 +798,7 @@ fn make_block_template(
     chain: &Chain,
     miner: Address,
     transactions: Vec<Transaction>,
-) -> Result<blockchain_core::Block, String> {
+) -> Result<weyachain::Block, String> {
     let tip = chain.tip().map_err(|e| e.to_string())?;
     let timestamp = current_timestamp().map_err(|e| e.to_string())?.max(
         tip.header
@@ -831,7 +831,7 @@ fn make_block_template(
             .ok_or("reward overflow")?,
     )];
     block_transactions.extend(transactions);
-    let mut block = blockchain_core::Block {
+    let mut block = weyachain::Block {
         header: BlockHeader {
             index,
             prev_hash: tip.header.hash(),
@@ -855,7 +855,7 @@ fn state_proof_json(chain: &Chain, address: &Address) -> serde_json::Value {
     let account = proof
         .leaf
         .filter(|(key, _)| key == address)
-        .map(|(_, value)| blockchain_core::state::decode_value(&value));
+        .map(|(_, value)| weyachain::state::decode_value(&value));
     let tip = chain.tip().expect("a chain always has a genesis block");
     serde_json::json!({
         "address": hex::encode(address),
@@ -1191,7 +1191,7 @@ fn parse_seed(value: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
 
 fn print_help() {
     println!(
-        "WeyaChain node (blockchain-node)\n\
+        "WeyaChain node (weyachain-node)\n\
 \n\
 Commands:\n\
   node | serve   run the node (chain, P2P, RPC)\n\
@@ -1213,12 +1213,12 @@ Settings may also come from environment variables or a JSON config file; see doc
 #[cfg(test)]
 mod api_tests {
     use super::*;
-    use blockchain_core::chain::{CoinMetadata, genesis_block as make_genesis};
+    use weyachain::chain::{CoinMetadata, genesis_block as make_genesis};
 
     fn new_chain(
         chain_id: String,
         protocol_version: u32,
-        genesis: blockchain_core::Block,
+        genesis: weyachain::Block,
     ) -> Result<Chain, ChainError> {
         Chain::new_with_coin(
             chain_id,
@@ -1229,7 +1229,7 @@ mod api_tests {
         )
     }
 
-    const TEST_PARAMS: blockchain_core::chain::ChainParams = blockchain_core::chain::ChainParams {
+    const TEST_PARAMS: weyachain::chain::ChainParams = weyachain::chain::ChainParams {
         block_reward: 50,
         min_fee: 0,
         coinbase_maturity: 1,
@@ -1249,8 +1249,8 @@ mod api_tests {
 
     fn genesis_block(
         difficulty: u32,
-        allocations: Vec<(blockchain_core::Address, u64)>,
-    ) -> Result<blockchain_core::Block, ChainError> {
+        allocations: Vec<(weyachain::Address, u64)>,
+    ) -> Result<weyachain::Block, ChainError> {
         make_genesis(difficulty, allocations, &test_coin(), TEST_PARAMS)
     }
 
@@ -1333,7 +1333,7 @@ mod api_tests {
     }
 
     fn fee_state(funds: &[(Address, u64)], min_fee: u64) -> NodeState {
-        let params = blockchain_core::chain::ChainParams {
+        let params = weyachain::chain::ChainParams {
             min_fee,
             ..TEST_PARAMS
         };
@@ -1402,7 +1402,7 @@ mod api_tests {
     }
 
     fn deep_fork_pair(max_reorg_depth: u64) -> (Chain, Chain) {
-        let params = blockchain_core::chain::ChainParams {
+        let params = weyachain::chain::ChainParams {
             max_reorg_depth,
             ..TEST_PARAMS
         };
@@ -1448,7 +1448,7 @@ mod api_tests {
     #[test]
     fn install_candidate_refuses_a_chain_that_contradicts_a_checkpoint() {
         let (mut local, remote) = deep_fork_pair(0);
-        let pin = blockchain_core::chain::Checkpoint {
+        let pin = weyachain::chain::Checkpoint {
             height: 1,
             hash: local.blocks[1].header.hash(),
         };
@@ -1554,7 +1554,7 @@ mod api_tests {
 
     #[test]
     fn state_proof_endpoint_payload_verifies_for_present_and_absent_accounts() {
-        use blockchain_core::state::StateProof;
+        use weyachain::state::StateProof;
         let (_, chain) = deep_fork_pair(0);
         let root = chain.tip().unwrap().header.state_root;
         let parse = |value: &serde_json::Value| -> [u8; 32] {
