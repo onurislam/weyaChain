@@ -1,0 +1,10 @@
+target
+.git
+.idea
+.vscode
+.private
+node_modules
+data
+*.db
+*.nodekey
+.env

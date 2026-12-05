@@ -1,0 +1,89 @@
+services:
+  node:
+    build: .
+    image: blockchain-node:local
+    container_name: blockchain-node
+    environment:
+      CHAIN_DATA: /data/chain.json
+      DEV_FAUCET_SEED: local-test-seed-v1
+      ALLOW_REMOTE_API: "1"
+      # reachable by the gateway and miner containers (not published to the host)
+      RPC_BIND: 0.0.0.0:8081
+      PEER_BIND: 0.0.0.0:9090
+      PEER_ADVERTISE: primary-peer:9090
+      PEER_SEEDS: node-peer:9090,node-peer-2:9090
+    ports:
+      - "127.0.0.1:8080:80"
+      - "127.0.0.1:19090:9090"
+    volumes:
+      - blockchain-data-v3:/data
+    networks:
+      default:
+        aliases:
+          - primary-peer
+  node-peer:
+    build: .
+    image: blockchain-node:local
+    container_name: blockchain-node-peer
+    ports:
+      - "127.0.0.1:8082:80"
+    environment:
+      CHAIN_DATA: /data/chain.json
+      ALLOW_REMOTE_API: "1"
+      PEER_BIND: 0.0.0.0:9090
+      PEER_ADVERTISE: node-peer:9090
+      PEER_SEEDS: primary-peer:9090
+    volumes:
+      - blockchain-peer-data-v2:/data
+    networks:
+      - default
+  node-peer-2:
+    image: blockchain-node:local
+    container_name: blockchain-node-peer-2
+    ports:
+      - "127.0.0.1:8083:80"
+    environment:
+      CHAIN_DATA: /data/chain.json
+      ALLOW_REMOTE_API: "1"
+      PEER_BIND: 0.0.0.0:9090
+      PEER_ADVERTISE: node-peer-2:9090
+      PEER_SEEDS: primary-peer:9090
+    volumes:
+      - blockchain-peer-data-v3:/data
+    networks:
+      - default
+  # Process split (docker compose --profile split up): the gateway is the only public entry,
+  # it forwards a whitelist of routes to the node over RPC and rate-limits clients.
+  gateway:
+    image: blockchain-node:local
+    profiles: ["split"]
+    container_name: blockchain-gateway
+    entrypoint: ["/usr/local/bin/blockchain-node"]
+    command: ["gateway"]
+    environment:
+      GATEWAY_BIND: 0.0.0.0:8080
+      UPSTREAM: node:8081
+      GATEWAY_ALLOW_MINING: "1"
+      GATEWAY_RATE: "20"
+      GATEWAY_BURST: "60"
+    ports:
+      - "127.0.0.1:8084:8080"
+    depends_on:
+      - node
+  # docker compose --profile mining up miner: a standalone miner that only talks RPC.
+  miner:
+    image: blockchain-node:local
+    profiles: ["mining"]
+    container_name: blockchain-miner
+    entrypoint: ["/usr/local/bin/blockchain-node"]
+    command: ["miner"]
+    environment:
+      NODE_RPC: node:8081
+      MINER_ADDRESS: ${MINER_ADDRESS:-abababababababababababababababababababababababababababababababab}
+    depends_on:
+      - node
+
+volumes:
+  blockchain-data-v3:
+  blockchain-peer-data-v2:
+  blockchain-peer-data-v3:

@@ -1,0 +1,54 @@
+# build output
+/target
+/pkg
+node_modules/
+
+# local node data (chain databases, node keys, peer books, pending pools)
+/data/
+*.db
+*.nodekey
+*.pending.json
+peers.json
+chain.json
+
+# secrets and local configuration
+.env
+.env.*
+*.pem
+*.key
+config.local.json
+
+# private working notes (not part of the published project)
+/.private/
+
+# editors, OS, tooling
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+
+# Rust
+**/*.rs.bk
+*.pdb
+Cargo.toml.orig
+
+# Node tooling
+npm-debug.log*
+yarn-error.log*
+.npm/
+coverage/
+
+# Docker overrides and local compose files
+compose.override.yaml
+docker-compose.override.yml
+
+# Backups and scratch files
+*.bak
+*.orig
+*.rej
+*.swp
+*~
+scratch/
+tmp/

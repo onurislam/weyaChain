@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="description" content="Local devnet explorer, wallet and opt-in browser miner">
+  <title>Blockspace — Devnet Explorer</title>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+  <header class="topbar">
+    <a class="brand" href="#top" aria-label="Blockspace home"><span class="brand-mark" aria-hidden="true">B</span><span>BLOCKSPACE<span class="brand-sub">DEVNET EXPLORER</span></span></a>
+  <nav aria-label="Main navigation"><a href="#overview">Network</a><a href="/">Explorer</a><a href="/wallet.html">Wallet</a><a href="/mining.html">Mining</a></nav>
+    <div class="connection"><span class="pulse" aria-hidden="true"></span><span id="connection-label">Connecting</span><button id="refresh-button" class="icon-button" type="button" aria-label="Refresh network data">↻</button></div>
+  </header>
+  <main id="main">
+    <section class="hero" id="top">
+      <div><p class="eyebrow">BROWSER-FIRST · LOCAL DEVNET</p><h1>Explore the <span>chain.</span></h1><p class="hero-copy">Monitor the network, verify transactions, and contribute computing power from your browser if you choose.</p></div>
+      <div class="hero-chip"><span class="chip-dot"></span><span>CONSENSUS <strong>PROOF OF WORK</strong></span></div>
+    </section>
+    <section class="stats-grid" id="overview" aria-label="Network overview">
+      <article class="stat-card"><span class="stat-label">CHAIN HEIGHT</span><strong id="height-value">—</strong><span class="stat-foot">latest confirmed block</span></article>
+      <article class="stat-card"><span class="stat-label">CHAIN ID</span><strong id="chain-value" class="stat-text">—</strong><span class="stat-foot">active network</span></article>
+      <article class="stat-card"><span class="stat-label">PENDING TX</span><strong id="pending-value">—</strong><span class="stat-foot">pending transactions</span></article>
+      <article class="stat-card"><span class="stat-label">NODE API</span><strong id="api-value" class="api-state">OFFLINE</strong><span id="tip-value" class="stat-foot mono">tip: —</span></article>
+    </section>
+    <div id="global-status" class="status-line" role="status" aria-live="polite">Waiting for node connection.</div>
+    <p id="verification-status" class="status-line">Explorer data has not been verified yet.</p>
+    <section class="panel explorer-panel" id="explorer">
+      <div class="section-head"><div><p class="eyebrow">NETWORK DATA</p><h2>Chain explorer</h2></div><form id="lookup-form" class="lookup-form"><label class="visually-hidden" for="lookup-address">Look up address balance</label><input id="lookup-address" name="address" inputmode="text" autocomplete="off" autocapitalize="none" spellcheck="false" minlength="64" maxlength="64" pattern="[0-9a-fA-F]{64}" placeholder="Look up address balance · 64 hex" required><button class="button button-quiet" type="submit">Search</button></form></div>
+      <div id="lookup-result" class="lookup-result" hidden></div>
+      <div class="table-wrap" tabindex="0" role="region" aria-labelledby="blocks-caption"><table><caption id="blocks-caption">Latest blocks</caption><thead><tr><th scope="col">HEIGHT</th><th scope="col">BLOCK HASH</th><th scope="col">TRANSACTIONS</th><th scope="col">DIFFICULTY</th><th scope="col">TIME</th></tr></thead><tbody id="blocks-body"><tr><td colspan="5" class="empty-cell">Waiting for data from node…</td></tr></tbody></table></div>
+    </section>
+    <footer><span>BLOCKSPACE LOCAL DEVNET · PROTOCOL V1</span><span>Prototype network — do not use real assets.</span></footer>
+  </main>
+</body>
+</html>

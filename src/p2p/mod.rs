@@ -1,0 +1,1385 @@
+//! Peer-to-peer networking: authenticated encrypted connections, headers-first sync,
+//! block/transaction gossip, peer exchange, scoring, bans and connection limits.
+//!
+//! Replaces the prototype's full-snapshot TCP/JSON sync (wire v1). See `docs/PROTOCOL.md`.
+
+pub mod message;
+pub mod transport;
+
+use crate::{MAX_PENDING_TRANSACTIONS, NodeState};
+use blockchain_core::block::BlockHeader;
+use blockchain_core::{Block, Chain, Keypair, Transaction};
+use message::*;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use transport::{PeerId, SecureConn};
+
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A peer whose score drops to this value is disconnected and its address banned.
+const BAN_SCORE: i32 = -100;
+const MAX_SYNC_HEADERS: usize = 100_000;
+const MAX_ADDRBOOK: usize = 1000;
+/// Messages per second a peer may sustain, and the burst it may send.
+const RATE_PER_SECOND: f64 = 100.0;
+const RATE_BURST: f64 = 200.0;
+const BYTES_PER_WINDOW: usize = 64 * 1024 * 1024;
+const BYTES_WINDOW: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug)]
+pub struct NetConfig {
+    pub listen: SocketAddr,
+    /// Address other nodes should dial (shared in `Hello`); `None` if not reachable inbound.
+    pub advertise: Option<String>,
+    /// `host:port` entries (DNS names allowed) dialed at startup and when peers are missing.
+    pub seeds: Vec<String>,
+    pub max_inbound: usize,
+    pub max_outbound: usize,
+    /// Inbound connections allowed from one /24 (IPv4) or /48 (IPv6) network.
+    pub max_per_subnet: usize,
+    pub ban_secs: u64,
+    pub dial_interval: Duration,
+    pub addrbook_path: Option<PathBuf>,
+}
+
+impl NetConfig {
+    pub fn new(listen: SocketAddr) -> Self {
+        NetConfig {
+            listen,
+            advertise: None,
+            seeds: Vec::new(),
+            max_inbound: 32,
+            max_outbound: 8,
+            max_per_subnet: 4,
+            ban_secs: 600,
+            dial_interval: Duration::from_secs(5),
+            addrbook_path: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PeerInfo {
+    height: u64,
+    tip: String,
+}
+
+pub struct Peer {
+    pub id: PeerId,
+    pub addr: SocketAddr,
+    pub inbound: bool,
+    dial_addr: Option<String>,
+    conn: Arc<SecureConn>,
+    info: Mutex<PeerInfo>,
+    score: AtomicI32,
+    connected: Instant,
+}
+
+pub struct Net {
+    cfg: NetConfig,
+    identity: Keypair,
+    pub id: PeerId,
+    state: Arc<Mutex<NodeState>>,
+    chain_path: PathBuf,
+    pub local_addr: SocketAddr,
+    peers: Mutex<HashMap<PeerId, Arc<Peer>>>,
+    /// IPs of inbound connections that are handshaking or registered.
+    inbound_slots: Mutex<Vec<IpAddr>>,
+    dialing: Mutex<HashSet<String>>,
+    failures: Mutex<HashMap<String, (u32, Instant)>>,
+    bans: Mutex<HashMap<IpAddr, Instant>>,
+    addrbook: Mutex<Vec<String>>,
+    shutdown: AtomicBool,
+}
+
+static NET: OnceLock<Arc<Net>> = OnceLock::new();
+
+/// Registers the process-wide network handle used by the HTTP API to announce new data.
+pub fn install_global(net: Arc<Net>) {
+    NET.set(net).ok();
+}
+
+/// Broadcasts on a separate thread so callers holding the node lock never wait on sockets.
+pub fn announce_block(block: &Block) {
+    if let Some(net) = NET.get() {
+        let net = Arc::clone(net);
+        let block = block.clone();
+        std::thread::spawn(move || net.broadcast(&Message::NewBlock { block }, None));
+    }
+}
+
+pub fn announce_tx(tx: &Transaction) {
+    if let Some(net) = NET.get() {
+        let net = Arc::clone(net);
+        let tx = tx.clone();
+        std::thread::spawn(move || net.broadcast(&Message::NewTx { tx }, None));
+    }
+}
+
+pub fn peer_summaries() -> serde_json::Value {
+    match NET.get() {
+        Some(net) => net.summaries(),
+        None => serde_json::json!({"node_id": null, "peers": []}),
+    }
+}
+
+fn subnet_of(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(v4) => v4.octets()[..3].to_vec(),
+        IpAddr::V6(v6) => v6.octets()[..6].to_vec(),
+    }
+}
+
+fn valid_addr_text(addr: &str) -> bool {
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'))
+}
+
+struct Fault {
+    penalty: i32,
+    reason: String,
+}
+
+fn fault(penalty: i32, reason: impl Into<String>) -> Fault {
+    Fault {
+        penalty,
+        reason: reason.into(),
+    }
+}
+
+impl Net {
+    pub fn start(
+        cfg: NetConfig,
+        identity: Keypair,
+        state: Arc<Mutex<NodeState>>,
+        chain_path: PathBuf,
+    ) -> std::io::Result<Arc<Net>> {
+        let listener = TcpListener::bind(cfg.listen)?;
+        let local_addr = listener.local_addr()?;
+        let addrbook = cfg
+            .addrbook_path
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+            .map(|list| {
+                list.into_iter()
+                    .filter(|a| valid_addr_text(a))
+                    .take(MAX_ADDRBOOK)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let net = Arc::new(Net {
+            id: identity.public(),
+            cfg,
+            identity,
+            state,
+            chain_path,
+            local_addr,
+            peers: Mutex::new(HashMap::new()),
+            inbound_slots: Mutex::new(Vec::new()),
+            dialing: Mutex::new(HashSet::new()),
+            failures: Mutex::new(HashMap::new()),
+            bans: Mutex::new(HashMap::new()),
+            addrbook: Mutex::new(addrbook),
+            shutdown: AtomicBool::new(false),
+        });
+        {
+            let net = Arc::clone(&net);
+            std::thread::spawn(move || net.accept_loop(listener));
+        }
+        {
+            let net = Arc::clone(&net);
+            std::thread::spawn(move || net.dial_loop());
+        }
+        Ok(net)
+    }
+
+    #[allow(dead_code)]
+    pub fn stop(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        // wake the accept loop
+        TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(200)).ok();
+        for peer in self.peers.lock().unwrap().values() {
+            peer.conn.shutdown();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn peer_count(&self) -> usize {
+        self.peers.lock().unwrap().len()
+    }
+
+    pub fn summaries(&self) -> serde_json::Value {
+        let peers: Vec<_> = self
+            .peers
+            .lock()
+            .unwrap()
+            .values()
+            .map(|peer| {
+                let info = peer.info.lock().unwrap();
+                serde_json::json!({
+                    "id": hex::encode(peer.id),
+                    "addr": peer.addr.to_string(),
+                    "inbound": peer.inbound,
+                    "height": info.height,
+                    "tip": info.tip,
+                    "score": peer.score.load(Ordering::Relaxed),
+                    "connected_secs": peer.connected.elapsed().as_secs(),
+                })
+            })
+            .collect();
+        serde_json::json!({"node_id": hex::encode(self.id), "peers": peers})
+    }
+
+    // ---- connection admission --------------------------------------------------------------
+
+    fn is_banned(&self, ip: IpAddr) -> bool {
+        let mut bans = self.bans.lock().unwrap();
+        match bans.get(&ip) {
+            Some(until) if *until > Instant::now() => true,
+            Some(_) => {
+                bans.remove(&ip);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn ban(&self, ip: IpAddr) {
+        self.bans
+            .lock()
+            .unwrap()
+            .insert(ip, Instant::now() + Duration::from_secs(self.cfg.ban_secs));
+    }
+
+    fn admit_inbound(&self, ip: IpAddr) -> bool {
+        let mut slots = self.inbound_slots.lock().unwrap();
+        if slots.len() >= self.cfg.max_inbound {
+            return false;
+        }
+        let subnet = subnet_of(ip);
+        if slots
+            .iter()
+            .filter(|other| subnet_of(**other) == subnet)
+            .count()
+            >= self.cfg.max_per_subnet
+        {
+            return false;
+        }
+        slots.push(ip);
+        true
+    }
+
+    fn release_inbound(&self, ip: IpAddr) {
+        let mut slots = self.inbound_slots.lock().unwrap();
+        if let Some(position) = slots.iter().position(|other| *other == ip) {
+            slots.remove(position);
+        }
+    }
+
+    fn accept_loop(self: Arc<Self>, listener: TcpListener) {
+        for stream in listener.incoming() {
+            if self.shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(stream) = stream else { continue };
+            let Ok(remote) = stream.peer_addr() else {
+                continue;
+            };
+            if self.is_banned(remote.ip()) || !self.admit_inbound(remote.ip()) {
+                continue; // dropped: banned, or over the inbound / per-subnet limit
+            }
+            let net = Arc::clone(&self);
+            std::thread::spawn(move || {
+                net.run_connection(stream, true, None);
+                net.release_inbound(remote.ip());
+            });
+        }
+    }
+
+    // ---- outbound dialing and the address book --------------------------------------------
+
+    fn outbound_count(&self) -> usize {
+        self.peers
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| !p.inbound)
+            .count()
+            + self.dialing.lock().unwrap().len()
+    }
+
+    fn is_own_addr(&self, addr: &str) -> bool {
+        self.cfg.advertise.as_deref() == Some(addr) || self.local_addr.to_string() == addr
+    }
+
+    fn add_addr(&self, addr: &str) {
+        if !valid_addr_text(addr) || self.is_own_addr(addr) {
+            return;
+        }
+        let mut book = self.addrbook.lock().unwrap();
+        if book.iter().any(|known| known == addr) || book.len() >= MAX_ADDRBOOK {
+            return;
+        }
+        book.push(addr.to_owned());
+        if let Some(path) = &self.cfg.addrbook_path {
+            std::fs::write(path, serde_json::to_vec(&*book).unwrap_or_default()).ok();
+        }
+    }
+
+    fn dial_candidates(&self) -> Vec<String> {
+        let connected: HashSet<String> = self
+            .peers
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|p| p.dial_addr.clone())
+            .collect();
+        let dialing = self.dialing.lock().unwrap().clone();
+        let failures = self.failures.lock().unwrap();
+        let mut all: Vec<String> = self.cfg.seeds.clone();
+        all.extend(self.addrbook.lock().unwrap().iter().cloned());
+        let mut seen = HashSet::new();
+        all.into_iter()
+            .filter(|addr| seen.insert(addr.clone()))
+            .filter(|addr| !self.is_own_addr(addr) && !connected.contains(addr))
+            .filter(|addr| !dialing.contains(addr))
+            .filter(|addr| match failures.get(addr) {
+                Some((count, at)) => {
+                    at.elapsed() >= Duration::from_secs((5u64 << (*count).min(6)).min(300))
+                }
+                None => true,
+            })
+            .collect()
+    }
+
+    fn dial_loop(self: Arc<Self>) {
+        loop {
+            if self.shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            let wanted = self.cfg.max_outbound.saturating_sub(self.outbound_count());
+            for addr in self.dial_candidates().into_iter().take(wanted) {
+                self.dial(addr);
+            }
+            std::thread::sleep(self.cfg.dial_interval);
+        }
+    }
+
+    /// Dials `addr` on a new thread.
+    pub fn dial(self: &Arc<Self>, addr: String) {
+        if !self.dialing.lock().unwrap().insert(addr.clone()) {
+            return;
+        }
+        let net = Arc::clone(self);
+        std::thread::spawn(move || {
+            let stream = addr.to_socket_addrs().ok().and_then(|mut resolved| {
+                resolved.find_map(|sock| {
+                    if net.is_banned(sock.ip()) {
+                        return None;
+                    }
+                    TcpStream::connect_timeout(&sock, CONNECT_TIMEOUT).ok()
+                })
+            });
+            match stream {
+                Some(stream) => {
+                    net.dialing.lock().unwrap().remove(&addr);
+                    net.run_connection(stream, false, Some(addr));
+                }
+                None => {
+                    net.dialing.lock().unwrap().remove(&addr);
+                    let mut failures = net.failures.lock().unwrap();
+                    let entry = failures.entry(addr).or_insert((0, Instant::now()));
+                    *entry = (entry.0 + 1, Instant::now());
+                }
+            }
+        });
+    }
+
+    // ---- connection lifecycle ---------------------------------------------------------------
+
+    fn hello(&self) -> Hello {
+        let guard = self.state.lock().unwrap();
+        let chain = &guard.chain;
+        Hello {
+            p2p_version: P2P_VERSION,
+            chain_id: chain.chain_id.clone(),
+            protocol_version: chain.protocol_version,
+            genesis_hash: hex::encode(chain.blocks[0].header.hash()),
+            height: chain.height().unwrap_or(0),
+            tip_hash: hex::encode(chain.tip().map(|b| b.header.hash()).unwrap_or([0; 32])),
+            cumulative_work: chain.cumulative_work().to_string(),
+            listen_addr: self.cfg.advertise.clone(),
+        }
+    }
+
+    fn check_hello(&self, hello: &Hello) -> Result<(), String> {
+        let ours = self.hello();
+        if hello.p2p_version != P2P_VERSION {
+            return Err(format!("p2p version {} not supported", hello.p2p_version));
+        }
+        if hello.chain_id != ours.chain_id
+            || hello.protocol_version != ours.protocol_version
+            || hello.genesis_hash != ours.genesis_hash
+        {
+            return Err("different network (chain id, protocol version or genesis)".to_owned());
+        }
+        Ok(())
+    }
+
+    fn run_connection(
+        self: &Arc<Self>,
+        stream: TcpStream,
+        inbound: bool,
+        dial_addr: Option<String>,
+    ) {
+        let Ok(remote_addr) = stream.peer_addr() else {
+            return;
+        };
+        let conn = match transport::handshake(stream, &self.identity, !inbound) {
+            Ok(conn) => Arc::new(conn),
+            Err(error) => {
+                self.note_dial_failure(&dial_addr);
+                eprintln!("p2p: handshake with {remote_addr} failed: {error}");
+                return;
+            }
+        };
+        if conn.remote == self.id {
+            if let Some(addr) = &dial_addr {
+                self.addrbook.lock().unwrap().retain(|known| known != addr);
+            }
+            conn.shutdown();
+            return;
+        }
+        if conn.send(&Message::Hello(self.hello()).encode()).is_err() {
+            return;
+        }
+        conn.set_idle_timeout(HELLO_TIMEOUT);
+        let their_hello = match conn.recv().ok().and_then(|b| Message::decode(&b).ok()) {
+            Some(Message::Hello(hello)) => hello,
+            _ => {
+                eprintln!("p2p: {remote_addr} did not open with a hello");
+                conn.shutdown();
+                return;
+            }
+        };
+        if let Err(reason) = self.check_hello(&their_hello) {
+            eprintln!("p2p: dropping {remote_addr}: {reason}");
+            self.note_dial_failure(&dial_addr);
+            conn.shutdown();
+            return;
+        }
+        conn.set_idle_timeout(IDLE_TIMEOUT);
+        let peer = Arc::new(Peer {
+            id: conn.remote,
+            addr: remote_addr,
+            inbound,
+            dial_addr: dial_addr.clone(),
+            conn: Arc::clone(&conn),
+            info: Mutex::new(PeerInfo {
+                height: their_hello.height,
+                tip: their_hello.tip_hash.clone(),
+            }),
+            score: AtomicI32::new(0),
+            connected: Instant::now(),
+        });
+        if !self.register(&peer) {
+            conn.shutdown();
+            return;
+        }
+        self.failures
+            .lock()
+            .unwrap()
+            .remove(dial_addr.as_deref().unwrap_or(""));
+        if let Some(addr) = &their_hello.listen_addr {
+            self.add_addr(addr);
+        }
+        if let Some(addr) = &dial_addr {
+            self.add_addr(addr);
+        }
+        {
+            let conn = Arc::clone(&conn);
+            let net = Arc::clone(self);
+            std::thread::spawn(move || {
+                let mut nonce = 0u64;
+                loop {
+                    std::thread::sleep(KEEPALIVE_INTERVAL);
+                    nonce += 1;
+                    if net.shutdown.load(Ordering::SeqCst)
+                        || conn.send(&Message::Ping { nonce }.encode()).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        let mut session = Session {
+            net: Arc::clone(self),
+            peer: Arc::clone(&peer),
+            sync: Sync::Idle,
+            tokens: RATE_BURST,
+            refilled: Instant::now(),
+            window_start: Instant::now(),
+            window_bytes: 0,
+        };
+        if self.addrbook.lock().unwrap().len() < 20 {
+            session.send(&Message::GetPeers);
+        }
+        session.maybe_start_sync(&their_hello);
+        session.run();
+        self.unregister(&peer);
+        conn.shutdown();
+    }
+
+    fn note_dial_failure(&self, dial_addr: &Option<String>) {
+        if let Some(addr) = dial_addr {
+            let mut failures = self.failures.lock().unwrap();
+            let entry = failures.entry(addr.clone()).or_insert((0, Instant::now()));
+            *entry = (entry.0 + 1, Instant::now());
+        }
+    }
+
+    /// Adds the peer unless it is a duplicate. Of two connections between the same pair of
+    /// nodes, the one initiated by the node with the smaller ID survives.
+    fn register(&self, peer: &Arc<Peer>) -> bool {
+        let mut peers = self.peers.lock().unwrap();
+        if let Some(existing) = peers.get(&peer.id) {
+            let canonical = |p: &Peer| {
+                let (initiator, responder) = if p.inbound {
+                    (p.id, self.id)
+                } else {
+                    (self.id, p.id)
+                };
+                initiator < responder
+            };
+            if canonical(existing) || !canonical(peer) {
+                return false;
+            }
+            existing.conn.shutdown();
+        }
+        peers.insert(peer.id, Arc::clone(peer));
+        true
+    }
+
+    fn unregister(&self, peer: &Arc<Peer>) {
+        let mut peers = self.peers.lock().unwrap();
+        if peers
+            .get(&peer.id)
+            .is_some_and(|current| Arc::ptr_eq(current, peer))
+        {
+            peers.remove(&peer.id);
+        }
+    }
+
+    pub fn broadcast(&self, message: &Message, except: Option<PeerId>) {
+        let bytes = message.encode();
+        let peers: Vec<Arc<Peer>> = self.peers.lock().unwrap().values().cloned().collect();
+        for peer in peers {
+            if Some(peer.id) == except {
+                continue;
+            }
+            if peer.conn.send(&bytes).is_err() {
+                peer.conn.shutdown();
+            }
+        }
+    }
+
+    /// Lowers the peer's score; returns true if it crossed the ban threshold.
+    fn penalize(&self, peer: &Peer, points: i32, reason: &str) -> bool {
+        if points <= 0 {
+            return false;
+        }
+        let score = peer.score.fetch_sub(points, Ordering::SeqCst) - points;
+        eprintln!(
+            "p2p: peer {} penalised {points} ({reason}), score {score}",
+            &hex::encode(peer.id)[..8]
+        );
+        if score <= BAN_SCORE {
+            self.ban(peer.addr.ip());
+            peer.conn.shutdown();
+            return true;
+        }
+        false
+    }
+}
+
+/// Installs a validated competing chain if it still ranks above the local one.
+/// Returns whether the chain was replaced.
+pub fn install_candidate(
+    state: &Mutex<NodeState>,
+    chain_path: &Path,
+    mut candidate: Chain,
+) -> Result<bool, String> {
+    let mut guard = state.lock().map_err(|_| "node lock poisoned".to_owned())?;
+    if candidate.chain_id != guard.chain.chain_id
+        || candidate.protocol_version != guard.chain.protocol_version
+        || candidate.blocks[0].header.hash() != guard.chain.blocks[0].header.hash()
+    {
+        return Err("candidate belongs to a different network".to_owned());
+    }
+    if !candidate
+        .is_better_than(&guard.chain)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(false);
+    }
+    let depth = guard.chain.reorg_depth_to(&candidate);
+    let max_depth = guard.chain.params.max_reorg_depth;
+    if max_depth > 0 && depth > max_depth {
+        return Err(format!(
+            "reorg of {depth} blocks exceeds the limit of {max_depth}"
+        ));
+    }
+    candidate
+        .set_checkpoints(guard.chain.checkpoints.clone())
+        .map_err(|e| format!("candidate contradicts a checkpoint: {e}"))?;
+    let ancestor = guard.chain.blocks.len() as u64 - 1 - depth;
+    // Transactions of discarded blocks that the new chain does not contain go back to the pool.
+    let mut reinstate = guard.pool.clone();
+    for block in guard.chain.blocks.iter().skip(ancestor as usize + 1) {
+        for tx in &block.transactions {
+            let on_candidate = candidate
+                .blocks
+                .iter()
+                .any(|b| b.transactions.iter().any(|t| t.hash() == tx.hash()));
+            if !on_candidate && !reinstate.iter().any(|p| p.hash() == tx.hash()) {
+                reinstate.push(tx.clone());
+            }
+        }
+    }
+    guard.chain = candidate;
+    guard.pool.clear();
+    for tx in reinstate {
+        if crate::validate_pending(&guard, &tx).is_ok() {
+            guard.pool.push(tx);
+        }
+    }
+    persist_chain(&guard, chain_path);
+    if let Err(error) = crate::persist_pool_if_enabled(&guard) {
+        eprintln!("p2p: failed to save pool: {error}");
+    }
+    Ok(true)
+}
+
+fn persist_chain(guard: &NodeState, chain_path: &Path) {
+    if !chain_path.as_os_str().is_empty()
+        && let Err(error) = crate::save_chain(&guard.chain, chain_path)
+    {
+        eprintln!("p2p: failed to save chain: {error}");
+    }
+}
+
+// ---- per-connection protocol state --------------------------------------------------------------
+
+enum Sync {
+    Idle,
+    /// Collecting headers that connect to our chain at `ancestor` (set with the first batch).
+    Headers {
+        ancestor: Option<u64>,
+        headers: Vec<BlockHeader>,
+    },
+    /// Downloading and validating the blocks for `headers[..]` onto `candidate`.
+    Blocks {
+        headers: Vec<BlockHeader>,
+        next: usize,
+        candidate: Box<Chain>,
+    },
+}
+
+struct Session {
+    net: Arc<Net>,
+    peer: Arc<Peer>,
+    sync: Sync,
+    tokens: f64,
+    refilled: Instant,
+    window_start: Instant,
+    window_bytes: usize,
+}
+
+fn header_links(prev: &BlockHeader, next: &BlockHeader) -> bool {
+    next.index == prev.index + 1
+        && next.prev_hash == prev.hash()
+        && next.timestamp > prev.timestamp
+        && next.meets_difficulty()
+}
+
+impl Session {
+    fn send(&self, message: &Message) {
+        if self.peer.conn.send(&message.encode()).is_err() {
+            self.peer.conn.shutdown();
+        }
+    }
+
+    fn run(&mut self) {
+        loop {
+            let bytes = match self.peer.conn.recv() {
+                Ok(bytes) => bytes,
+                Err(_) => return,
+            };
+            if self.net.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Err(f) = self.admit(bytes.len()) {
+                if self.net.penalize(&self.peer, f.penalty, &f.reason) {
+                    return;
+                }
+                continue;
+            }
+            let outcome = match Message::decode(&bytes) {
+                Ok(message) => self.handle(message),
+                Err(reason) => Err(fault(50, reason)),
+            };
+            if let Err(f) = outcome {
+                if self.net.penalize(&self.peer, f.penalty, &f.reason) {
+                    return;
+                }
+                if f.penalty > 0 {
+                    self.sync = Sync::Idle;
+                }
+            }
+        }
+    }
+
+    /// Token bucket on message count plus a byte budget per window.
+    fn admit(&mut self, size: usize) -> Result<(), Fault> {
+        let now = Instant::now();
+        self.tokens = (self.tokens
+            + now.duration_since(self.refilled).as_secs_f64() * RATE_PER_SECOND)
+            .min(RATE_BURST);
+        self.refilled = now;
+        if now.duration_since(self.window_start) > BYTES_WINDOW {
+            self.window_start = now;
+            self.window_bytes = 0;
+        }
+        self.window_bytes += size;
+        if self.window_bytes > BYTES_PER_WINDOW {
+            return Err(fault(30, "bandwidth limit exceeded"));
+        }
+        if self.tokens < 1.0 {
+            return Err(fault(20, "message rate limit exceeded"));
+        }
+        self.tokens -= 1.0;
+        Ok(())
+    }
+
+    fn handle(&mut self, message: Message) -> Result<(), Fault> {
+        match message {
+            Message::Hello(_) => Err(fault(10, "unexpected second hello")),
+            Message::Ping { nonce } => {
+                self.send(&Message::Pong { nonce });
+                Ok(())
+            }
+            Message::Pong { .. } => Ok(()),
+            Message::GetHeaders { locator, max } => self.on_get_headers(locator, max),
+            Message::GetBlocks { hashes } => self.on_get_blocks(hashes),
+            Message::Headers { headers } => self.on_headers(headers),
+            Message::Blocks { blocks } => self.on_blocks(blocks),
+            Message::NewBlock { block } => self.on_new_block(block),
+            Message::NewTx { tx } => self.on_new_tx(tx),
+            Message::GetPeers => {
+                let addrs: Vec<String> = self
+                    .net
+                    .addrbook
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .take(MAX_PEERS_PER_MESSAGE)
+                    .cloned()
+                    .collect();
+                self.send(&Message::Peers { addrs });
+                Ok(())
+            }
+            Message::Peers { addrs } => {
+                if addrs.len() > MAX_PEERS_PER_MESSAGE {
+                    return Err(fault(20, "too many peer addresses"));
+                }
+                for addr in addrs {
+                    self.net.add_addr(&addr);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    // -- serving requests
+
+    fn on_get_headers(&mut self, locator: Vec<String>, max: u32) -> Result<(), Fault> {
+        if locator.len() > MAX_LOCATOR_ENTRIES {
+            return Err(fault(20, "locator too long"));
+        }
+        let hashes: Vec<[u8; 32]> = locator.iter().filter_map(|h| parse_hash(h)).collect();
+        if hashes.len() != locator.len() {
+            return Err(fault(10, "malformed locator hash"));
+        }
+        let limit = (max as usize).clamp(1, MAX_HEADERS_PER_MESSAGE);
+        let guard = self.net.state.lock().unwrap();
+        let headers = match guard.chain.find_in_locator(&hashes) {
+            Some(height) => guard.chain.headers_after(height, limit),
+            None => Vec::new(),
+        };
+        drop(guard);
+        self.send(&Message::Headers { headers });
+        Ok(())
+    }
+
+    fn on_get_blocks(&mut self, hashes: Vec<String>) -> Result<(), Fault> {
+        if hashes.len() > MAX_BLOCKS_PER_MESSAGE {
+            return Err(fault(20, "too many blocks requested"));
+        }
+        let parsed: Vec<[u8; 32]> = hashes.iter().filter_map(|h| parse_hash(h)).collect();
+        let blocks = self.net.state.lock().unwrap().chain.blocks_by_hash(&parsed);
+        self.send(&Message::Blocks { blocks });
+        Ok(())
+    }
+
+    // -- headers-first synchronisation
+
+    fn maybe_start_sync(&mut self, hello: &Hello) {
+        let (local_work, local_tip) = {
+            let guard = self.net.state.lock().unwrap();
+            (
+                guard.chain.cumulative_work(),
+                hex::encode(
+                    guard
+                        .chain
+                        .tip()
+                        .map(|b| b.header.hash())
+                        .unwrap_or([0; 32]),
+                ),
+            )
+        };
+        let work: u128 = hello.cumulative_work.parse().unwrap_or(0);
+        if work > local_work || (work == local_work && hello.tip_hash < local_tip) {
+            self.start_sync();
+        }
+    }
+
+    fn start_sync(&mut self) {
+        if !matches!(self.sync, Sync::Idle) {
+            return;
+        }
+        let locator: Vec<String> = self
+            .net
+            .state
+            .lock()
+            .unwrap()
+            .chain
+            .locator()
+            .iter()
+            .map(hex::encode)
+            .collect();
+        self.sync = Sync::Headers {
+            ancestor: None,
+            headers: Vec::new(),
+        };
+        self.send(&Message::GetHeaders {
+            locator,
+            max: MAX_HEADERS_PER_MESSAGE as u32,
+        });
+    }
+
+    fn on_headers(&mut self, headers: Vec<BlockHeader>) -> Result<(), Fault> {
+        let Sync::Headers {
+            ancestor,
+            headers: collected,
+        } = &mut self.sync
+        else {
+            return Err(fault(20, "unsolicited headers"));
+        };
+        if headers.len() > MAX_HEADERS_PER_MESSAGE {
+            return Err(fault(30, "too many headers"));
+        }
+        let full_batch = headers.len() == MAX_HEADERS_PER_MESSAGE;
+        if !headers.is_empty() {
+            let guard = self.net.state.lock().unwrap();
+            let mut previous = match collected.last() {
+                Some(last) => last.clone(),
+                None => {
+                    let Some(height) = guard.chain.height_of(&headers[0].prev_hash) else {
+                        return Err(fault(20, "headers do not connect to our chain"));
+                    };
+                    *ancestor = Some(height);
+                    guard.chain.blocks[height as usize].header.clone()
+                }
+            };
+            for header in &headers {
+                if !header_links(&previous, header) {
+                    return Err(fault(
+                        100,
+                        "invalid header (link, timestamp or proof of work)",
+                    ));
+                }
+                previous = header.clone();
+            }
+            if collected.len() + headers.len() > MAX_SYNC_HEADERS {
+                return Err(fault(50, "header chain too long"));
+            }
+            collected.extend(headers);
+        }
+        if full_batch {
+            let last = collected.last().expect("non-empty").hash();
+            self.send(&Message::GetHeaders {
+                locator: vec![hex::encode(last)],
+                max: MAX_HEADERS_PER_MESSAGE as u32,
+            });
+            return Ok(());
+        }
+        self.evaluate_headers()
+    }
+
+    /// All headers received: download blocks only if the header chain carries more work.
+    fn evaluate_headers(&mut self) -> Result<(), Fault> {
+        let Sync::Headers { ancestor, headers } = std::mem::replace(&mut self.sync, Sync::Idle)
+        else {
+            return Ok(());
+        };
+        let (Some(ancestor), false) = (ancestor, headers.is_empty()) else {
+            return Ok(()); // peer has nothing beyond what we know
+        };
+        let base = {
+            let guard = self.net.state.lock().unwrap();
+            let work = headers
+                .iter()
+                .fold(guard.chain.cumulative_work_at(ancestor), |sum, h| {
+                    sum.saturating_add(h.target.work())
+                });
+            let local_work = guard.chain.cumulative_work();
+            let new_tip = headers.last().expect("non-empty").hash();
+            let local_tip = guard
+                .chain
+                .tip()
+                .map(|b| b.header.hash())
+                .unwrap_or([0; 32]);
+            if !(work > local_work || (work == local_work && new_tip < local_tip)) {
+                return Ok(());
+            }
+            let depth = guard.chain.height().unwrap_or(0) - ancestor;
+            let max_depth = guard.chain.params.max_reorg_depth;
+            if max_depth > 0 && depth > max_depth {
+                return Err(fault(
+                    0,
+                    format!("peer chain needs a reorg of {depth} blocks (limit {max_depth})"),
+                ));
+            }
+            for checkpoint in &guard.chain.checkpoints {
+                if checkpoint.height > ancestor {
+                    let offset = (checkpoint.height - ancestor - 1) as usize;
+                    if headers
+                        .get(offset)
+                        .is_some_and(|h| h.hash() != checkpoint.hash)
+                    {
+                        return Err(fault(50, "peer chain contradicts a checkpoint"));
+                    }
+                }
+            }
+            guard.chain.clone()
+        };
+        let candidate = base
+            .rewound(ancestor)
+            .map_err(|e| fault(0, format!("cannot prepare candidate chain: {e}")))?;
+        self.sync = Sync::Blocks {
+            headers,
+            next: 0,
+            candidate: Box::new(candidate),
+        };
+        self.request_blocks();
+        Ok(())
+    }
+
+    fn request_blocks(&mut self) {
+        if let Sync::Blocks { headers, next, .. } = &self.sync {
+            let hashes: Vec<String> = headers[*next..]
+                .iter()
+                .take(MAX_BLOCKS_PER_MESSAGE)
+                .map(|h| hex::encode(h.hash()))
+                .collect();
+            self.send(&Message::GetBlocks { hashes });
+        }
+    }
+
+    fn on_blocks(&mut self, blocks: Vec<Block>) -> Result<(), Fault> {
+        let Sync::Blocks {
+            headers,
+            next,
+            candidate,
+        } = &mut self.sync
+        else {
+            return Err(fault(20, "unsolicited blocks"));
+        };
+        let expected = (headers.len() - *next).min(MAX_BLOCKS_PER_MESSAGE);
+        if blocks.len() < expected {
+            // A pruned peer cannot serve old bodies: give up on this sync without blaming it.
+            return Err(fault(
+                0,
+                "peer does not serve the requested blocks (pruned?)",
+            ));
+        }
+        if blocks.len() > expected {
+            return Err(fault(50, "peer returned more blocks than requested"));
+        }
+        for block in blocks {
+            if block.header.hash() != headers[*next].hash() {
+                return Err(fault(100, "block does not match the announced header"));
+            }
+            if let Err(error) = candidate.add_block(block) {
+                return Err(fault(100, format!("invalid block while syncing: {error}")));
+            }
+            *next += 1;
+        }
+        if *next < headers.len() {
+            self.request_blocks();
+            return Ok(());
+        }
+        let Sync::Blocks { candidate, .. } = std::mem::replace(&mut self.sync, Sync::Idle) else {
+            return Ok(());
+        };
+        match install_candidate(&self.net.state, &self.net.chain_path, *candidate) {
+            Ok(true) => {
+                let tip = self.net.state.lock().unwrap().chain.tip().cloned();
+                if let Ok(tip) = tip {
+                    self.update_peer_tip(&tip);
+                    self.net
+                        .broadcast(&Message::NewBlock { block: tip }, Some(self.peer.id));
+                }
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(reason) => Err(fault(0, reason)),
+        }
+    }
+
+    fn update_peer_tip(&self, tip: &Block) {
+        let mut info = self.peer.info.lock().unwrap();
+        info.height = tip.header.index;
+        info.tip = hex::encode(tip.header.hash());
+    }
+
+    // -- gossip
+
+    fn on_new_block(&mut self, block: Block) -> Result<(), Fault> {
+        let hash = block.header.hash();
+        let mut guard = self.net.state.lock().unwrap();
+        if guard.chain.height_of(&hash).is_some() {
+            return Ok(());
+        }
+        let tip = guard
+            .chain
+            .tip()
+            .map_err(|e| fault(0, e.to_string()))?
+            .clone();
+        if block.header.prev_hash == tip.header.hash() {
+            if let Err(error) = guard.chain.add_block(block.clone()) {
+                return Err(fault(50, format!("invalid new block: {error}")));
+            }
+            let included: Vec<_> = block.transactions.iter().map(|t| t.hash()).collect();
+            guard.pool.retain(|tx| !included.contains(&tx.hash()));
+            persist_chain(&guard, &self.net.chain_path);
+            crate::persist_pool_if_enabled(&guard).ok();
+            drop(guard);
+            self.update_peer_tip(&block);
+            self.net
+                .broadcast(&Message::NewBlock { block }, Some(self.peer.id));
+            return Ok(());
+        }
+        // Not our tip's child: a competing branch or a block we are missing ancestors for.
+        let ahead = block.header.index >= tip.header.index;
+        drop(guard);
+        self.update_peer_tip(&block);
+        if ahead {
+            self.start_sync();
+        }
+        Ok(())
+    }
+
+    fn on_new_tx(&mut self, tx: Transaction) -> Result<(), Fault> {
+        let mut guard = self.net.state.lock().unwrap();
+        if guard.pool.iter().any(|known| known.hash() == tx.hash())
+            || guard.pool.len() >= MAX_PENDING_TRANSACTIONS
+        {
+            return Ok(());
+        }
+        match crate::validate_pending(&guard, &tx) {
+            Ok(()) => {
+                guard.pool.push(tx.clone());
+                crate::persist_pool_if_enabled(&guard).ok();
+                drop(guard);
+                self.net
+                    .broadcast(&Message::NewTx { tx }, Some(self.peer.id));
+                Ok(())
+            }
+            Err(blockchain_core::ChainError::InvalidSignature)
+            | Err(blockchain_core::ChainError::WrongChainId)
+            | Err(blockchain_core::ChainError::UnexpectedTransactionKind) => {
+                Err(fault(20, "invalid transaction relayed"))
+            }
+            // stale nonce, funds or fee races are normal between honest nodes
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blockchain_core::chain::{ChainParams, CoinMetadata, genesis_block};
+
+    const PARAMS: ChainParams = ChainParams {
+        block_reward: 50,
+        min_fee: 0,
+        coinbase_maturity: 1,
+        target_block_time: 30,
+        retarget_interval: 0,
+        max_block_transactions: 100,
+        max_reorg_depth: 0,
+    };
+
+    fn coin() -> CoinMetadata {
+        CoinMetadata {
+            name: "P2P Test Coin".into(),
+            symbol: "PTC".into(),
+            decimals: 2,
+        }
+    }
+
+    fn base_chain(chain_id: &str, funded: &Keypair) -> Chain {
+        let genesis = genesis_block(0, vec![(funded.address(), 1000)], &coin(), PARAMS).unwrap();
+        Chain::new_with_coin(chain_id.into(), 3, genesis, coin(), PARAMS).unwrap()
+    }
+
+    fn extend(chain: &mut Chain, blocks: usize, miner: u8) {
+        for _ in 0..blocks {
+            let block = crate::make_block(chain, [miner; 32], Vec::new()).unwrap();
+            chain.add_block(block).unwrap();
+        }
+    }
+
+    struct TestNode {
+        net: Arc<Net>,
+        state: Arc<Mutex<NodeState>>,
+    }
+
+    fn node(chain: Chain, seeds: &[&TestNode], tweak: impl FnOnce(&mut NetConfig)) -> TestNode {
+        let state = Arc::new(Mutex::new(NodeState {
+            chain,
+            pool: Vec::new(),
+            pool_path: None,
+        }));
+        let mut cfg = NetConfig::new("127.0.0.1:0".parse().unwrap());
+        cfg.dial_interval = Duration::from_millis(100);
+        cfg.seeds = seeds.iter().map(|s| s.net.local_addr.to_string()).collect();
+        tweak(&mut cfg);
+        let net = Net::start(cfg, Keypair::generate(), Arc::clone(&state), PathBuf::new()).unwrap();
+        TestNode { net, state }
+    }
+
+    impl TestNode {
+        fn height(&self) -> u64 {
+            self.state.lock().unwrap().chain.height().unwrap()
+        }
+        fn tip(&self) -> [u8; 32] {
+            self.state
+                .lock()
+                .unwrap()
+                .chain
+                .tip()
+                .unwrap()
+                .header
+                .hash()
+        }
+    }
+
+    fn wait_for(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if condition() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[test]
+    fn a_new_node_syncs_headers_first_and_follows_gossip() {
+        let funded = Keypair::from_seed([7; 32]);
+        let mut long = base_chain("net-sync", &funded);
+        extend(&mut long, 20, 1);
+        let a = node(long, &[], |_| {});
+        let b = node(base_chain("net-sync", &funded), &[&a], |_| {});
+        wait_for("B to sync 20 blocks", || b.height() == 20);
+        assert_eq!(a.tip(), b.tip());
+        assert_eq!(b.net.peer_count(), 1);
+
+        // a new block mined on A reaches B by gossip
+        {
+            let mut guard = a.state.lock().unwrap();
+            let block = crate::make_block(&guard.chain, [2; 32], Vec::new()).unwrap();
+            guard.chain.add_block(block.clone()).unwrap();
+            drop(guard);
+            a.net.broadcast(&Message::NewBlock { block }, None);
+        }
+        wait_for("B to receive the gossiped block", || b.height() == 21);
+
+        // a transaction submitted on B reaches A's pool
+        let tx = Transaction::transfer("net-sync", 3, &funded, [9; 32], 5, 0, 0);
+        {
+            let mut guard = b.state.lock().unwrap();
+            crate::validate_pending(&guard, &tx).unwrap();
+            guard.pool.push(tx.clone());
+        }
+        b.net.broadcast(&Message::NewTx { tx: tx.clone() }, None);
+        wait_for("A to receive the gossiped transaction", || {
+            a.state
+                .lock()
+                .unwrap()
+                .pool
+                .iter()
+                .any(|t| t.hash() == tx.hash())
+        });
+        a.net.stop();
+        b.net.stop();
+    }
+
+    #[test]
+    fn a_heavier_fork_replaces_the_local_chain_through_sync() {
+        let funded = Keypair::from_seed([7; 32]);
+        let base = base_chain("net-fork", &funded);
+        let mut mine = base.clone();
+        extend(&mut mine, 2, 1);
+        let mut theirs = base;
+        extend(&mut theirs, 4, 2);
+        let a = node(theirs, &[], |_| {});
+        let b = node(mine, &[&a], |_| {});
+        wait_for("B to adopt the heavier fork", || b.height() == 4);
+        assert_eq!(a.tip(), b.tip());
+        a.net.stop();
+        b.net.stop();
+    }
+
+    #[test]
+    fn nodes_of_different_networks_do_not_connect() {
+        let funded = Keypair::from_seed([7; 32]);
+        let a = node(base_chain("net-one", &funded), &[], |_| {});
+        let b = node(base_chain("net-two", &funded), &[&a], |_| {});
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(a.net.peer_count(), 0);
+        assert_eq!(b.net.peer_count(), 0);
+        a.net.stop();
+        b.net.stop();
+    }
+
+    fn raw_peer(target: &Net, chain: &Chain) -> Option<SecureConn> {
+        let stream = TcpStream::connect_timeout(&target.local_addr, Duration::from_secs(2)).ok()?;
+        let conn = transport::handshake(stream, &Keypair::generate(), true).ok()?;
+        let hello = Hello {
+            p2p_version: P2P_VERSION,
+            chain_id: chain.chain_id.clone(),
+            protocol_version: chain.protocol_version,
+            genesis_hash: hex::encode(chain.blocks[0].header.hash()),
+            height: 0,
+            tip_hash: hex::encode(chain.blocks[0].header.hash()),
+            cumulative_work: "0".into(),
+            listen_addr: None,
+        };
+        conn.send(&Message::Hello(hello).encode()).ok()?;
+        conn.recv().ok()?; // the node's hello
+        Some(conn)
+    }
+
+    #[test]
+    fn a_peer_sending_invalid_blocks_is_disconnected_and_banned() {
+        let funded = Keypair::from_seed([7; 32]);
+        let chain = base_chain("net-ban", &funded);
+        let a = node(chain.clone(), &[], |_| {});
+        let conn = raw_peer(&a.net, &chain).expect("first connection is accepted");
+        let mut bad = crate::make_block(&chain, [3; 32], Vec::new()).unwrap();
+        bad.header.timestamp = 0; // violates the timestamp rule
+        for _ in 0..2 {
+            conn.send(&Message::NewBlock { block: bad.clone() }.encode())
+                .ok();
+        }
+        wait_for("the abusive peer to be dropped", || {
+            conn.set_idle_timeout(Duration::from_millis(200));
+            conn.recv().is_err() && a.net.peer_count() == 0
+        });
+        assert_eq!(a.height(), 0);
+        // the address is banned now: a fresh connection never gets through the hello exchange
+        assert!(raw_peer(&a.net, &chain).is_none());
+        a.net.stop();
+    }
+
+    #[test]
+    fn a_flooding_peer_is_rate_limited_and_banned() {
+        let funded = Keypair::from_seed([7; 32]);
+        let chain = base_chain("net-flood", &funded);
+        let a = node(chain.clone(), &[], |_| {});
+        let conn = raw_peer(&a.net, &chain).expect("connection is accepted");
+        let ping = Message::Ping { nonce: 1 }.encode();
+        for _ in 0..2000 {
+            if conn.send(&ping).is_err() {
+                break;
+            }
+        }
+        wait_for("the flooding peer to be dropped", || {
+            conn.set_idle_timeout(Duration::from_millis(200));
+            // drain pongs until the connection closes
+            while conn.recv().is_ok() {}
+            a.net.peer_count() == 0
+        });
+        assert!(raw_peer(&a.net, &chain).is_none());
+        a.net.stop();
+    }
+
+    #[test]
+    fn inbound_connections_are_limited_per_subnet() {
+        let funded = Keypair::from_seed([7; 32]);
+        let chain = base_chain("net-limit", &funded);
+        let a = node(chain.clone(), &[], |cfg| cfg.max_per_subnet = 2);
+        let first = raw_peer(&a.net, &chain);
+        let second = raw_peer(&a.net, &chain);
+        let third = raw_peer(&a.net, &chain);
+        assert!(first.is_some() && second.is_some());
+        assert!(
+            third.is_none(),
+            "third connection from one /24 must be refused"
+        );
+        a.net.stop();
+    }
+
+    #[test]
+    fn a_pruned_peer_that_cannot_serve_old_blocks_is_not_punished() {
+        let funded = Keypair::from_seed([7; 32]);
+        let mut long = base_chain("net-pruned", &funded);
+        extend(&mut long, 20, 1);
+        for block in &mut long.blocks[1..10] {
+            block.transactions.clear();
+        }
+        long.pruned_below = 10;
+        let a = node(long, &[], |_| {});
+        let b = node(base_chain("net-pruned", &funded), &[&a], |_| {});
+        wait_for("the connection", || b.net.peer_count() == 1);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(
+            b.height(),
+            0,
+            "blocks below the pruning bound cannot be downloaded"
+        );
+        assert_eq!(b.net.peer_count(), 1, "the pruned peer stays connected");
+        assert!(b.net.summaries()["peers"][0]["score"].as_i64().unwrap() >= 0);
+        a.net.stop();
+        b.net.stop();
+    }
+}

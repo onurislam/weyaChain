@@ -1,0 +1,20 @@
+{
+  "chain_id": "browser-first-local-devnet-v2",
+  "protocol_version": 3,
+  "difficulty": 8,
+  "unit": "smallest-unit",
+  "coin": { "name": "Browser Coin", "symbol": "BRC", "decimals": 6 },
+  "block_reward": 50000000,
+  "min_fee": 1000,
+  "coinbase_maturity": 5,
+  "target_block_time": 30,
+  "retarget_interval": 10,
+  "max_block_transactions": 1000,
+  "max_reorg_depth": 100,
+  "allocations": [
+    {
+      "address": "b600306cfa76723fdec395e53a9b3d9fdb78b1e2d7a23c32fcbcd2dc6d0c4092",
+      "amount": 1000000
+    }
+  ]
+}

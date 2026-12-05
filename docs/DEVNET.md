@@ -1,0 +1,109 @@
+# Local multi-node devnet
+
+The local Compose environment runs one primary node and two peer nodes on the
+`browser-first-local-devnet-v2` chain. The devnet starts at an 8-bit PoW target (retargets every 10 blocks toward 30 s blocks, never easier than the start)
+and pays a placeholder test-coin block reward plus transaction fees (genesis `block_reward`/`min_fee`/`coinbase_maturity`, no real value; rewards are spendable after `coinbase_maturity` blocks); it is intended for local integration testing only.
+Coin metadata is committed into the genesis hash. After changing genesis/coin metadata, reset the devnet volumes/data; snapshots made under the previous genesis are incompatible and report `genesis mismatch`.
+Coin metadata is committed into the genesis hash. After changing genesis/coin metadata, reset the devnet volumes/data; snapshots made under the previous genesis are incompatible and report `genesis mismatch`.
+
+## Start and inspect
+
+```sh
+docker compose up --build --detach
+docker compose ps
+```
+
+Open the Explorer at `http://127.0.0.1:8080/`, Wallet at
+`http://127.0.0.1:8080/wallet.html`, and Mining at
+`http://127.0.0.1:8080/mining.html`.
+
+## Integration smoke test
+
+```sh
+node scripts/live-devnet-smoke.cjs
+```
+
+The test creates fresh Ed25519 accounts on each run, submits two signed
+transfers (faucet to Alice, then Alice to Bob), mines each into its own block,
+checks resulting balances, and verifies both peers reach the primary's height
+and tip hash. Existing chain data is preserved. Set `API_BASE` to test another
+primary API URL.
+
+## Disconnect/reconnect and competing blocks
+
+```sh
+node scripts/live-fork-smoke.cjs
+```
+
+This pauses a peer while the primary mines two blocks, resumes it and verifies
+catch-up, then submits the same pending transaction to primary and peer and
+mines two distinct blocks from the same parent. Equal-work forks are resolved
+by cumulative chain work (`sum(2^difficulty)`); equal-work branches use the
+lexicographically smaller tip hash. The script waits for all three nodes to
+converge. This deterministic rule is for local testing, not a production
+consensus guarantee.
+
+## Pending transaction propagation and re-queue
+
+```sh
+node scripts/live-pool-smoke.cjs
+node scripts/live-fork-smoke.cjs
+```
+
+The first command checks that a signed pending transaction reaches both peers.
+The fork smoke test also checks that a transaction included only in the losing
+branch is returned to the pending pool after reorganization, provided it is
+still valid against the selected chain state.
+
+Each node also persists its pending pool atomically beside the chain snapshot,
+using `<CHAIN_DATA>.pending.json` (for example `/data/chain.json.pending.json`).
+On startup, entries are replayed in order and independently revalidated against
+the loaded chain; duplicate, invalid, over-capacity, or no-longer-funded entries
+are discarded. Pool changes from local submissions, peers, confirmations, and
+reorganizations update this file. Deleting the node's data volume removes both
+its chain and pending-pool data.
+
+## Peer recovery and network mismatch
+
+Nodes connect over the authenticated P2P protocol (see `docs/PROTOCOL.md`). Compose wires them with `PEER_SEEDS`/`PEER_ADVERTISE`. `GET http://127.0.0.1:8080/api/peers` shows the primary's peers. Malformed frames, forged identities, network mismatch, invalid blocks, flooding and connection limits are covered by Rust tests (`cargo test p2p`), not by scripts.
+
+Restart a peer without deleting its volume; it must synchronise (headers-first) back to the primary chain:
+
+```sh
+docker compose restart node-peer-2
+docker compose exec -T node-peer-2 /usr/local/bin/blockchain-node status /data/chain.json
+```
+
+The P2P listener is exposed on `127.0.0.1:19090`. Raw TCP/JSON frames are no longer accepted there; the port speaks encrypted Noise.
+
+## Storage and crash safety
+
+The node keeps its chain in `/data/chain.db` (redb). `status` and `validate` can run via `docker compose exec` while the node is running; `validate` replays the whole chain. Set `STARTUP_VERIFY=replay` to make the node itself replay on startup. Crash test (SIGKILL while mining, then restart and verify):
+
+```sh
+ROUNDS=15 node scripts/live-crash-smoke.cjs
+```
+
+Note: block timestamps may run at most 120 s ahead of the clock, so the script mines at most 8 blocks per round and later rounds can mine nothing on a long-running devnet; use a fresh volume (`docker compose down -v`) for a full run.
+
+## Process split (gateway and miner)
+
+`blockchain-node node` is the core (chain, P2P, RPC). `gateway` is the public entry that forwards a fixed route whitelist to the node, rate-limits per client and never exposes `/mine` or `/peers`. `miner` talks RPC only.
+
+```sh
+docker compose --profile split up -d node gateway   # gateway on 127.0.0.1:8084
+node scripts/live-split-smoke.cjs                   # whitelist, 404s, 429 flood, miner --count 2
+```
+
+## Configuration, networks, pruning
+
+Settings come from CLI flags, then environment, then a JSON file (`--config` / `CONFIG_FILE`; sections `p2p`, `rpc`, `storage`, `mining`). `NETWORK=devnet|testnet|mainnet` selects ports, genesis and chain ID; testnet and mainnet genesis are embedded and hash-pinned. `PRUNING=archive|full|pruned` with `KEEP_BLOCKS`. Database tools: `blockchain-node db info|verify|prune|migrate|import-json --from chain.json|backup --to PATH` (`--data PATH`; `prune`, `migrate`, `import-json` need the node stopped).
+
+## Stop
+
+```sh
+docker compose down
+```
+
+Volumes are retained by default. Do not add `--volumes` unless intentionally
+resetting the devnet data.

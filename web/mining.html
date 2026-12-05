@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark light">
+  <meta name="description" content="User-controlled local devnet browser miner"><title>Mining | Blockspace</title><link rel="stylesheet" href="styles.css"><script type="module" src="app.js"></script>
+</head>
+<body><a class="skip-link" href="#main">Skip to main content</a><header class="topbar">
+  <a class="brand" href="/" aria-label="Blockspace Explorer"><span class="brand-mark" aria-hidden="true">B</span><span>BLOCKSPACE<span class="brand-sub">LOCAL DEVNET</span></span></a>
+  <nav aria-label="Main navigation"><a href="/">Explorer</a><a href="/wallet.html">Wallet</a><a href="/mining.html" aria-current="page">Mining</a></nav>
+  <div class="connection"><span class="pulse" aria-hidden="true"></span><span id="connection-label">Connecting</span><button id="refresh-button" class="icon-button" type="button" aria-label="Refresh network data">↻</button></div>
+</header><main id="main"><section class="hero"><div><p class="eyebrow">OPT-IN COMPUTE · WEB WORKER</p><h1>Browser <span>miner.</span></h1><p class="hero-copy">Start hash search explicitly. Each start searches for one block candidate; you can stop it or close the tab at any time.</p></div><span class="tag tag-warn">LOCAL DEVNET</span></section>
+  <section class="stats-grid" aria-label="Mining network"><article class="stat-card"><span class="stat-label">CHAIN HEIGHT</span><strong id="height-value">—</strong><span class="stat-foot">latest confirmed block</span></article><article class="stat-card"><span class="stat-label">CHAIN ID</span><strong id="chain-value" class="stat-text">—</strong><span class="stat-foot">active network</span></article><article class="stat-card"><span class="stat-label">PENDING TX</span><strong id="pending-value">—</strong><span class="stat-foot">pending transactions</span></article><article class="stat-card"><span class="stat-label">NODE API</span><strong id="api-value" class="api-state">OFFLINE</strong><span id="tip-value" class="stat-foot mono">tip: —</span></article></section>
+  <div id="global-status" class="status-line" role="status" aria-live="polite">Waiting for node connection.</div>
+  <section class="panel miner-panel" id="miner"><div class="section-head"><div><p class="eyebrow">ONE BLOCK PER START</p><h2>Mining controls</h2></div><span class="tag tag-warn">TEST COIN REWARD</span></div>
+    <p class="muted">This devnet's PoW difficulty is above zero; block discovery time depends on your CPU. Each block found pays a test coin reward (with no monetary value) to the address below through a coinbase transaction. Mining stops after finding one candidate.</p>
+    <label for="miner-address">Reward address (uses the open wallet if blank)</label><input id="miner-address" name="miner-address" type="text" inputmode="text" autocomplete="off" spellcheck="false" pattern="[0-9a-fA-F]{64}" placeholder="64-character hex address"><label for="cpu-limit">Search intensity <output id="cpu-label">Medium</output></label><input id="cpu-limit" name="cpu-limit" type="range" min="1" max="4" value="2">
+    <div class="miner-readout"><span class="miner-orb" id="miner-orb" aria-hidden="true">⌁</span><div><strong id="miner-state">Stopped</strong><span id="hashrate">Worker not ready</span></div></div>
+    <div class="miner-actions"><button id="start-miner" class="button button-primary" type="button">Start mining</button><button id="stop-miner" class="button button-quiet" type="button" disabled>Stop</button></div><p id="miner-status" class="inline-status" role="status" aria-live="polite">CPU usage: off</p>
+  </section><footer><span>BLOCKSPACE LOCAL DEVNET · MINER</span><span>No real mining rewards or economic guarantees.</span></footer></main></body></html>
