@@ -19,7 +19,7 @@ num-bigint = "0.4"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rand = "0.8"
 redb = "5.0.1"
-snow = "0.9"
+snow = "0.10"
 
 [[bin]]
 name = "weyachain-node"
