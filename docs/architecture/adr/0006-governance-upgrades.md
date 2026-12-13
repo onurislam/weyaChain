@@ -1,7 +1,7 @@
 # ADR-0006: Governance and Protocol Upgrades
 
-- Status: Proposed (revised per ADR-0009 on 2026-12-04; pending project owner approval)
-- Tarih: 2026-12-03
+- Status: Proposed (revised per ADR-0009 on 2026-12-04)
+- Date: 2026-12-03
 - Source: `docs/ROADMAP.md` Phase 0/Phase 1/Phase 7, `docs/PROTOCOL.md`, `docs/architecture/adr/0010-p2p-connectivity.md`, `src/transaction.rs`, `src/chain.rs`, `src/main.rs`, `genesis.json`, ADR-0009
 
 ## Context

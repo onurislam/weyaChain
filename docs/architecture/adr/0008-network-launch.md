@@ -1,7 +1,7 @@
 # ADR-0008: Network Launch Path and Exit Criteria
 
-- Status: Proposed (revised per ADR-0009 on 2026-12-04; pending project owner approval)
-- Tarih: 2026-12-03
+- Status: Proposed (revised per ADR-0009 on 2026-12-04)
+- Date: 2026-12-03
 - Source: `docs/ROADMAP.md` Phase 8, `docs/DEVNET.md`, `genesis.json`, ADR-0009 (supersedes ADR-0003/0004/0005), ADR-0006, ADR-0007
 
 ## Context
@@ -11,7 +11,7 @@
 This ADR defines the sequence of stages and the exit criteria for each; it does not change code, compose, or scripts.
 
 
-> **ADR-0009 revision (2026-12-04):** This ADR was updated to match the accepted decision package in ADR-0009 (PoW, probabilistic finality, no PoS/PoA, worthless test coin). The stages were rewritten for the PoW path. ADR-0009 selects PoW "through the end of the open testnet"; a mainnet stage is considered only if assumption A-1 (worthless coin) changes, at which point consensus is reopened as ADR-0010.
+> **ADR-0009 revision (2026-12-04):** This ADR was updated to match the accepted decision package in ADR-0009 (PoW, probabilistic finality, no PoS/PoA, worthless test coin). The stages were rewritten for the PoW path. ADR-0009 selects PoW "through the end of the open testnet"; a mainnet stage is considered only if assumption A-1 (worthless coin) changes, at which point consensus is reopened in a new ADR.
 
 ## Options
 

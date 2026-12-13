@@ -1,7 +1,7 @@
 # ADR-0001: Public Network Use Case
 
 - Status: Accepted (scope expanded by ADR-0009: transaction format will be typed and versioned)
-- Tarih: 2026-12-03
+- Date: 2026-12-03
 - Source: `docs/ROADMAP.md` Phase 0, `docs/PROTOCOL.md`, `src/transaction.rs`, `src/chain.rs`
 
 ## Context

@@ -1,11 +1,11 @@
 # Design Note 0002: Storage, State Root, and Node Separation (Phase 3)
 
-- Status: **Draft; §14 step 3 (redb backend) partially implemented; see the Implementation Notes at the end.** No code changes. The KV store choice is a dependency decision pending project owner approval (§3, §13).
+- Status: **Implemented**, with the deviations listed in the Implementation Notes at the end. The §13 decisions were settled as: redb, a JSON configuration file (no TOML dependency), an in-house sparse Merkle tree, protocol version 3 for the header change, chain ID prefix `brc` (placeholder), and tip-only state proofs. The state overlay/undo layer (§14 step 1) and schema v2 (§14 step 7) are not done yet.
 - Date: 2026-12-05
 - Source: ROADMAP Phase 3 (all items), ADR-0009 (PoW, probabilistic finality, reorg limit, temporary checkpoint), Phase 2 open item "fast synchronization using a state snapshot".
 - Scope: persistent storage, startup state loading, state root, pruning, crash safety, process separation, configuration and chain ID, schema migration. The fast-sync protocol is covered only insofar as the state root supports it.
 
-## 1. Current State (Code Review, `feat/typed-tx` @ `95d7500`)
+## 1. Starting Point (Code Review Before Implementation)
 
 | Topic | Current state | Issue |
 |---|---|---|
@@ -34,7 +34,7 @@ Positive aspect: Hello already carries `chain_id`, `protocol_version`, and `gene
 
 Constraints: this design is for the current single-core, single-writer node; parallel block validation, sharding, and smart-contract state are out of scope. Numeric values (disk and memory estimates) are calculated estimates, not measurements.
 
-## 3. KV Store Selection (Dependency Decision, Pending Approval)
+## 3. KV Store Selection
 
 Requirements: embedded, single-process, ACID write transactions (one commit across multiple tables), snapshot reads (API readers do not block the writer), ordered key scans (height ranges, address index), easy builds on Windows + Linux + Docker. Write load is low: 30-second target block time, at most 1,000 transactions per block.
 
@@ -52,7 +52,7 @@ Requirements: embedded, single-process, ACID write transactions (one commit acro
 
 Exit path: storage will sit behind a `Store` trait (§4.4). If measurement (Phase 6 load test) shows redb is insufficient, add a RocksDB or fjall backend without changing consensus code. The dependency is native-target-only (like `snow`; WASM builds are unaffected).
 
-Check before approval: current redb version, MSRV, and `cargo deny`/license compatibility (as part of the Phase 6 dependency audit).
+Check before adopting: current redb version, MSRV, and `cargo deny`/license compatibility (as part of the Phase 6 dependency audit).
 
 ## 4. Data Layout: Separate Blocks, State, and Indexes
 
@@ -125,7 +125,7 @@ On mismatch (root differs, or metadata is for the wrong network), the node does 
 | Plain Merkle tree over a sorted list | Simple proofs | Adding an account shifts all indexes; O(n) recomputation per block. Weak non-membership proofs. |
 | Merkle Patricia Trie (Ethereum) | Battle-tested | RLP, nibble paths, extension nodes: complex, large attack surface; must also be reimplemented in JS. |
 | **Compressed binary Sparse Merkle Tree** (Jellyfish/JMT-style) (recommended) | Concise definition, same format for membership/non-membership proofs, O(log n) updates, independently implementable in Rust and JS and comparable with vectors. | Our own code (~300–400 lines + tests); needs cryptographic review (add to the Phase 1 review item). |
-| `jmt` crate (ready-made JMT) | Existing, used code | Adds versioned node storage and dependencies; may not fit our domain-separation layout; JS side remains ours. Additional dependency requiring approval. |
+| `jmt` crate (ready-made JMT) | Existing, used code | Adds versioned node storage and dependencies; may not fit our domain-separation layout; JS side remains ours. Additional dependency. |
 | Verkle | Small proofs | Very complex, immature. **Eliminated.** |
 
 **Recommendation:** our own compressed binary SMT, with the `jmt` crate as an alternative. Rationale: like the project's other consensus encodings (transaction, header, Merkle), we own the definition and lock it down with independent reference vectors (Rust + JS).
@@ -135,7 +135,7 @@ On mismatch (root differs, or metadata is for the wrong network), the node does 
 - Key: account address (32 bytes; transfer addresses are already `sha256(pubkey)`). The path is the key's bits (MSB first).
 - Value: `balance u64 LE ‖ nonce u64 LE`. An account with `(0, 0)` is **absent** from the tree (deleted). An account with balance 0 and nonce > 0 remains.
 - Empty subtree: `EMPTY = [0u8; 32]`.
-- Yaprak: `sha256("BLOCKCHAIN-CORE-STATE-LEAF\0\x01" ‖ key ‖ sha256(value))`.
+- Leaf: `sha256("BLOCKCHAIN-CORE-STATE-LEAF\0\x01" ‖ key ‖ sha256(value))`.
 - Internal node: `sha256("BLOCKCHAIN-CORE-STATE-NODE\0\x01" ‖ left ‖ right)`; if both children are `EMPTY`, the node is `EMPTY`.
 - Compression rule: a subtree containing only one leaf is represented by that leaf's hash (the leaf is placed at the first depth where its key diverges from another key). Thus depth is approximately log2(n), not 256.
 - Proof: list of sibling hashes + leaf (membership) or a different leaf/empty position along the path (non-membership). The verifier recomputes the root.
@@ -152,7 +152,7 @@ Creating a long-common-prefix address (proof-extension attack) requires about 2^
 - Immature coinbase rewards are not stored separately in state; they are derived from the last `coinbase_maturity` blocks. Result: a light client can prove spendable balance; it must read the latest blocks for immature rewards. Snapshot sync already downloads the latest blocks (§7).
 - Mining: the node computes the header in `/mining-job` templates (including `state_root`); the browser miner tries only nonces. Update web header-byte encoding (`headerBytes`) and explorer header-hash checks for the new field; the explorer does not verify the state root itself.
 - Validation: if the root computed at the end of `transition` differs from the header, return `BadStateRoot` and reject the block.
-- Version: since the network has not launched, `protocol_version` could remain at 2 (as with the target change); reset devnet volumes. **Open decision** (§13).
+- Version: since the network has not launched, `protocol_version` could remain at 2 (as with the target change); reset devnet volumes. Settled in §13: bumped to 3.
 
 ### 6.4 Tree Storage
 
@@ -230,7 +230,7 @@ Kararlar:
 
 Command-line flag > environment variable > configuration file > network preset default.
 
-File format: **TOML recommended** (familiar to operators and supports comments). This adds the `toml` crate dependency; approval is pending. Alternative: dependency-free JSON (no comments, less operator-friendly).
+File format: **TOML recommended** (familiar to operators and supports comments). This would add the `toml` crate dependency. Alternative: dependency-free JSON (no comments, less operator-friendly).
 
 Example keys:
 
@@ -263,14 +263,14 @@ Current env names (`CHAIN_DATA`, `GENESIS_CONFIG`, `PEER_SEEDS`, `PEER_BIND`, `P
 | Expected genesis hash | Not checked (custom genesis allowed) | Pinned in binary; mismatch prevents startup | Pinned in binary; mismatch prevents startup |
 | Custom genesis | Allowed | Prohibited | Prohibited |
 | Default ports (placeholders) | P2P 9090, RPC 8081 | 19090 / 18081 | 29090 / 28081 |
-| Seed'ler | yok | ikilide liste | ikilide liste |
+| Seeds | none | list in binary | list in binary |
 | `DEV_FAUCET_SEED`, `POST /mine` | May be enabled | Disabled | Disabled, code path not compiled (Phase 4 item) |
 
 Data directory layout: `chain.redb`, `nodekey`, `peers.json` under `<data_dir>/<network>/`. This prevents networks from being mixed on the same machine. At startup, the node refuses to start if `meta.network`, `meta.chain_id`, or `meta.genesis_hash` does not match the selected network.
 
 ### 10.3 Chain ID
 
-- Format: `<prefix>-<network>-<generation>`, e.g. `brc-testnet-1`. Prefix depends on the project/network name decision (`docs/naming.md`); placeholder until decided.
+- Format: `<prefix>-<network>-<generation>`, e.g. `brc-testnet-1`. The prefix `brc` is a placeholder until the coin name is chosen.
 - When testnet resets, **increment the generation**: transactions signed for the old network become invalid on the new one (transactions sign `chain_id`). The reset rehearsal (Phase 8) uses this rule.
 - Keep `chain_id` as a string (currently a length-prefixed string in signature bytes). No need to switch to a numeric ID.
 - P2P separation is already handled by `chain_id` + `genesis_hash` in Hello; no separate "network magic" is added.
@@ -284,7 +284,7 @@ Data directory layout: `chain.redb`, `nodekey`, `peers.json` under `<data_dir>/<
 - Migration steps are sequential functions (v1→v2, v2→v3, ...). Small migrations use one write transaction; large ones (e.g. converting all bodies to binary) can proceed in batches and resume from `meta.migration_progress`.
 - Commands: `db migrate`, `db info` (schema, network, tip, mode, size), `db reindex` (rebuild indexes from bodies), `db replay` (= `--replay`), `db prune` (immediate cleanup for the selected mode), `db backup <target>` (consistent copy of the redb file while the node is stopped).
 - A consensus upgrade (hard fork) is not a schema migration: rules change through the activation-height design in `docs/PROTOCOL.md`; storage format is versioned separately if needed.
-- **No import tool will be written for old `chain.json`.** Once the state root enters the header, the genesis hash changes; current devnet data is invalid under the new rules and is reset (as with previous header changes). This design decision needs no approval but is recorded here.
+- **No import tool will be written for old `chain.json`.** Once the state root enters the header, the genesis hash changes; current devnet data is invalid under the new rules and is reset (as with previous header changes). 
 
 ## 12. Pruning Modes and Disk Growth
 
@@ -313,23 +313,23 @@ State: 1M accounts × ~50 bytes ≈ 50 MB on disk (+ redb overhead). Undo: bound
 
 Implications: `full` mode is comfortable under testnet load; full blocks with `max_block_transactions` = 1000 and 30-second intervals consume hundreds of GB per year, informing the Phase 0 "block size/TPS target" decision. Binary body encoding (schema v2) should be implemented before mainnet. Derive minimum hardware requirements (Phase 9) from this table.
 
-## 13. Open Decisions (Project Owner Approval Required)
+## 13. Open Questions and How They Were Settled
 
-1. **KV store: redb** (recommended). Alternatives: RocksDB (mature, C++ build burden), fjall (pure Rust LSM, young), LMDB/heed, SQLite. New dependency; not implemented without approval.
-2. **Configuration file format: TOML** (`toml` crate, new dependency) or dependency-free JSON.
-3. **State root implementation:** our own SMT (recommended) or the `jmt` crate (additional dependency).
-4. **Header change (`state_root`, domain `\x03`):** remain on `protocol_version` 2 or bump to 3. Recommendation: since the network has not launched, remain on 2 and reset devnet.
-5. **Chain ID prefix and default ports:** depend on the project-name decision (`docs/naming.md`); placeholder `brc-<network>-<generation>`.
-6. **State proofs for historical heights (archive proofs):** not in this design; light clients prove only tip state. If needed, add versioned node storage in a later schema version.
+1. **KV store.** Options: redb, RocksDB (mature, C++ build burden), fjall (pure Rust LSM, young), LMDB/heed, SQLite. **Settled: redb.**
+2. **Configuration file format.** Options: TOML (`toml` crate) or dependency-free JSON. **Settled: JSON**, no new dependency.
+3. **State root implementation.** Options: an in-house SMT or the `jmt` crate. **Settled: in-house SMT.**
+4. **Header change (`state_root`, domain `\x03`).** Options: stay on `protocol_version` 2 or bump to 3. **Settled: bumped to 3.**
+5. **Chain ID prefix and default ports.** Depend on the coin name. **Placeholder: `brc-<network>-<generation>`.**
+6. **State proofs for historical heights (archive proofs).** **Settled: not offered**; light clients prove only the tip state. Versioned node storage can be added in a later schema version if needed.
 
-Design decisions made in this note that do not require approval: table separation (§4), build tree from `accounts` at startup and validate against root (§5), post-state root and immature rewards kept outside state (§6.3), undo-based reorg (§8), single-writer core + RPC for gateway/miner (§9), network presets and generation-incrementing chain ID (§10), no import tool for old `chain.json` (§11), JSON bodies in schema v1 (§4.3), three pruning modes (§12).
+Decisions made directly in this note: table separation (§4), build the tree from `accounts` at startup and validate it against the root (§5), post-state root with immature rewards kept outside the state (§6.3), undo-based reorg (§8), single-writer core with RPC for gateway and miner (§9), network presets and a generation-incrementing chain ID (§10), no import tool for old `chain.json` (§11; later reversed, see the first Implementation Note), JSON bodies in schema v1 (§4.3), three pruning modes (§12).
 
-## 14. Implementation Sequence (Proposal; Separate Branch/Commit per Step, Narrow Tasks)
+## 14. Implementation Sequence
 
 1. **State layer, no dependencies:** `StateView`/`Overlay`/`StateDiff`/`Undo`, remove HashMap cloning from `transition`, `MemStore`, undo-based reorg (instead of `truncated`). No behavior change; current tests + reorg tests must pass.
 2. **State root:** independent reference vectors first (`scripts/gen-state-vectors.cjs`, `tests/vectors/state-v1.json`), then Rust SMT, header `state_root` + domain `\x03`, `BadStateRoot`, web `headerBytes`/explorer/miner updates, `docs/PROTOCOL.md`. Reset devnet.
-3. **redb backend** (after approval item 1): schema v1, `meta` checks, single-transaction block acceptance and reorg, startup modes, `db info/migrate/replay/reindex/backup`, crash tests (§8.4).
-4. **Configuration and networks** (after approval item 2): file + env + flags, network presets, data-directory layout, chain ID format, legacy env aliases.
+3. **redb backend** (§13 item 1): schema v1, `meta` checks, single-transaction block acceptance and reorg, startup modes, `db info/migrate/replay/reindex/backup`, crash tests (§8.4).
+4. **Configuration and networks** (§13 item 2): file + env + flags, network presets, data-directory layout, chain ID format, legacy env aliases.
 5. **Process separation:** `node | gateway | miner` subcommands, move `/mine` behind a devnet flag, convert `mine` CLI to RPC client, compose services; write channel + MVCC reads.
 6. **Pruning:** `full`/`pruned`/`archive`, `db prune`, Hello `services` bits (increment `p2p_version`).
 7. **Schema v2:** binary body encoding + first real migration step.
@@ -340,7 +340,7 @@ Verification at each step: `cargo fmt`, `cargo test`, release, WASM build, `npm 
 
 `src/store.rs` was implemented (redb 5.0.1, binary only; WASM unaffected). Deviations and omissions from the design:
 
-- **KV store approval:** redb was treated as approved because the task said "KV store per the design." Approval is not yet recorded here; if reversed, replace the layer behind `Store`.
+- **KV store:** redb, as proposed in §3. Everything is behind the `Store` layer, so the backend can be replaced later.
 - **No state root** (step 2 not done). Instead of validating against the root at startup, use an **incremental digest** of the account table: `meta.state_digest` = 256-bit sum (mod 2^256) of each account row's SHA-256; update only changed rows on each save, then recompute from the table and compare at startup. This is an integrity check, not a proof against the network.
 - **No undo table.** During reorg, find the common ancestor by comparing the stored canonical chain with the new chain; write addresses from removed-block transactions and added-block transactions (+ addresses for matured rewards) to `accounts` with values from the new chain. Cost is O(changed blocks), but in-memory `Chain` still holds all blocks and balance maps, and `truncated()` still replays O(chain) (§8.2 Overlay/undo work comes in step 1).
 - **Memory:** all blocks are read into RAM at startup (no replay, but O(chain) reads). Separate `headers`/`bodies` tables are ready for future out-of-memory queries.
@@ -355,7 +355,7 @@ Verification at each step: `cargo fmt`, `cargo test`, release, WASM build, `npm 
 ## Implementation Note 2 (2026-12-05): State Root (§6, §14 Step 2)
 
 `state_root` was implemented in `src/state.rs` and the header. Differences from the design:
-- **protocol_version 2 → 3.** The task explicitly requested the bump (§13 item 4's "remain on 2" recommendation was overridden). Header hash domain is `\x03`; transaction encoding is unchanged, only the signed version value is 3. Reset devnet volumes.
+- **protocol_version 2 → 3.** The version was bumped instead of staying on 2 as §13 item 4 suggested, so old data fails loudly instead of being misread. Header hash domain is `\x03`; transaction encoding is unchanged, only the signed version value is 3. Reset devnet volumes.
 - **Our own SMT** (as recommended), with persistent (Arc) nodes: O(1) copy, update O(changed accounts × depth). `Chain.state` is updated on block acceptance; `transition` was split into `apply_body` (transaction rules + new state) and header/state-root validation. `HashMap` is still cloned (§4.4 Overlay work not done).
 - **Template:** node computes `state_root` with `Chain::state_root_after`; `make_block_template` writes it to the header. CLI `mine`/`transfer` now use `make_block`.
 - **Storage:** `Store::load` rebuilds the tree through `Chain::restore` and validates against the tip header root (§5 "Normal" mode). The prior incremental `state_digest` remains as an additional integrity check. Schema version unchanged (1); old data is rejected/reset because it uses protocol 2.

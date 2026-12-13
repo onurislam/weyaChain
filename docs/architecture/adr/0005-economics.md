@@ -1,7 +1,7 @@
 # ADR-0005: Economics — Supply, Rewards, Fees, Genesis Allocation, and Vesting
 
 - Status: Superseded by ADR-0009 (PoW + test coin reward; PoS issuance out of scope)
-- Tarih: 2026-12-03
+- Date: 2026-12-03
 - Source: `docs/ROADMAP.md` Phase 0/Phase 1/Phase 5, `docs/PROTOCOL.md`, `genesis.json`, `src/chain.rs`, `src/transaction.rs`, `src/main.rs`, ADR-0003
 
 ## Context

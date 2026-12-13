@@ -3,8 +3,7 @@
 The local Compose environment runs one primary node and two peer nodes on the
 `browser-first-local-devnet-v2` chain. The devnet starts at an 8-bit PoW target (retargets every 10 blocks toward 30 s blocks, never easier than the start)
 and pays a placeholder test-coin block reward plus transaction fees (genesis `block_reward`/`min_fee`/`coinbase_maturity`, no real value; rewards are spendable after `coinbase_maturity` blocks); it is intended for local integration testing only.
-Coin metadata is committed into the genesis hash. After changing genesis/coin metadata, reset the devnet volumes/data; snapshots made under the previous genesis are incompatible and report `genesis mismatch`.
-Coin metadata is committed into the genesis hash. After changing genesis/coin metadata, reset the devnet volumes/data; snapshots made under the previous genesis are incompatible and report `genesis mismatch`.
+Coin metadata and chain parameters are committed into the genesis hash. After changing the genesis file, reset the devnet volumes; data created under the previous genesis is refused with `genesis mismatch`.
 
 ## Start and inspect
 
@@ -38,7 +37,7 @@ node scripts/live-fork-smoke.cjs
 This pauses a peer while the primary mines two blocks, resumes it and verifies
 catch-up, then submits the same pending transaction to primary and peer and
 mines two distinct blocks from the same parent. Equal-work forks are resolved
-by cumulative chain work (`sum(2^difficulty)`); equal-work branches use the
+by cumulative chain work (the sum of `2^256 / (target + 1)`); equal-work branches use the
 lexicographically smaller tip hash. The script waits for all three nodes to
 converge. This deterministic rule is for local testing, not a production
 consensus guarantee.
@@ -55,7 +54,7 @@ The fork smoke test also checks that a transaction included only in the losing
 branch is returned to the pending pool after reorganization, provided it is
 still valid against the selected chain state.
 
-Each node also persists its pending pool atomically beside the chain snapshot,
+Each node also persists its pending pool atomically beside its chain data,
 using `<CHAIN_DATA>.pending.json` (for example `/data/chain.json.pending.json`).
 On startup, entries are replayed in order and independently revalidated against
 the loaded chain; duplicate, invalid, over-capacity, or no-longer-funded entries

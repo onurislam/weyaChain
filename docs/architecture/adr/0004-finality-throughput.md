@@ -1,7 +1,7 @@
 # ADR-0004: Finality, Block Time, Block Size, and TPS Targets
 
 - Status: Superseded by ADR-0009 (probabilistic finality, estimated 30-second block target)
-- Tarih: 2026-12-03
+- Date: 2026-12-03
 - Source: `docs/ROADMAP.md` Phase 0/Phase 1/Phase 3/Phase 6, `docs/PROTOCOL.md`, `src/block.rs`, `src/chain.rs`, `src/main.rs`, ADR-0003
 
 ## Context

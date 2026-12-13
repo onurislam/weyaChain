@@ -1,8 +1,8 @@
 # ADR-0009: Accepted Decision Package (Scope, Consensus, Finality, Coin Name)
 
 - Status: Accepted
-- Tarih: 2026-12-03
-- Decision owner: project owner ("let's do it as you suggested")
+- Date: 2026-12-03
+- Decision owner: project owner
 - Supersedes: ADR-0003 (Superseded), ADR-0004 (Superseded), ADR-0005 (Superseded). Approves and expands ADR-0001.
 - Rationale: independent review of the PoA→PoS proposal and of `src/block.rs` and `src/chain.rs`.
 
@@ -10,7 +10,7 @@
 
 An earlier proposal was to start with PoA in Phase 0 and move to PoS. Review found this weak for the following reasons: PoS is the most expensive component for a team of this size (a very small team); staking a worthless testnet coin provides no security; consensus would be implemented twice; the browser-mining vision would be lost; and a 12-second slot was based on Ethereum, not measurement.
 
-This decision assumes the network is a **test/showcase network with no real monetary value** (A-1). If this assumption changes, the consensus decision will be reopened as ADR-0010.
+This decision assumes the network is a **test/showcase network with no real monetary value** (A-1). If this assumption changes, the consensus decision will be reopened in a new ADR.
 
 ## Decisions
 

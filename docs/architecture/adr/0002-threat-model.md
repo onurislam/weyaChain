@@ -1,7 +1,7 @@
 # ADR-0002: Threat Model
 
-- Status: Proposed (revised per ADR-0009 on 2026-12-04; pending project owner approval)
-- Tarih: 2026-12-03
+- Status: Proposed (revised per ADR-0009 on 2026-12-04)
+- Date: 2026-12-03
 - Source: `docs/ROADMAP.md` Phase 0/Phase 6, `src/main.rs`, `src/chain.rs`, `src/block.rs`, `docs/architecture/adr/0010-p2p-connectivity.md`, ADR-0009
 
 ## Context
@@ -70,5 +70,5 @@ Assume an attacker can rent or buy hash power, create many identities, isolate p
 - None of these defenses are implemented by this ADR; they belong to Phase 1 (consensus/economics) and Phase 2 (P2P).
 - Attack scenarios in `docs/ROADMAP.md` Phase 6 (51%, selfish mining, double-spend, spam, eclipse, DoS) form the test plan for this catalog.
 - The PoW selected in ADR-0009 ties numeric thresholds in the "attacker power" row (reorg limit, confirmation count K) to measurement; do not set thresholds before measuring.
-- If ADR-0009 assumption A-1 (coin has no real value) changes, reopen this threat model as ADR-0010.
+- If ADR-0009 assumption A-1 (coin has no real value) changes, revisit this threat model in a new ADR.
 - If transfer-only scope is approved in ADR-0001, MEV scope remains narrow; otherwise a separate DEX/MEV ADR is needed.

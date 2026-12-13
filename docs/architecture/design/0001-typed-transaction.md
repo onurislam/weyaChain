@@ -1,7 +1,7 @@
 # Design Note 0001: Typed and Versioned Transaction
 
-- Status: **4 open questions accepted (defaults; see §7).** Step 1 (enum, kind byte, genesis type, `verify_strict`) and step 2 (coinbase, `block_reward`) were implemented on `feat/typed-tx`; since protocol_version 2 had not yet shipped on this branch, Coinbase was added as kind 2. Step 3 (fee, minimum fee, maturity, adding fees to coinbase) was also implemented.
-- Tarih: 2026-12-03
+- Status: **Implemented.** The four open questions in §7 were accepted with their default answers. Steps 1–3 (enum and kind byte, genesis type, `verify_strict`, coinbase and `block_reward`, fees, minimum fee and maturity) are in the code. Because protocol version 2 had not shipped when the coinbase was added, Coinbase took kind `0x02`. The current protocol version is 3 (see `docs/PROTOCOL.md`).
+- Date: 2026-12-03
 - Source: ADR-0009 (decision 2), ROADMAP Phase 1
 - Scope: transaction format. Block rewards, fee policy, and tokens are in this note's *preparatory* scope; implementation is handled separately.
 

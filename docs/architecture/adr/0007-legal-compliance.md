@@ -1,7 +1,7 @@
 # ADR-0007: Legal and Compliance Risk Register
 
-- Status: Proposed (revised per ADR-0009 on 2026-12-04; pending project owner approval)
-- Tarih: 2026-12-03
+- Status: Proposed (revised per ADR-0009 on 2026-12-04)
+- Date: 2026-12-03
 - Source: `docs/ROADMAP.md` Phase 0/Phase 9, `docs/PROTOCOL.md`, `docs/DEVNET.md`, `docs/architecture/adr/0010-p2p-connectivity.md`, `genesis.json`, `src/main.rs`, `web/`, ADR-0001, ADR-0009
 
 > **This document is not legal advice.** The risk areas and review items are intended to prepare for assessment by qualified counsel; it reaches no legal conclusion and makes no exemption or licensing decision for any jurisdiction.
@@ -13,7 +13,7 @@ The public network includes native-asset issuance (genesis), fee/reward economic
 
 > **ADR-0009 revision (2026-12-04):** This ADR was updated to match the accepted decision package in ADR-0009 (PoW, probabilistic finality, no PoS/PoA, worthless test coin). The risk register remains valid; only PoS/validator/ADR-0005 references were updated to ADR-0009.
 
-**Scope note:** ADR-0009 defines the network as a test/showcase network with no real monetary value (A-1). Under this assumption, not every review in this ADR is required; only the subset needed for an open testnet (risk disclosure and "worthless coin" label, terms of use, data protection/logging policy, faucet abuse controls, wallet and key security, dependency audit) is mandatory. The full list (token classification, licensing, KYC/AML, tax) applies if the coin gains real value or a mainnet is planned; that also reopens the consensus decision under ADR-0010.
+**Scope note:** ADR-0009 defines the network as a test/showcase network with no real monetary value (A-1). Under this assumption, not every review in this ADR is required; only the subset needed for an open testnet (risk disclosure and "worthless coin" label, terms of use, data protection/logging policy, faucet abuse controls, wallet and key security, dependency audit) is mandatory. The full list (token classification, licensing, KYC/AML, tax) applies if the coin gains real value or a mainnet is planned; that also reopens the consensus decision in a new ADR.
 
 ## Options
 

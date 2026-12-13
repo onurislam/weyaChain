@@ -1,32 +1,24 @@
 # Protocol Notes
 
-## Prototip v1
+This document describes the rules a WeyaChain node enforces and the byte-level encodings that hashes and signatures are computed over. When this file and the code disagree, the code and the reference vectors in `tests/vectors/` win, and this file should be fixed.
 
-> Note: The "no block reward" and "fee/reward" statements apply to v1; see "Block Reward (Coinbase) Rules" below for rewards.
->
-> Note: The following describes the v1 prototype. For transaction format and signature/hash encoding, see "Typed Transaction Encoding (protocol v2)" below; that section takes precedence in case of conflict. The statement here that "transaction signature and hash encodings do not change" does not apply to v2.
+All byte layouts use little-endian integers and UTF-8 strings unless stated otherwise. Consensus hashes are never computed over JSON; JSON is only the transport and storage form.
 
-- `chain_id` comes from the genesis configuration and is covered by the transaction signature; a transaction signed with another chain ID is rejected.
-- `protocol_version` comes from the genesis configuration and is included in the transaction signature. A node accepts only transactions matching its version.
-- Genesis balances are loaded from the `allocations` field in `genesis.json`. Multiple allocations may target the same address; arithmetic overflow in the total is an error.
-- `amount` and `fee` are integers expressed in the smallest unit; the wallet/UI applies decimal formatting only for display.
-- The main coin is defined by the required `coin` object in `genesis.json` (`name`, `symbol`, `decimals`); decimals are for display only. The genesis hash commitment is placed in the genesis header's `prev_hash` field: `BLOCKCHAIN-CORE-GENESIS-COIN\0\x01`, little-endian u32 byte lengths and UTF-8 for name/symbol, followed by the decimals byte, all hashed with SHA-256. The genesis hash is this header hash. Headers other than genesis, transaction signature/hash encodings, and Merkle encodings are unchanged. Loading a snapshot from a different genesis returns an explicit `genesis mismatch` error.
-- This prototype version has no block reward, and transaction fees must be zero. Nonzero fees are rejected. No block reward or fee accounting is added until a fee/reward model is decided separately.
-- `difficulty` is a devnet parameter and remains constant across blocks. The current `browser-first-local-devnet-v2` network uses 8-bit difficulty; this is for prototyping only and does not imply network security.
-- Each block timestamp must be greater than the previous block's and no more than 120 seconds ahead of validation time. This tolerance is fixed in protocol v1.
-- v1 does not adjust difficulty: the genesis difficulty remains unchanged throughout the chain. A target block time/dynamic adjustment policy will not be set without real testnet measurements and attack analysis.
-- Consensus hashes are not derived from JSON. Block headers, transactions, and Merkle leaves/nodes are hashed with SHA-256 using `BLOCKCHAIN-CORE-*` domain-separation prefixes and the v1 version byte, with numbers encoded little-endian. The empty Merkle root is 32 zero bytes; a single leaf is still domain-separated; an odd number of nodes causes the last leaf to be duplicated.
-- The mining API accepts a cancellation callback and cannot advance to another attempt at nonce `u64::MAX`; this is returned as an error.
-- This consensus hash/Merkle change is incompatible with old snapshots. The prototype does not convert old snapshots automatically; use a separate Docker volume for the new protocol and preserve the old volume.
-- The snapshot JSON format is versioned with `snapshot_version: 1`. Unknown, missing, or malformed snapshots are rejected at startup; the node never silently starts from genesis. Data is written to a temporary file in the same directory, synced, and atomically renamed into place.
-- Single-node CLI commands are `init`, `status`, `mine`, `transfer`, and `validate`. The transfer private key is a 32-byte hex seed explicitly supplied by the user as a CLI argument; real keys should not be exposed in shell history or the process list. The faucet seed appears in status output only with the explicit `DEV_FAUCET_SEED=local-test-seed-v1` devnet marker.
-- The browser explorer is served from `web/`. The wallet generates an Ed25519 WebCrypto key and exports the PKCS#8 private key to an encrypted JSON backup using a key derived from the user's password with PBKDF2-SHA-256 (310,000 iterations) and AES-256-GCM. The raw key is never sent to the API.
-- When started by the user, the browser miner searches block-header nonce hashes in a Worker; it fetches work from `/mining-job` and submits candidates to `/blocks`. The node revalidates all block rules. Current devnet difficulty is 8; mining has no reward and provides no economic security.
-- The browser calls the API through the same-origin `/api/` reverse proxy. The static UI and API are served by local Docker Compose at `http://127.0.0.1:8080`.
-- Native P2P: see "P2P protocol (v2)" below (authenticated, encrypted, headers-first). The wire v1 snapshot prototype was removed.
-- Sync switches to the chain with more cumulative work using headers-first synchronization; the chain is validated by replay, and the genesis hash, reorg limit, and checkpoints are enforced.
+## Overview
 
-## Typed Transaction Encoding (protocol v2)
+- **Network identity.** `chain_id` and `protocol_version` come from the genesis configuration and are part of every transfer signature, so a transaction signed for another network or protocol version is rejected. A node refuses to build a chain with a protocol version other than its own (currently 3).
+- **Genesis.** Balances come from the `allocations` list in the genesis file. Several allocations may target the same address; overflow of the total is an error. The main coin is defined by the required `coin` object (`name`, `symbol`, `decimals`).
+- **Genesis commitment.** The coin metadata and chain parameters are committed into the genesis header's `prev_hash` field as `SHA256("BLOCKCHAIN-CORE-GENESIS-COIN\0\x05" || len(name) u32 || name || len(symbol) u32 || symbol || decimals u8 || block_reward || min_fee || coinbase_maturity || target_block_time || retarget_interval || max_block_transactions || max_reorg_depth)`, the parameters as u64. Nodes that disagree on any of these values therefore have different genesis hashes and cannot join the same network; loading data from another genesis fails with `genesis mismatch`.
+- **Amounts.** `amount` and `fee` are integers in the smallest unit. `decimals` affects display only.
+- **Timestamps.** A block timestamp must be strictly greater than its parent's and at most 120 seconds ahead of the validating node's clock.
+- **Hashing.** Block headers, transactions, Merkle nodes and state-tree nodes are hashed with SHA-256 under `BLOCKCHAIN-CORE-*` domain-separation prefixes that carry a version byte. The empty Merkle root is 32 zero bytes, a single leaf is still domain-separated, and an odd number of nodes duplicates the last one.
+- **Mining.** The mining loop can be cancelled and returns an error instead of wrapping at nonce `u64::MAX`. The browser miner runs in a Web Worker: it fetches a template from `/mining-job` and submits candidates to `/blocks`, and the node revalidates every rule. Devnet difficulty is low and gives no economic security.
+- **CLI.** Single-node commands are `init`, `status`, `mine`, `transfer`, `validate` and `db`. `transfer` takes the sender's 32-byte hex seed as an argument, so never use a real key this way: it ends up in shell history and the process list. The devnet faucet seed is printed only when `DEV_FAUCET_SEED=local-test-seed-v1` is set.
+- **Wallet.** The browser wallet generates an Ed25519 key with WebCrypto and stores it as an encrypted JSON backup: PKCS#8 encrypted with AES-256-GCM under a key derived from the user's password with PBKDF2-SHA-256 (310,000 iterations). The key never leaves the tab, and a forgotten password cannot be recovered.
+- **Web access.** The browser reaches the API through a same-origin `/api/` reverse proxy. Local Docker Compose serves the UI and API at `http://127.0.0.1:8080`.
+- **Legacy snapshots.** Older `chain.json` snapshots (`snapshot_version: 1`) can be imported once with `db import-json`; they are replay-validated on import. See "Storage" below.
+
+## Transaction Encoding
 
 `protocol_version` is 3 (`PROTOCOL_VERSION`; the 2 → 3 transition added `state_root` to the header; see "State root"); a node refuses to build a chain using another version. v1 transactions, blocks, and snapshots are invalid (snapshots are explicitly rejected because they lack a `type` field). Transaction encoding remains as defined in v2; only the signed `protocol_version` value changed to 3. The vector filename (`tx-v2.json`) identifies the transaction encoding generation, not the protocol version. Design: `docs/architecture/design/0001-typed-transaction.md`; reference vectors: `tests/vectors/tx-v2.json` (generated independently of Rust code by `scripts/gen-tx-vectors.cjs`; Rust and `web/tests/wallet-consensus.test.js` validate the same vectors).
 
@@ -45,7 +37,7 @@ Unknown `type` or kind values are rejected, not silently ignored. Transfer and C
 - The kind byte is included in the signature, so a signature for one type cannot be reused for another. Merkle leaf/node encoding is unchanged.
 - Signatures are verified with `verify_strict` (small-order keys/nonces are rejected).
 
-### Difficulty: 256-bit target and dynamic adjustment
+## Difficulty: 256-bit Target and Dynamic Adjustment
 
 - The header carries `target` instead of `difficulty` (JSON: 64 hex characters; 32 big-endian bytes in memory). The header hash (SHA-256, domain `BLOCKCHAIN-CORE-BLOCK\0\x03`) is computed over `index u64 || prev_hash || merkle_root || state_root || timestamp u64 || target(32) || nonce u64`; a block is valid when its hash (as a big-endian number) <= target. The legacy `difficulty` remains in genesis only as the "initial difficulty (bits)": `target = 2^(256 - bit) - 1` (the same acceptance set as the old "at least N leading zero bits" rule).
 - Chain work: `work = floor(2^256 / (target + 1))` (saturated to u128), and `cumulative_work` is their sum. Fork choice remains the chain with the most total work, with the smaller tip hash breaking ties.
@@ -54,7 +46,7 @@ Unknown `type` or kind values are rejected, not silently ignored. Transfer and C
 - Timestamp: each block timestamp must be **strictly greater** than its parent and no more than 120 seconds ahead of validation time. This is stricter than median-time-past (greater than the median of the last 11 blocks); because timestamps cannot move backwards, the adjustment window cannot be manipulated backwards with a time-warp attack. No separate MTP rule was added.
 - `GET /chain-params` returns the next block's `target` (hex), `difficulty` for display (the target's leading zero bits), `target_block_time`, and `retarget_interval`.
 
-### Block limit, reorg limit, checkpoint, and other decisions
+## Block Limit, Reorg Limit and Checkpoints
 
 - `max_block_transactions` (genesis, >= 1; placeholder 1000): if the number of transactions in a block (including coinbase) exceeds this, the block is rejected with `BlockTooLarge`. It also limits signature verifications per block, serving as a transaction-validation cost limit; since transactions are close to a fixed size, the count limit is used instead of a byte limit. Block templates reserve space for coinbase.
 - `max_reorg_depth` (genesis; 0 = unlimited; placeholder 100): sync is rejected if adopting a peer's heavier chain would discard more local blocks than this value. This is a temporary centralization measure (ADR-0009, decision 3).
@@ -62,7 +54,7 @@ Unknown `type` or kind values are rejected, not silently ignored. Transfer and C
 - `sender == recipient` is allowed (no special case): the transfer costs only the fee, the nonce advances, and the balance is unchanged (`self_transfer_is_allowed_and_only_costs_the_fee` test).
 - Protocol upgrade/activation: every rule-changing release increments `protocol_version` and takes effect at an `activation_height`; the node applies the old rules up to that height and the new rules afterward. Since there is no second rule set yet, the mechanism is **not implemented**; see ADR-0006 for the design. The initial version activates at height 0 in genesis.
 
-### Block Reward (Coinbase) Rules
+## Block Reward (Coinbase) and Fees
 
 - `block_reward`, `min_fee`, `coinbase_maturity`, `target_block_time`, `retarget_interval`, `max_block_transactions`, and `max_reorg_depth` are required parameters in `genesis.json` (`block_reward` > 0, `coinbase_maturity` >= 1, `min_fee` may be 0; current values are **placeholders**: 50,000,000 / 1,000 / 5). `block_reward` is an integer in the smallest unit (current value is a **placeholder**; per ADR-0009 decision 5, numeric supply/reward will be set after measurement). It is included in the genesis commitment (`BLOCKCHAIN-CORE-GENESIS-COIN\0\x05`, after coin fields: `block_reward`, `min_fee`, `coinbase_maturity`, `target_block_time`, `retarget_interval`, `max_block_transactions`, `max_reorg_depth` as u64 LE); nodes with different rewards cannot join the same network. Snapshots carry `block_reward`; if the field is missing, they are explicitly rejected.
 - Every block except genesis starts with exactly one Coinbase; Coinbase elsewhere or a second Coinbase is rejected. `chain_id` and `protocol_version` must match the chain, `height` must match the block index, and `amount` must exactly equal `block_reward` plus all transfer fees in the block.
