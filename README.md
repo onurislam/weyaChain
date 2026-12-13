@@ -1,5 +1,7 @@
 # WeyaChain
 
+[![CI](https://github.com/onurislam/weyaChain/actions/workflows/ci.yml/badge.svg)](https://github.com/onurislam/weyaChain/actions/workflows/ci.yml)
+
 A proof-of-work blockchain written in Rust, with a wallet, an explorer and a miner that run in the browser. It is built around native-coin transfers: signed transactions, a block reward, dynamic difficulty, and account-state proofs that a light client can verify.
 
 > **Status: early prototype.** The local devnet works end to end. The testnet and mainnet genesis files are placeholders, the economic parameters are not final, and the code has not been audited. Do not use it to secure anything of value.
@@ -83,9 +85,13 @@ The transaction and state-root encodings are pinned by independent reference vec
 
 ## Contributing
 
-Issues and pull requests are welcome. Please run `cargo fmt`, `cargo clippy --all-targets` and the test suites above before opening a pull request. Changes to consensus rules or encodings need updated reference vectors and a note in `docs/PROTOCOL.md`.
+Issues and pull requests are welcome. Please run `cargo fmt`, `cargo clippy --all-targets` and the test suites above before opening a pull request; CI runs the same checks plus a WASM build and a Docker build. Changes to consensus rules or encodings need updated reference vectors and a note in `docs/PROTOCOL.md`.
 
 By submitting a contribution you agree that it is licensed under the same terms as the project (AGPL-3.0).
+
+## Security
+
+Please report vulnerabilities privately, not as public issues. See [SECURITY.md](SECURITY.md).
 
 ## License
 

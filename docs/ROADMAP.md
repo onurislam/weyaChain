@@ -15,12 +15,11 @@ Nothing has been deployed beyond a local machine yet. All economic and timing va
 The items below are the near-term priorities, roughly in order. Each links to its place in the phases further down.
 
 1. **Name the coin and regenerate the testnet genesis.** Choose the coin name and ticker, then regenerate `networks/testnet.json` with them, replace the placeholder chain ID prefix `brc`, and rename the `BLOCKCHAIN-CORE-*` domain tags in the same breaking change. (Phase 0, Phase 1)
-2. **Continuous integration.** Run `cargo fmt`, `cargo clippy`, `cargo test`, the WASM build and `npm test` on every pull request. (Phase 7)
-3. **Show confirmations in the wallet and explorer**, as ADR-0009 requires for probabilistic finality. (Phase 4)
-4. **Harden the public entry point.** TLS, authentication where needed and a versioned API description for the `gateway`. (Phase 4)
-5. **Finish the open protocol items.** Fee-based eviction when the pending pool is full, and the state overlay/undo layer so a node no longer keeps every block in memory. (Phase 1, Phase 3)
-6. **Finalise the Proposed ADRs** (threat model, governance, compliance, launch path) and write the capacity document. (Phase 0)
-7. **Closed testnet.** Run 5–10 nodes in several regions with known operators and measure block time, fork rate and sync time, then set real values for the genesis parameters. (Phase 8)
+2. **Show confirmations in the wallet and explorer**, as ADR-0009 requires for probabilistic finality. (Phase 4)
+3. **Harden the public entry point.** TLS, authentication where needed and a versioned API description for the `gateway`. (Phase 4)
+4. **Finish the open protocol items.** Fee-based eviction when the pending pool is full, and the state overlay/undo layer so a node no longer keeps every block in memory. (Phase 1, Phase 3)
+5. **Finalise the Proposed ADRs** (threat model, governance, compliance, launch path) and write the capacity document. (Phase 0)
+6. **Closed testnet.** Run 5–10 nodes in several regions with known operators and measure block time, fork rate and sync time, then set real values for the genesis parameters. (Phase 8)
 
 ## Phase 0: Decisions
 
@@ -118,7 +117,7 @@ This phase starts only after consensus and economics are settled.
 
 ## Phase 7: Operations and Infrastructure
 
-- [ ] CI: build, test, lint, format and WASM build on every pull request.
+- [x] CI: format, clippy, tests, WASM build, web tests and Docker build on every push and pull request.
 - [ ] Reproducible builds, signed release binaries and an SBOM.
 - [ ] Monitoring: metrics, logs and alerts (block production stalls, peer count, forks).
 - [ ] Seed nodes across several regions and providers.
@@ -142,9 +141,10 @@ This phase starts only after consensus and economics are settled.
 - [ ] Node operator guide with minimum hardware requirements.
 - [ ] API and SDK documentation (JavaScript and Rust) with examples.
 - [ ] Whitepaper and economic model.
+- [x] Security policy, issue and pull request templates.
 - [ ] Contribution guide, release policy and community channels.
 - [ ] Terms of use and risk disclosures for the testnet.
 
 ## Critical path
 
-Coin name and testnet genesis, then CI and the public entry point, then a closed testnet to measure real parameters. Security testing (Phase 6) runs alongside the testnet work and must be finished before an open testnet invites the public. Tokens and applications (Phase 5) wait until consensus and economics are settled.
+Coin name and testnet genesis, then the public entry point, then a closed testnet to measure real parameters. Security testing (Phase 6) runs alongside the testnet work and must be finished before an open testnet invites the public. Tokens and applications (Phase 5) wait until consensus and economics are settled.
