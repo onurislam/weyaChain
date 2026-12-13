@@ -227,11 +227,16 @@ mod tests {
     #[test]
     fn a_block_for_an_outdated_template_is_reported_stale_not_fatal() {
         let (addr, state) = node(0);
-        // two competing rounds from the same tip: the second one's parent is no longer the tip
+        // Take a template on genesis, then let the chain move two blocks ahead. The old template
+        // now yields a competing block at height 1 with less total work than the tip, so fork
+        // choice must reject it. (A single block ahead would be an equal-work tie, which the
+        // smaller tip hash may legitimately win.)
         let job: serde_json::Value =
             get_json(&addr, &format!("/mining-job?address={}", "ab".repeat(32))).unwrap();
-        let first = mine_round(&config(addr.clone(), None)).unwrap();
-        assert_eq!(first, Round::Accepted(1));
+        for height in 1..=2 {
+            let round = mine_round(&config(addr.clone(), None)).unwrap();
+            assert_eq!(round, Round::Accepted(height));
+        }
         let mut header: BlockHeader = serde_json::from_value(job["header"].clone()).unwrap();
         let txs: Vec<Transaction> = serde_json::from_value(job["transactions"].clone()).unwrap();
         let block = mine_block_with(&mut header, txs, || false).unwrap();
@@ -243,11 +248,12 @@ mod tests {
             TIMEOUT,
         )
         .unwrap();
-        assert_ne!(
-            response.status, 200,
-            "an old template must not extend the chain twice"
+        // 409 is what `mine_round` maps to `Round::Stale` instead of an error.
+        assert_eq!(
+            response.status, 409,
+            "a block from an outdated template must lose fork choice"
         );
-        assert_eq!(state.lock().unwrap().chain.height().unwrap(), 1);
+        assert_eq!(state.lock().unwrap().chain.height().unwrap(), 2);
     }
 
     #[test]
