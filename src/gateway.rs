@@ -90,17 +90,39 @@ pub fn config_from(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> R<G
     })
 }
 
+/// The public API: method, route, and whether it is served only with mining enabled.
+/// `openapi.json` describes exactly these routes.
+const PUBLIC_ROUTES: &[(&str, &str, bool)] = &[
+    ("GET", "/health", false),
+    ("GET", "/status", false),
+    ("GET", "/block", false),
+    ("GET", "/balance", false),
+    ("GET", "/nonce", false),
+    ("GET", "/pending", false),
+    ("GET", "/pool-status", false),
+    ("GET", "/chain-params", false),
+    ("GET", "/state-proof", false),
+    ("GET", "/transaction", false),
+    ("POST", "/transactions", false),
+    ("GET", "/mining-job", true),
+    ("POST", "/blocks", true),
+];
+
+const OPENAPI: &str = include_str!("openapi.json");
+
 /// Which requests may reach the node. Everything else is answered with 404 here.
 pub fn route_allowed(method: &str, route: &str, allow_mining: bool) -> bool {
-    match (method, route) {
-        (
-            "GET",
-            "/health" | "/status" | "/block" | "/balance" | "/nonce" | "/pending" | "/pool-status"
-            | "/chain-params" | "/state-proof" | "/transaction",
-        ) => true,
-        ("POST", "/transactions") => true,
-        ("GET", "/mining-job") | ("POST", "/blocks") => allow_mining,
-        _ => false,
+    PUBLIC_ROUTES
+        .iter()
+        .any(|(m, r, mining)| *m == method && *r == route && (allow_mining || !mining))
+}
+
+/// The node's name for a public target: `/v1/status` is `/status` there. The plain form is
+/// still accepted for clients from before the API had versions.
+fn unversioned(target: &str) -> &str {
+    match target.strip_prefix("/v1") {
+        Some(rest) if rest.starts_with('/') => rest,
+        _ => target,
     }
 }
 
@@ -199,7 +221,11 @@ fn handle(
         let body = error_body("rate limit exceeded");
         return reply(&mut stream, 429, &body, "Retry-After: 1\r\n");
     }
-    let route = request.target.split('?').next().unwrap_or("/");
+    let target = unversioned(&request.target);
+    let route = target.split('?').next().unwrap_or("/");
+    if request.method == "GET" && request.target == "/v1/openapi.json" {
+        return reply(&mut stream, 200, OPENAPI.as_bytes(), "");
+    }
     if !route_allowed(&request.method, route, config.allow_mining) {
         let known = matches!(request.method.as_str(), "GET" | "POST");
         let (status, message) = if known {
@@ -213,7 +239,7 @@ fn handle(
     match httpc::request(
         &config.upstream,
         &request.method,
-        &request.target,
+        target,
         body,
         Duration::from_secs(10),
     ) {
@@ -523,5 +549,65 @@ mod tests {
         assert_ne!(call(&mining, "POST", "/blocks", &big).0, 413);
         let closed = start(node, |_| {});
         assert_eq!(call(&closed, "POST", "/blocks", &big).0, 413);
+    }
+
+    #[test]
+    fn versioned_and_plain_routes_reach_the_same_upstream_route() {
+        let (node, seen) = fake_node();
+        let gateway = start(node, |_| {});
+        for target in ["/v1/balance?address=ab", "/balance?address=ab"] {
+            let (status, body) = call(&gateway, "GET", target, b"");
+            assert_eq!(status, 200, "{target}");
+            assert!(body.contains("GET /balance?address=ab HTTP/1.1"), "{body}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn v1_does_not_expose_operator_routes() {
+        let (node, seen) = fake_node();
+        let gateway = start(node, |c| c.allow_mining = true);
+        for (method, target) in [
+            ("POST", "/v1/mine"),
+            ("GET", "/v1/peers"),
+            ("GET", "/v1/metrics"),
+            ("GET", "/v1/v1/status"),
+            ("GET", "/v1"),
+            ("GET", "/v1status"),
+            ("GET", "/v2/status"),
+        ] {
+            assert_eq!(call(&gateway, method, target, b"").0, 404, "{target}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn openapi_lists_exactly_the_public_routes() {
+        let gateway = start("127.0.0.1:1".to_owned(), |_| {});
+        let (status, body) = call(&gateway, "GET", "/v1/openapi.json", b"");
+        assert_eq!(status, 200);
+        let api: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(api["openapi"].as_str().unwrap().starts_with("3.1"));
+        assert_eq!(api["servers"][0]["url"], "/v1");
+        let mut described: Vec<(String, String)> = Vec::new();
+        for (path, item) in api["paths"].as_object().unwrap() {
+            for method in item.as_object().unwrap().keys() {
+                described.push((method.to_uppercase(), path.clone()));
+            }
+        }
+        let mut served: Vec<(String, String)> = PUBLIC_ROUTES
+            .iter()
+            .map(|(method, route, _)| (method.to_string(), route.to_string()))
+            .collect();
+        described.sort();
+        served.sort();
+        assert_eq!(described, served);
+        // every reference points at something
+        let mut rest = body.as_str();
+        while let Some(at) = rest.find("\"#/") {
+            rest = &rest[at + 2..];
+            let pointer = &rest[..rest.find('"').unwrap()];
+            assert!(api.pointer(pointer).is_some(), "{pointer}");
+        }
     }
 }
