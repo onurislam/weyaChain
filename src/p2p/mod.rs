@@ -25,6 +25,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A peer whose score drops to this value is disconnected and its address banned.
 const BAN_SCORE: i32 = -100;
 const MAX_SYNC_HEADERS: usize = 100_000;
+/// A long download is installed and saved every this many blocks, so that it neither piles up
+/// in memory nor starts over after a crash.
+const SYNC_STAGE_BLOCKS: usize = 256;
 const MAX_ADDRBOOK: usize = 1000;
 /// Messages per second a peer may sustain, and the burst it may send.
 const RATE_PER_SECOND: f64 = 100.0;
@@ -696,6 +699,8 @@ enum Sync {
     Blocks {
         headers: Vec<BlockHeader>,
         next: usize,
+        /// Blocks added to `candidate` since it was last installed.
+        unsaved: usize,
         candidate: Box<Chain>,
     },
 }
@@ -1005,6 +1010,7 @@ impl Session {
         self.sync = Sync::Blocks {
             headers,
             next: 0,
+            unsaved: 0,
             candidate: Box::new(candidate),
         };
         self.request_blocks();
@@ -1026,6 +1032,7 @@ impl Session {
         let Sync::Blocks {
             headers,
             next,
+            unsaved,
             candidate,
         } = &mut self.sync
         else {
@@ -1050,8 +1057,27 @@ impl Session {
                 return Err(fault(100, format!("invalid block while syncing: {error}")));
             }
             *next += 1;
+            *unsaved += 1;
         }
         if *next < headers.len() {
+            if *unsaved >= SYNC_STAGE_BLOCKS {
+                *unsaved = 0;
+                // Not installed if it is still behind the local chain; then keep collecting.
+                install_candidate(
+                    &self.net.state,
+                    &self.net.chain_path,
+                    candidate.as_ref().clone(),
+                )
+                .map_err(|reason| fault(0, reason))?;
+                let guard = self.net.state.lock().unwrap();
+                let same_tip = |a: &Chain, b: &Chain| {
+                    a.headers.last().map(|e| e.hash) == b.headers.last().map(|e| e.hash)
+                };
+                if same_tip(&guard.chain, candidate) {
+                    // The installed chain has let go of the bodies that are on disk now.
+                    **candidate = guard.chain.clone();
+                }
+            }
             self.request_blocks();
             return Ok(());
         }
@@ -1318,7 +1344,95 @@ mod tests {
         b.net.stop();
     }
 
+    /// Appends empty blocks with timestamps far in the past, so that there can be many.
+    fn extend_past(chain: &mut Chain, blocks: usize, miner: u8) {
+        for _ in 0..blocks {
+            let mut block = crate::make_block_template(chain, [miner; 32], Vec::new()).unwrap();
+            block.header.timestamp = chain.tip().unwrap().header.timestamp + 1;
+            let block = weyachain::mine_block(block.header, block.transactions).unwrap();
+            chain.add_block(block).unwrap();
+        }
+    }
+
+    /// Connects a peer that announces `chain` but serves its blocks only up to `limit`.
+    /// Returns once it has been asked for a block above the limit.
+    fn serve_blocks_up_to(target: &Net, chain: &Chain, limit: u64) -> SecureConn {
+        let conn = raw_peer_with_work(target, chain, chain.cumulative_work()).unwrap();
+        conn.set_idle_timeout(Duration::from_secs(20));
+        loop {
+            let reply = match Message::decode(&conn.recv().unwrap()).unwrap() {
+                Message::GetHeaders { locator, max } => {
+                    let locator: Vec<_> = locator.iter().filter_map(|h| parse_hash(h)).collect();
+                    let from = chain.find_in_locator(&locator).unwrap();
+                    Message::Headers {
+                        headers: chain.headers_after(from, max as usize),
+                    }
+                }
+                Message::GetBlocks { hashes } => {
+                    let heights: Vec<u64> = hashes
+                        .iter()
+                        .map(|h| chain.height_of(&parse_hash(h).unwrap()).unwrap())
+                        .collect();
+                    if heights.iter().any(|height| *height > limit) {
+                        return conn;
+                    }
+                    Message::Blocks {
+                        blocks: heights.iter().map(|h| chain.block(*h).unwrap()).collect(),
+                    }
+                }
+                _ => continue,
+            };
+            conn.send(&reply.encode()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_long_sync_is_saved_in_stages() {
+        use crate::store::tests::{prune_chain, temp_db};
+        let funded = Keypair::from_seed([40; 32]);
+        let start = prune_chain("net-stages", &funded);
+        let mut long = start.clone();
+        extend_past(&mut long, 600, 1);
+        let path = temp_db("net-stages");
+        let a = node_at(start, &[], path.clone(), |_| {});
+        let peer = serve_blocks_up_to(&a.net, &long, 520);
+        assert_eq!(a.height(), 512, "two full stages of 256 blocks");
+        assert!(a.state.lock().unwrap().chain.bodies_in_memory() <= 18);
+        drop(peer);
+        a.net.stop();
+        // what a restart after a crash would find
+        let stored = crate::store::load_read_only(&path, crate::store::VerifyMode::Replay).unwrap();
+        assert_eq!(stored.height().unwrap(), 512);
+    }
+
+    #[test]
+    fn a_partial_branch_with_less_work_is_not_installed() {
+        let funded = Keypair::from_seed([41; 32]);
+        let mut local = base_chain("net-partial", &funded);
+        let mut remote = local.clone();
+        extend_past(&mut local, 300, 1);
+        extend_past(&mut remote, 400, 2);
+        let a = node(local, &[], |_| {});
+        let before = a.tip();
+        let peer = serve_blocks_up_to(&a.net, &remote, 296);
+        assert_eq!(
+            a.tip(),
+            before,
+            "256 blocks have less work than the local 300"
+        );
+        drop(peer);
+        // a peer that serves the whole branch wins
+        let b = node(remote, &[&a], |_| {});
+        wait_for("the longer branch to win", || a.tip() == b.tip());
+        a.net.stop();
+        b.net.stop();
+    }
+
     fn raw_peer(target: &Net, chain: &Chain) -> Option<SecureConn> {
+        raw_peer_with_work(target, chain, 0)
+    }
+
+    fn raw_peer_with_work(target: &Net, chain: &Chain, work: u128) -> Option<SecureConn> {
         let stream = TcpStream::connect_timeout(&target.local_addr, Duration::from_secs(2)).ok()?;
         let conn = transport::handshake(stream, &Keypair::generate(), true).ok()?;
         let hello = Hello {
@@ -1328,7 +1442,7 @@ mod tests {
             genesis_hash: hex::encode(chain.header(0).unwrap().hash()),
             height: 0,
             tip_hash: hex::encode(chain.header(0).unwrap().hash()),
-            cumulative_work: "0".into(),
+            cumulative_work: work.to_string(),
             listen_addr: None,
         };
         conn.send(&Message::Hello(hello).encode()).ok()?;
