@@ -150,6 +150,17 @@ pub struct ChainParams {
 }
 
 impl ChainParams {
+    /// How many of the newest block bodies a node needs to undo the deepest allowed reorg:
+    /// the undone blocks plus the older ones whose rewards they matured. `None` when the
+    /// reorg depth is unlimited, because then any body may be needed again.
+    pub fn body_window(&self) -> Option<u64> {
+        (self.max_reorg_depth > 0).then(|| {
+            self.max_reorg_depth
+                .saturating_add(self.coinbase_maturity)
+                .saturating_add(10)
+        })
+    }
+
     fn validate(&self) -> Result<(), ChainError> {
         if self.max_block_transactions == 0 {
             return Err(ChainError::InvalidBlockLimit);

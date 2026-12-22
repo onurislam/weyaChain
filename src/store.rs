@@ -122,17 +122,13 @@ impl Pruning {
     /// A pruned node must keep enough bodies to undo a reorg, mature rewards and retarget.
     pub fn validate(&self, params: &ChainParams) -> R<()> {
         if let Pruning::Pruned { keep_blocks } = self {
-            if params.max_reorg_depth == 0 {
+            let Some(window) = params.body_window() else {
                 return Err(
                     "pruned mode needs a chain with a reorg depth limit (max_reorg_depth > 0)"
                         .into(),
                 );
-            }
-            let need = params
-                .max_reorg_depth
-                .max(params.coinbase_maturity)
-                .max(params.retarget_interval)
-                + 10;
+            };
+            let need = window.max(params.retarget_interval.saturating_add(10));
             if *keep_blocks < need {
                 return Err(format!(
                     "keep_blocks {keep_blocks} is too small: this chain needs at least {need}"
@@ -1350,7 +1346,7 @@ mod tests {
         let funded = Keypair::from_seed([31; 32]);
         let path = temp_db("pruned");
         let mut chain = prune_chain("store-pruned", &funded);
-        let keep = 15;
+        let keep = 17;
         let store =
             Store::open_with(&path, options(Pruning::Pruned { keep_blocks: keep })).unwrap();
         store.save(&chain).unwrap();
@@ -1449,6 +1445,42 @@ mod tests {
         assert!(Pruning::parse("everything", None).is_err());
     }
 
+    /// Undoing the deepest allowed reorg also undoes rewards that matured up to
+    /// `coinbase_maturity` blocks before the fork, so the two distances add up.
+    #[test]
+    fn smallest_pruned_history_survives_the_deepest_reorg() {
+        let params = ChainParams {
+            max_reorg_depth: 20,
+            coinbase_maturity: 20,
+            ..PRUNE_PARAMS
+        };
+        let smallest = (1..)
+            .find(|keep| {
+                Pruning::Pruned { keep_blocks: *keep }
+                    .validate(&params)
+                    .is_ok()
+            })
+            .unwrap();
+        let funded = Keypair::from_seed([33; 32]);
+        let genesis = genesis_block(0, vec![(funded.address(), 100_000)], &coin(), params).unwrap();
+        let mut chain =
+            Chain::new_with_coin("store-deep-reorg".into(), 3, genesis, coin(), params).unwrap();
+        for _ in 0..60 {
+            grow(&mut chain, &funded, 1);
+        }
+        let store = Store::open_with(
+            &temp_db("deep-reorg"),
+            options(Pruning::Pruned {
+                keep_blocks: smallest,
+            }),
+        )
+        .unwrap();
+        store.save(&chain).unwrap();
+        let loaded = store.load(VerifyMode::Normal).unwrap();
+        assert!(loaded.rewound(40).is_ok(), "keep_blocks {smallest}");
+        assert_eq!(smallest, 50);
+    }
+
     #[test]
     fn history_modes_only_move_towards_less_history() {
         let funded = Keypair::from_seed([33; 32]);
@@ -1484,7 +1516,7 @@ mod tests {
             same_state(&chain, &store.load(VerifyMode::Replay).unwrap());
             // full → pruned
             store
-                .set_pruning(Pruning::Pruned { keep_blocks: 15 })
+                .set_pruning(Pruning::Pruned { keep_blocks: 17 })
                 .unwrap();
             assert!(
                 store.set_pruning(Pruning::Full).is_err(),
@@ -1492,7 +1524,7 @@ mod tests {
             );
             assert!(store.set_pruning(Pruning::Archive).is_err());
         }
-        let store = Store::open_with(&path, options(Pruning::Pruned { keep_blocks: 15 })).unwrap();
+        let store = Store::open_with(&path, options(Pruning::Pruned { keep_blocks: 17 })).unwrap();
         assert_eq!(
             store.load(VerifyMode::Normal).unwrap().state_root(),
             chain.state_root()

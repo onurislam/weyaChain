@@ -273,12 +273,12 @@ mod tests {
             "--mode",
             "pruned",
             "--keep-blocks",
-            "15",
+            "17",
         ]))
         .unwrap();
         let pruned = store::read_info(Path::new(&copy)).unwrap();
         assert_eq!(pruned.pruning, "pruned");
-        assert_eq!(pruned.pruned_below, 40 - 15);
+        assert_eq!(pruned.pruned_below, 40 - 17);
         let original = store::read_info(&path).unwrap();
         assert_eq!(original.pruning, "full");
         assert_eq!(original.pruned_below, 0);
