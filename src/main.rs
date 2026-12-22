@@ -7,6 +7,7 @@ use weyachain::block::{BlockHeader, current_timestamp, mine_block};
 use weyachain::{Address, Chain, Keypair, Transaction};
 mod config;
 mod dbcmd;
+mod events;
 mod gateway;
 mod http;
 mod httpc;
@@ -109,6 +110,8 @@ struct NodeState {
     pool: Vec<Transaction>,
     /// The pool file; `None` in tests that need no disk.
     journal: Option<pool::Journal>,
+    /// Told about every change of `chain`.
+    events: events::Hub,
 }
 
 /// Confirmations after which clients show a transaction as final. A display hint, not a
@@ -190,6 +193,7 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         chain,
         pool,
         journal: Some(journal),
+        events: Default::default(),
     }));
     let identity = load_or_create_node_key(&node_key_path(&path))?;
     let mut net_config = p2p::NetConfig::new(cfg.p2p_bind);
@@ -284,6 +288,17 @@ fn handle_http(
             "application/json",
             &http::error_body(message),
         );
+    }
+    if (method, route) == ("GET", "/events") {
+        let (subscribed, tip) = {
+            let guard = state.lock().unwrap();
+            (guard.events.subscribe(), events::Event::tip(&guard.chain))
+        };
+        let Some((subscription, _)) = subscribed else {
+            let body = http::error_body("too many event streams");
+            return respond(&mut stream, 503, "application/json", &body);
+        };
+        return events::stream_events(&mut stream, &subscription, tip, &cors, || None);
     }
     let response = match (method, route) {
         ("GET", "/health") => json_response(200, &serde_json::json!({"ok": true})),
@@ -431,7 +446,11 @@ fn handle_http(
                                 pending.extend(replaced.iter().cloned());
                             }
                             guard.pool = pool::readmit(&candidate, pending, &pool::POOL_LIMITS);
+                            let change = events::between(&guard.chain, &candidate);
                             guard.chain = candidate;
+                            if let Some(event) = change {
+                                guard.events.publish(event);
+                            }
                             p2p::announce_block(&block);
                             if let Err(error) = save_pool(&mut guard) {
                                 return respond(
@@ -467,6 +486,7 @@ fn handle_http(
                             }
                             Ok(()) => {
                                 p2p::announce_block(&block);
+                                publish_tip(&guard);
                                 if let Err(error) = drop_used(&mut guard) {
                                     return respond(
                                         &mut stream,
@@ -548,6 +568,7 @@ fn handle_http(
                         if let Ok(tip) = guard.chain.tip() {
                             p2p::announce_block(&tip);
                         }
+                        publish_tip(&guard);
                         let confirmed = pool.len();
                         if let Err(error) = drop_used(&mut guard) {
                             return respond(
@@ -660,6 +681,13 @@ fn admit_error_response(error: &pool::AdmitError) -> (u16, String, Vec<u8>) {
         AdmitError::Invalid(error) => {
             json_response(400, &serde_json::json!({"error":error.to_string()}))
         }
+    }
+}
+
+/// Tells event streams that a block was added on top.
+fn publish_tip(state: &NodeState) {
+    if let Some(event) = events::Event::tip(&state.chain) {
+        state.events.publish(event);
     }
 }
 
@@ -1192,6 +1220,7 @@ mod api_tests {
             chain: chain.clone(),
             pool: vec![first],
             journal: None,
+            events: Default::default(),
         };
         let next = Transaction::transfer(
             "pool-test",
@@ -1302,6 +1331,7 @@ mod api_tests {
             chain,
             pool: vec![valid, invalid],
             journal: None,
+            events: Default::default(),
         };
         assert_eq!(pool::valid_pool_prefix(&state.chain, &state.pool).len(), 1);
     }
@@ -1323,6 +1353,7 @@ mod api_tests {
             .unwrap(),
             pool: Vec::new(),
             journal: None,
+            events: Default::default(),
         }
     }
 
@@ -1456,6 +1487,7 @@ mod api_tests {
             chain: local,
             pool: Vec::new(),
             journal: None,
+            events: Default::default(),
         });
         let error = p2p::install_candidate(&state, Path::new(""), remote.clone()).unwrap_err();
         assert!(error.contains("exceeds the limit"), "{error}");
@@ -1466,6 +1498,7 @@ mod api_tests {
             chain: local,
             pool: Vec::new(),
             journal: None,
+            events: Default::default(),
         });
         assert!(p2p::install_candidate(&state, Path::new(""), remote).unwrap());
         assert_eq!(state.lock().unwrap().chain.height().unwrap(), 3);
@@ -1483,6 +1516,7 @@ mod api_tests {
             chain: local,
             pool: Vec::new(),
             journal: None,
+            events: Default::default(),
         });
         let error = p2p::install_candidate(&state, Path::new(""), remote).unwrap_err();
         assert!(error.contains("checkpoint"), "{error}");
@@ -1553,6 +1587,7 @@ mod api_tests {
             chain,
             pool: Vec::new(),
             journal: None,
+            events: Default::default(),
         }));
         let body = serde_json::to_vec(&block).unwrap();
         let path = Path::new("");
@@ -1610,6 +1645,7 @@ mod api_tests {
             chain,
             pool: vec![tx.clone()],
             journal: None,
+            events: Default::default(),
         }));
         let get = |target: &str| call(&state, &path, "GET", target);
         let pending = serde_json::json!({"hash": hash, "status": "pending"});
@@ -1686,6 +1722,7 @@ mod api_tests {
                 chain,
                 pool: Vec::new(),
                 journal: None,
+                events: Default::default(),
             }));
             let (status, body) = call(&state, &path, "GET", "/block?height=10");
             assert_eq!(status, expected, "{name}");
@@ -1709,6 +1746,7 @@ mod api_tests {
                 chain,
                 pool: Vec::new(),
                 journal: None,
+                events: Default::default(),
             }));
             std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
@@ -1789,6 +1827,7 @@ mod api_tests {
             chain: remote.clone(),
             pool: Vec::new(),
             journal: None,
+            events: Default::default(),
         });
         assert!(!p2p::install_candidate(&state, Path::new(""), local).unwrap());
         let mut other = remote;
@@ -1805,6 +1844,7 @@ mod api_tests {
             chain: deep_fork_pair(0).1,
             pool: Vec::new(),
             journal: None,
+            events: Default::default(),
         }));
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
@@ -1859,10 +1899,88 @@ mod api_tests {
             chain,
             pool: Vec::new(),
             journal: None,
+            events: Default::default(),
         }));
         let path = store::tests::temp_db("big-block").with_extension("json");
         let (status, reply) = call_with_body(&state, &path, "POST", "/blocks", Some(&body));
         assert_eq!(status, 200, "{reply}");
         assert_eq!(state.lock().unwrap().chain.height().unwrap(), 1);
+    }
+
+    #[test]
+    fn between_reports_block_reorg_and_nothing() {
+        let (short, long) = deep_fork_pair(2);
+        let tip = |chain: &Chain| {
+            let entry = chain.tip_entry().unwrap();
+            (entry.header.index, hex::encode(entry.hash))
+        };
+        assert_eq!(events::between(&long, &long), None);
+        let mut longer = long.clone();
+        let block = make_block(&longer, [3; 32], Vec::new()).unwrap();
+        longer.add_block(block).unwrap();
+        let (height, hash) = tip(&longer);
+        assert_eq!(
+            events::between(&long, &longer),
+            Some(events::Event::Block { height, hash })
+        );
+        let depth = short.reorg_depth_to(&long);
+        assert!(depth > 0, "the pair forks");
+        let (height, hash) = tip(&long);
+        assert_eq!(
+            events::between(&short, &long),
+            Some(events::Event::Reorg {
+                fork_height: short.height().unwrap() - depth,
+                depth,
+                height,
+                hash
+            })
+        );
+    }
+
+    #[test]
+    fn stream_starts_with_current_tip() {
+        let (_, chain) = deep_fork_pair(0);
+        let tip = hex::encode(chain.tip_entry().unwrap().hash);
+        let state = Arc::new(Mutex::new(NodeState {
+            chain,
+            pool: Vec::new(),
+            journal: None,
+            events: Default::default(),
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::clone(&state);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (stream, state) = (stream.unwrap(), Arc::clone(&shared));
+                std::thread::spawn(move || {
+                    let _ = handle_http(stream, state, Path::new(""), &RpcAccess::open());
+                });
+            }
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(stream, "GET /events HTTP/1.1\r\n\r\n").unwrap();
+        let mut lines = std::io::BufRead::lines(std::io::BufReader::new(stream));
+        let mut next = || {
+            lines
+                .by_ref()
+                .map(Result::unwrap)
+                .find(|l| l.starts_with("data:"))
+        };
+        assert!(next().unwrap().contains(&tip));
+        let mine = format!("/mine?address={}", "ab".repeat(32));
+        let mined = httpc::request(
+            &addr.to_string(),
+            "POST",
+            &mine,
+            None,
+            Duration::from_secs(20),
+        );
+        assert_eq!(mined.unwrap().status, 200);
+        let tip = hex::encode(state.lock().unwrap().chain.tip_entry().unwrap().hash);
+        assert!(next().unwrap().contains(&tip), "a mined block is announced");
     }
 }

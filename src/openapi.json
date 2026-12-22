@@ -451,6 +451,52 @@
         }
       }
     },
+    "/events": {
+      "get": {
+        "operationId": "streamEvents",
+        "summary": "Live blocks, reorgs and transaction status",
+        "description": "Server-Sent Events. The stream opens with the current tip, also after a reconnect. A block event means that this block is now the tip; blocks in between may be skipped and can be fetched with /block. With tx, transaction events carry a TransactionStatus: once at the start and then on every change, until the transaction has enough confirmations. A comment line arrives every 15 seconds.",
+        "parameters": [
+          {
+            "name": "tx",
+            "in": "query",
+            "required": false,
+            "description": "Transaction hash to watch",
+            "schema": {
+              "$ref": "#/components/schemas/Hex32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Event stream; each data line is one of these objects",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/BlockEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ReorgEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/TransactionStatus"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
     "/transactions": {
       "post": {
         "operationId": "sendTransaction",
@@ -1072,6 +1118,59 @@
                 ]
               }
             }
+          }
+        }
+      },
+      "BlockEvent": {
+        "type": "object",
+        "required": [
+          "event",
+          "height",
+          "hash"
+        ],
+        "properties": {
+          "event": {
+            "const": "block"
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hash": {
+            "$ref": "#/components/schemas/Hex32"
+          }
+        }
+      },
+      "ReorgEvent": {
+        "type": "object",
+        "required": [
+          "event",
+          "fork_height",
+          "depth",
+          "height",
+          "hash"
+        ],
+        "properties": {
+          "event": {
+            "const": "reorg"
+          },
+          "fork_height": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Last block both chains share"
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Blocks that were replaced"
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Height of the new tip"
+          },
+          "hash": {
+            "$ref": "#/components/schemas/Hex32"
           }
         }
       }

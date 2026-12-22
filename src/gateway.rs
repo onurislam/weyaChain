@@ -2,16 +2,23 @@
 //! whitelist of routes to the node over RPC, rate-limits per client address and bounds request
 //! sizes. It holds no chain data and no keys; operator routes (`/mine`, `/peers`) never pass.
 
+use crate::events::{self, Event, Hub};
 use crate::http::{self, Cors, SlotGuard, Slots, error_body, write_response};
 use crate::httpc;
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 
 const MAX_TRACKED_CLIENTS: usize = 10_000;
+const MAX_EVENT_STREAMS: usize = 256;
+const MAX_EVENT_STREAMS_PER_CLIENT: usize = 8;
+/// Pauses between attempts to reach the node's event stream.
+const RECONNECT_FIRST: Duration = Duration::from_secs(1);
+const RECONNECT_LONGEST: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub struct GatewayConfig {
@@ -103,6 +110,7 @@ const PUBLIC_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/chain-params", false),
     ("GET", "/state-proof", false),
     ("GET", "/transaction", false),
+    ("GET", "/events", false),
     ("POST", "/transactions", false),
     ("GET", "/mining-job", true),
     ("POST", "/blocks", true),
@@ -166,6 +174,110 @@ impl RateLimiter {
     }
 }
 
+/// The event streams of all clients, fed by one stream from the node.
+struct Live {
+    hub: Hub,
+    streams: Slots,
+    upstream: String,
+    started: Once,
+}
+
+impl Live {
+    fn new(upstream: String) -> Live {
+        Live {
+            hub: Hub::new(MAX_EVENT_STREAMS),
+            streams: Slots::new(MAX_EVENT_STREAMS, MAX_EVENT_STREAMS_PER_CLIENT),
+            upstream,
+            started: Once::new(),
+        }
+    }
+
+    /// Follows the node from the first subscriber on, for as long as the process runs.
+    fn start(&self) {
+        self.started.call_once(|| {
+            let (hub, upstream) = (self.hub.clone(), self.upstream.clone());
+            std::thread::spawn(move || {
+                let mut pause = RECONNECT_FIRST;
+                loop {
+                    let mut heard = false;
+                    let result = follow_node(&upstream, |event| {
+                        heard = true;
+                        hub.publish(event);
+                    });
+                    if heard {
+                        pause = RECONNECT_FIRST;
+                    }
+                    let reason = result.map_or_else(|e| e.to_string(), |()| "closed".to_owned());
+                    eprintln!("gateway: event stream of {upstream} ended: {reason}");
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(RECONNECT_LONGEST);
+                }
+            });
+        });
+    }
+}
+
+/// Reads the node's event stream until it ends. It opens with the current tip, so clients are up
+/// to date again after a reconnect.
+fn follow_node(upstream: &str, mut on_event: impl FnMut(Event)) -> std::io::Result<()> {
+    let mut stream = httpc::connect(upstream, Duration::from_secs(10))?;
+    stream.set_read_timeout(Some(3 * events::HEARTBEAT))?;
+    stream.write_all(
+        format!("GET /events HTTP/1.1\r\nHost: {upstream}\r\nConnection: close\r\n\r\n").as_bytes(),
+    )?;
+    let mut lines = BufReader::new(stream).lines();
+    let status = lines.next().transpose()?.unwrap_or_default();
+    if status.split_whitespace().nth(1) != Some("200") {
+        return Err(std::io::Error::other(format!("node answered '{status}'")));
+    }
+    for line in lines {
+        if let Some(event) = events::parse_line(&line?) {
+            on_event(event);
+        }
+    }
+    Ok(())
+}
+
+/// Watches one transaction for an event stream.
+struct TransactionWatch {
+    upstream: String,
+    target: String,
+    last: Vec<u8>,
+    done: bool,
+}
+
+impl TransactionWatch {
+    /// The status as an event if it changed since the last call.
+    fn poll(&mut self) -> Option<String> {
+        if self.done {
+            return None;
+        }
+        let timeout = Duration::from_secs(10);
+        let response = httpc::request(&self.upstream, "GET", &self.target, None, timeout).ok()?;
+        // 404 carries the status "unknown"
+        if !matches!(response.status, 200 | 404) || response.body == self.last {
+            return None;
+        }
+        let status: serde_json::Value = serde_json::from_slice(&response.body).ok()?;
+        self.done = status["confirmations"].as_u64() >= Some(crate::CONFIRMATIONS_REQUIRED);
+        self.last = response.body;
+        Some(format!("event: transaction\ndata: {status}\n\n"))
+    }
+}
+
+/// The `tx` parameter of an event stream: absent, or a transaction hash.
+fn watched_transaction(target: &str) -> Result<Option<&str>, ()> {
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    let Some(hash) = query.split('&').find_map(|pair| pair.strip_prefix("tx=")) else {
+        return Ok(None);
+    };
+    if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(Some(hash))
+    } else {
+        Err(())
+    }
+}
+
 fn client_address(request: &http::Request, peer: IpAddr, trust_proxy: bool) -> IpAddr {
     if trust_proxy
         && let Some(list) = request.header("x-forwarded-for")
@@ -182,6 +294,7 @@ fn handle(
     mut slot: SlotGuard,
     config: &GatewayConfig,
     limiter: &Mutex<RateLimiter>,
+    live: &Live,
 ) {
     let peer = stream
         .peer_addr()
@@ -235,6 +348,32 @@ fn handle(
         };
         return reply(&mut stream, status, &error_body(message), "");
     }
+    if route == "/events" {
+        let Ok(hash) = watched_transaction(target) else {
+            let body = error_body("tx must be 64 hex characters");
+            return reply(&mut stream, 400, &body, "");
+        };
+        let place = live
+            .streams
+            .enter()
+            .and_then(|mut place| place.claim(client).then_some(place));
+        let Some((_place, (subscription, latest))) = place.zip(live.hub.subscribe()) else {
+            let body = error_body("too many event streams");
+            return reply(&mut stream, 429, &body, "Retry-After: 30\r\n");
+        };
+        live.start();
+        drop(slot);
+        let mut watch = hash.map(|hash| TransactionWatch {
+            upstream: config.upstream.clone(),
+            target: format!("/transaction?hash={hash}"),
+            last: Vec::new(),
+            done: false,
+        });
+        let _ = events::stream_events(&mut stream, &subscription, latest, &cors, || {
+            watch.as_mut().and_then(TransactionWatch::poll)
+        });
+        return;
+    }
     let body = (request.method == "POST").then_some(request.body.as_slice());
     match httpc::request(
         &config.upstream,
@@ -255,8 +394,9 @@ fn handle(
 pub fn serve(listener: TcpListener, config: GatewayConfig) {
     let limiter = Mutex::new(RateLimiter::new(config.rate_per_sec, config.burst));
     let slots = Slots::new(config.max_connections, config.max_per_client);
+    let live = Live::new(config.upstream.clone());
     http::serve(listener, slots, move |stream, slot| {
-        handle(stream, slot, &config, &limiter)
+        handle(stream, slot, &config, &limiter, &live)
     });
 }
 
@@ -279,7 +419,7 @@ pub fn run(args: &[String]) -> R<()> {
 mod tests {
     use super::*;
     use crate::http::MAX_BODY_BYTES;
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::sync::Arc;
 
     /// A stand-in node: answers every request with a JSON echo of the request line and body.
@@ -609,5 +749,142 @@ mod tests {
             let pointer = &rest[..rest.find('"').unwrap()];
             assert!(api.pointer(pointer).is_some(), "{pointer}");
         }
+    }
+
+    /// A node whose events and transaction status the test controls.
+    struct EventNode {
+        hub: Hub,
+        transaction: Arc<Mutex<String>>,
+        open: Arc<Mutex<Vec<TcpStream>>>,
+    }
+
+    impl EventNode {
+        fn start(listener: TcpListener) -> EventNode {
+            let node = EventNode {
+                hub: Hub::new(8),
+                transaction: Arc::new(Mutex::new("{\"status\":\"unknown\"}".to_owned())),
+                open: Arc::default(),
+            };
+            let (hub, transaction) = (node.hub.clone(), Arc::clone(&node.transaction));
+            let open = Arc::clone(&node.open);
+            let answer = move |mut stream: TcpStream, _slot: SlotGuard| {
+                let Ok(request) = http::read_request(&mut stream, false, http::REQUEST_DEADLINE)
+                else {
+                    return;
+                };
+                if request.target == "/events" {
+                    open.lock().unwrap().push(stream.try_clone().unwrap());
+                    let (subscription, latest) = hub.subscribe().unwrap();
+                    let _ = events::stream_events(&mut stream, &subscription, latest, "", || None);
+                } else {
+                    let body = transaction.lock().unwrap().clone();
+                    let _ =
+                        write_response(&mut stream, 200, "application/json", body.as_bytes(), "");
+                }
+            };
+            std::thread::spawn(move || http::serve(listener, Slots::new(50, 50), answer));
+            node
+        }
+    }
+
+    fn block(height: u64) -> Event {
+        Event::Block {
+            height,
+            hash: format!("{height:064x}"),
+        }
+    }
+
+    /// Opens an event stream and returns its `data:` lines as they arrive.
+    fn listen(gateway: &str, target: &str) -> impl FnMut() -> String + use<> {
+        let mut stream = TcpStream::connect(gateway).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(stream, "GET {target} HTTP/1.1\r\n\r\n").unwrap();
+        let mut lines = std::io::BufRead::lines(std::io::BufReader::new(stream));
+        move || {
+            lines
+                .by_ref()
+                .map(Result::unwrap)
+                .find(|line| line.starts_with("data:"))
+                .expect("the stream stays open")
+        }
+    }
+
+    #[test]
+    fn transaction_events_follow_status_changes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let node = EventNode::start(listener);
+        node.hub.publish(block(1));
+        let gateway = start(addr, |_| {});
+        let mut next = listen(&gateway, &format!("/v1/events?tx={}", "ab".repeat(32)));
+        let first = [next(), next()].concat();
+        assert!(
+            first.contains("unknown") && first.contains("\"height\":1"),
+            "{first}"
+        );
+        node.hub.publish(block(2));
+        assert!(
+            next().contains("\"height\":2"),
+            "an unchanged status is not repeated"
+        );
+        let confirmed = |n: u64| format!("{{\"status\":\"confirmed\",\"confirmations\":{n}}}");
+        *node.transaction.lock().unwrap() = confirmed(crate::CONFIRMATIONS_REQUIRED);
+        node.hub.publish(block(3));
+        // the lookup after block 2 may already have seen the change, so the order is open
+        let both = [next(), next()].concat();
+        assert!(
+            both.contains("\"height\":3") && both.contains("confirmed"),
+            "{both}"
+        );
+        // final: later changes are no longer looked up
+        *node.transaction.lock().unwrap() = confirmed(crate::CONFIRMATIONS_REQUIRED + 1);
+        node.hub.publish(block(4));
+        node.hub.publish(block(5));
+        assert!(next().contains("\"height\":4"));
+        assert!(next().contains("\"height\":5"));
+    }
+
+    #[test]
+    fn gateway_reconnects_after_node_restart() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let node = EventNode::start(listener);
+        node.hub.publish(block(1));
+        let gateway = start(addr, |_| {});
+        let mut next = listen(&gateway, "/v1/events");
+        assert!(next().contains("\"height\":1"));
+        for stream in node.open.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        node.hub.publish(block(9));
+        assert!(next().contains("\"height\":9"));
+    }
+
+    #[test]
+    fn invalid_tx_parameter_is_400() {
+        let gateway = start("127.0.0.1:1".to_owned(), |_| {});
+        for tx in ["", "zz", &"ab".repeat(33), "ab%0d%0aX"] {
+            let (status, _) = call(&gateway, "GET", &format!("/v1/events?tx={tx}"), b"");
+            assert_eq!(status, 400, "{tx:?}");
+        }
+    }
+
+    #[test]
+    fn event_streams_do_not_use_request_slots() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let node = EventNode::start(listener);
+        node.hub.publish(block(1));
+        let gateway = start(addr, |c| c.max_connections = 1);
+        let mut streams = Vec::new();
+        for _ in 0..MAX_EVENT_STREAMS_PER_CLIENT {
+            let mut next = listen(&gateway, "/v1/events");
+            assert!(next().contains("\"height\":1"));
+            streams.push(next);
+        }
+        assert_eq!(call(&gateway, "GET", "/v1/transaction?hash=aa", b"").0, 200);
+        assert_eq!(call(&gateway, "GET", "/v1/events", b"").0, 429);
     }
 }

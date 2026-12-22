@@ -661,7 +661,11 @@ pub fn install_candidate(
         pending.extend(body.iter().cloned());
     }
     guard.pool = pool::readmit(&candidate, pending, &POOL_LIMITS);
+    let change = crate::events::between(&guard.chain, &candidate);
     guard.chain = candidate;
+    if let Some(event) = change {
+        guard.events.publish(event);
+    }
     persist_chain(&mut guard, chain_path);
     if let Err(error) = crate::save_pool(&mut guard) {
         eprintln!("p2p: failed to save pool: {error}");
@@ -1127,6 +1131,7 @@ impl Session {
             if let Err(error) = guard.chain.add_block(block.clone()) {
                 return Err(fault(50, format!("invalid new block: {error}")));
             }
+            crate::publish_tip(&guard);
             persist_chain(&mut guard, &self.net.chain_path);
             crate::drop_used(&mut guard).ok();
             drop(guard);
@@ -1229,6 +1234,7 @@ mod tests {
             chain,
             pool: Vec::new(),
             journal: None,
+            events: Default::default(),
         }));
         let mut cfg = NetConfig::new("127.0.0.1:0".parse().unwrap());
         cfg.dial_interval = Duration::from_millis(100);
@@ -1400,6 +1406,7 @@ mod tests {
             chain: local,
             pool: vec![transfer(1)],
             journal: None,
+            events: Default::default(),
         });
         assert!(install_candidate(&state, Path::new(""), remote).unwrap());
         assert_eq!(state.lock().unwrap().pool, vec![transfer(0), transfer(1)]);
