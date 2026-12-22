@@ -221,6 +221,23 @@ impl StateTree {
         }
     }
 
+    /// Every account, in key order.
+    pub fn accounts(&self) -> Vec<(Key, Value)> {
+        fn collect(link: &Link, out: &mut Vec<(Key, Value)>) {
+            match link.as_deref() {
+                None => {}
+                Some(Node::Leaf { key, value, .. }) => out.push((*key, *value)),
+                Some(Node::Inner { left, right, .. }) => {
+                    collect(left, out);
+                    collect(right, out);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(self.len);
+        collect(&self.root, &mut out);
+        out
+    }
+
     pub fn from_accounts(accounts: impl IntoIterator<Item = (Key, Value)>) -> StateTree {
         let mut tree = StateTree::new();
         for (key, value) in accounts {
@@ -336,6 +353,23 @@ mod tests {
 
     fn value(balance: u64, nonce: u64) -> Value {
         account_value(balance, nonce).unwrap()
+    }
+
+    #[test]
+    fn accounts_lists_every_account_in_key_order() {
+        let mut tree = StateTree::new();
+        for first in [0x90, 0x10, 0x11] {
+            tree.set(key(first, 1), Some(value(first as u64, 2)));
+        }
+        tree.set(key(0x10, 1), None);
+        assert_eq!(
+            tree.accounts(),
+            vec![
+                (key(0x11, 1), value(0x11, 2)),
+                (key(0x90, 1), value(0x90, 2))
+            ]
+        );
+        assert!(StateTree::new().accounts().is_empty());
     }
 
     /// Straight-from-the-definition root, used to cross-check the incremental tree.

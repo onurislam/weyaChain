@@ -1,9 +1,9 @@
 use crate::block::{Block, BlockHeader, Hash, Target};
 use crate::crypto::Address;
-use crate::state::{StateProof, StateTree, account_value};
+use crate::state::{StateProof, StateTree, account_value, decode_value};
 use crate::transaction::Transaction;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -81,11 +81,53 @@ pub enum ChainError {
     InvalidGenesisConfig(String),
 }
 
-/// Result of applying a block to the current state.
-struct Applied {
-    balances: HashMap<Address, u64>,
-    nonces: HashMap<Address, u64>,
-    state: StateTree,
+/// Account changes collected on top of a state tree. Reads fall through to the tree, so the
+/// cost depends on the accounts a block touches and not on how many exist.
+struct Changes<'a> {
+    base: &'a StateTree,
+    /// address → (balance, nonce)
+    accounts: HashMap<Address, (u64, u64)>,
+}
+
+impl<'a> Changes<'a> {
+    fn new(base: &'a StateTree) -> Self {
+        Changes {
+            base,
+            accounts: HashMap::new(),
+        }
+    }
+
+    fn account(&mut self, address: Address) -> &mut (u64, u64) {
+        let base = self.base;
+        self.accounts
+            .entry(address)
+            .or_insert_with(|| base.get(&address).map_or((0, 0), |v| decode_value(&v)))
+    }
+
+    fn credit(&mut self, address: Address, amount: u64) -> Result<(), ChainError> {
+        let (balance, _) = self.account(address);
+        *balance = balance
+            .checked_add(amount)
+            .ok_or(ChainError::ArithmeticOverflow)?;
+        Ok(())
+    }
+
+    fn debit(&mut self, address: Address, amount: u64) -> Result<(), ChainError> {
+        let (balance, _) = self.account(address);
+        *balance = balance
+            .checked_sub(amount)
+            .ok_or(ChainError::InsufficientFunds)?;
+        Ok(())
+    }
+
+    /// The tree with the changes applied.
+    fn into_state(self) -> StateTree {
+        let mut state = self.base.clone();
+        for (address, (balance, nonce)) in self.accounts {
+            state.set(address, account_value(balance, nonce));
+        }
+        state
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -93,9 +135,7 @@ pub struct Chain {
     pub chain_id: String,
     pub protocol_version: u32,
     pub blocks: Vec<Block>,
-    pub balances: HashMap<Address, u64>,
-    pub nonces: HashMap<Address, u64>,
-    /// Commitment to `balances`/`nonces`; its root is `tip().header.state_root`.
+    /// Every balance and nonce; its root is `tip().header.state_root`.
     pub state: StateTree,
     pub coin: CoinMetadata,
     pub params: ChainParams,
@@ -212,47 +252,36 @@ impl Chain {
             chain_id,
             protocol_version,
             blocks: vec![genesis],
-            balances: HashMap::new(),
-            nonces: HashMap::new(),
             state: StateTree::new(),
             coin,
             params,
             checkpoints: Vec::new(),
             pruned_below: 0,
         };
-        let allocations = chain.blocks[0].transactions.clone();
-        for tx in &allocations {
+        let mut changes = Changes::new(&chain.state);
+        for tx in &chain.blocks[0].transactions {
             let Transaction::Genesis(tx) = tx else {
                 return Err(ChainError::InvalidGenesisBlock);
             };
             if tx.amount == 0 {
                 return Err(ChainError::InvalidGenesisBlock);
             }
-            let balance = chain.balances.entry(tx.to).or_insert(0u64);
-            *balance = balance
-                .checked_add(tx.amount)
-                .ok_or(ChainError::ArithmeticOverflow)?;
+            changes.credit(tx.to, tx.amount)?;
         }
-        chain.state = StateTree::from_accounts(
-            chain
-                .balances
-                .iter()
-                .filter_map(|(address, balance)| Some((*address, account_value(*balance, 0)?))),
-        );
+        chain.state = changes.into_state();
         if chain.state.root() != chain.blocks[0].header.state_root {
             return Err(ChainError::InvalidGenesisBlock);
         }
         Ok(chain)
     }
 
-    /// Adopts blocks and account maps loaded from trusted local storage without replaying
-    /// them, rebuilding the state tree and checking it against the tip's `state_root`.
+    /// Adopts blocks and accounts loaded from trusted local storage without replaying them,
+    /// after checking the accounts against the tip's `state_root`.
     /// `blocks[0]` must be this chain's genesis block.
     pub fn restore(
         &mut self,
         blocks: Vec<Block>,
-        balances: HashMap<Address, u64>,
-        nonces: HashMap<Address, u64>,
+        state: StateTree,
         pruned_below: u64,
     ) -> Result<(), ChainError> {
         let tip_root = blocks
@@ -260,23 +289,10 @@ impl Chain {
             .ok_or(ChainError::EmptyChain)?
             .header
             .state_root;
-        let mut accounts: HashSet<Address> = balances.keys().copied().collect();
-        accounts.extend(nonces.keys().copied());
-        let state = StateTree::from_accounts(accounts.into_iter().filter_map(|address| {
-            Some((
-                address,
-                account_value(
-                    balances.get(&address).copied().unwrap_or(0),
-                    nonces.get(&address).copied().unwrap_or(0),
-                )?,
-            ))
-        }));
         if state.root() != tip_root {
             return Err(ChainError::BadStateRoot);
         }
         self.blocks = blocks;
-        self.balances = balances;
-        self.nonces = nonces;
         self.state = state;
         self.pruned_below = pruned_below;
         Ok(())
@@ -362,17 +378,12 @@ impl Chain {
     /// replaying from genesis: cost grows with the number of undone blocks, not the chain
     /// length. Needs the bodies of the undone blocks and of the blocks whose rewards they
     /// matured, so it fails with `PrunedBlock` if those were pruned. Keeps checkpoints.
-    ///
-    /// Balance and nonce maps may keep zero entries that a replay would not have; the state
-    /// root (`state_root()`) and `balance()`/`nonce()` are identical to a replay's.
     pub fn rewound(&self, height: u64) -> Result<Chain, ChainError> {
         let tip = self.height()?;
         if height > tip {
             return Err(ChainError::BadIndex);
         }
-        let mut balances = self.balances.clone();
-        let mut nonces = self.nonces.clone();
-        let mut touched: HashSet<Address> = HashSet::new();
+        let mut changes = Changes::new(&self.state);
         for index in (height + 1..=tip).rev() {
             if index < self.pruned_below {
                 return Err(ChainError::PrunedBlock);
@@ -386,18 +397,10 @@ impl Chain {
                     .amount
                     .checked_add(tx.fee)
                     .ok_or(ChainError::ArithmeticOverflow)?;
-                let to = balances.entry(tx.to).or_insert(0);
-                *to = to
-                    .checked_sub(tx.amount)
-                    .ok_or(ChainError::ArithmeticOverflow)?;
-                let from = balances.entry(tx.from).or_insert(0);
-                *from = from
-                    .checked_add(total)
-                    .ok_or(ChainError::ArithmeticOverflow)?;
-                let nonce = nonces.entry(tx.from).or_insert(0);
+                changes.debit(tx.to, tx.amount)?;
+                changes.credit(tx.from, total)?;
+                let (_, nonce) = changes.account(tx.from);
                 *nonce = nonce.checked_sub(1).ok_or(ChainError::ArithmeticOverflow)?;
-                touched.insert(tx.from);
-                touched.insert(tx.to);
             }
             // The reward that matured when this block was applied.
             if let Some(matured) = index
@@ -410,31 +413,15 @@ impl Chain {
                 if let Some(Transaction::Coinbase(cb)) =
                     self.blocks[matured as usize].transactions.first()
                 {
-                    let credited = balances.entry(cb.to).or_insert(0);
-                    *credited = credited
-                        .checked_sub(cb.amount)
-                        .ok_or(ChainError::ArithmeticOverflow)?;
-                    touched.insert(cb.to);
+                    changes.debit(cb.to, cb.amount)?;
                 }
             }
-        }
-        let mut state = self.state.clone();
-        for address in touched {
-            state.set(
-                address,
-                account_value(
-                    balances.get(&address).copied().unwrap_or(0),
-                    nonces.get(&address).copied().unwrap_or(0),
-                ),
-            );
         }
         Ok(Chain {
             chain_id: self.chain_id.clone(),
             protocol_version: self.protocol_version,
             blocks: self.blocks[..=height as usize].to_vec(),
-            balances,
-            nonces,
-            state,
+            state: changes.into_state(),
             coin: self.coin.clone(),
             params: self.params,
             checkpoints: self.checkpoints.clone(),
@@ -503,11 +490,11 @@ impl Chain {
     }
 
     pub fn balance(&self, addr: &Address) -> u64 {
-        *self.balances.get(addr).unwrap_or(&0)
+        self.state.get(addr).map_or(0, |v| decode_value(&v).0)
     }
 
     pub fn nonce(&self, addr: &Address) -> u64 {
-        *self.nonces.get(addr).unwrap_or(&0)
+        self.state.get(addr).map_or(0, |v| decode_value(&v).1)
     }
 
     pub fn cumulative_work(&self) -> u128 {
@@ -635,7 +622,7 @@ impl Chain {
         self.transition(block, u64::MAX).map(|_| ())
     }
 
-    fn transition(&self, block: &Block, now: u64) -> Result<Applied, ChainError> {
+    fn transition(&self, block: &Block, now: u64) -> Result<StateTree, ChainError> {
         let tip = self.tip()?;
         if block.header.index
             != tip
@@ -674,22 +661,22 @@ impl Chain {
         {
             return Err(ChainError::CheckpointMismatch);
         }
-        let applied = self.apply_body(block)?;
-        if applied.state.root() != block.header.state_root {
+        let state = self.apply_body(block)?;
+        if state.root() != block.header.state_root {
             return Err(ChainError::BadStateRoot);
         }
-        Ok(applied)
+        Ok(state)
     }
 
     /// State root a block with these transactions would commit to, applied on top of the tip.
     /// Used to build block templates; the header fields other than `index` are not looked at.
     pub fn state_root_after(&self, block: &Block) -> Result<Hash, ChainError> {
-        Ok(self.apply_body(block)?.state.root())
+        Ok(self.apply_body(block)?.root())
     }
 
     /// Everything about a block that depends on its transactions: coinbase, signatures, nonces,
     /// funds, fees, maturing rewards. Returns the resulting state.
-    fn apply_body(&self, block: &Block) -> Result<Applied, ChainError> {
+    fn apply_body(&self, block: &Block) -> Result<StateTree, ChainError> {
         let mut transactions = block.transactions.iter();
         let Some(Transaction::Coinbase(coinbase)) = transactions.next() else {
             return Err(ChainError::MissingCoinbase);
@@ -704,9 +691,7 @@ impl Chain {
             return Err(ChainError::BadCoinbase);
         }
 
-        let mut balances = self.balances.clone();
-        let mut nonces = self.nonces.clone();
-        let mut touched: HashSet<Address> = HashSet::new();
+        let mut changes = Changes::new(&self.state);
         // The coinbase of the block `coinbase_maturity` heights back becomes spendable now.
         if let Some(matured) = block
             .header
@@ -717,11 +702,7 @@ impl Chain {
             .and_then(|b| b.transactions.first())
             && let Transaction::Coinbase(matured) = matured
         {
-            touched.insert(matured.to);
-            let credited = balances.entry(matured.to).or_insert(0);
-            *credited = credited
-                .checked_add(matured.amount)
-                .ok_or(ChainError::ArithmeticOverflow)?;
+            changes.credit(matured.to, matured.amount)?;
         }
         let mut total_fees = 0u64;
         for tx in transactions {
@@ -743,30 +724,20 @@ impl Chain {
             if tx.amount == 0 {
                 return Err(ChainError::ZeroAmount);
             }
-            let expected_nonce = *nonces.get(&tx.from).unwrap_or(&0);
-            if tx.nonce != expected_nonce {
+            let (_, nonce) = changes.account(tx.from);
+            if tx.nonce != *nonce {
                 return Err(ChainError::BadNonce);
             }
-            let bal = *balances.get(&tx.from).unwrap_or(&0);
+            *nonce = nonce.checked_add(1).ok_or(ChainError::ArithmeticOverflow)?;
             let total = tx
                 .amount
                 .checked_add(tx.fee)
                 .ok_or(ChainError::ArithmeticOverflow)?;
-            if bal < total {
-                return Err(ChainError::InsufficientFunds);
-            }
+            changes.debit(tx.from, total)?;
+            changes.credit(tx.to, tx.amount)?;
             total_fees = total_fees
                 .checked_add(tx.fee)
                 .ok_or(ChainError::ArithmeticOverflow)?;
-            touched.insert(tx.from);
-            touched.insert(tx.to);
-            balances.insert(tx.from, bal - total);
-            let recipient_balance = balances.entry(tx.to).or_insert(0);
-            *recipient_balance = recipient_balance
-                .checked_add(tx.amount)
-                .ok_or(ChainError::ArithmeticOverflow)?;
-            let nonce = nonces.entry(tx.from).or_insert(0);
-            *nonce = nonce.checked_add(1).ok_or(ChainError::ArithmeticOverflow)?;
         }
         // Reward plus all fees of the block; credited only after the maturity period.
         let expected = self
@@ -777,27 +748,12 @@ impl Chain {
         if coinbase.amount != expected {
             return Err(ChainError::BadCoinbase);
         }
-        let mut state = self.state.clone();
-        for address in touched {
-            let value = account_value(
-                balances.get(&address).copied().unwrap_or(0),
-                nonces.get(&address).copied().unwrap_or(0),
-            );
-            state.set(address, value);
-        }
-        Ok(Applied {
-            balances,
-            nonces,
-            state,
-        })
+        Ok(changes.into_state())
     }
 
     pub fn add_block(&mut self, block: Block) -> Result<(), ChainError> {
         let now = crate::block::current_timestamp().map_err(|_| ChainError::BadTimestamp)?;
-        let applied = self.transition(&block, now)?;
-        self.balances = applied.balances;
-        self.nonces = applied.nonces;
-        self.state = applied.state;
+        self.state = self.transition(&block, now)?;
         self.blocks.push(block);
         Ok(())
     }
@@ -820,14 +776,18 @@ impl Chain {
             max_reorg_depth: self.params.max_reorg_depth,
             blocks: &self.blocks,
             balances: self
-                .balances
+                .state
+                .accounts()
                 .iter()
-                .map(|(address, balance)| (*address, *balance))
+                .map(|(address, value)| (*address, decode_value(value).0))
+                .filter(|(_, balance)| *balance > 0)
                 .collect(),
             nonces: self
-                .nonces
+                .state
+                .accounts()
                 .iter()
-                .map(|(address, nonce)| (*address, *nonce))
+                .map(|(address, value)| (*address, decode_value(value).1))
+                .filter(|(_, nonce)| *nonce > 0)
                 .collect(),
         };
         serde_json::to_string_pretty(&snapshot)
@@ -878,7 +838,15 @@ impl Chain {
         for block in blocks {
             chain.add_block(block)?;
         }
-        if chain.balances != saved_balances || chain.nonces != saved_nonces {
+        let accounts = chain.state.accounts();
+        let actual = |pick: fn((u64, u64)) -> u64| -> HashMap<Address, u64> {
+            accounts
+                .iter()
+                .map(|(address, value)| (*address, pick(decode_value(value))))
+                .filter(|(_, amount)| *amount > 0)
+                .collect()
+        };
+        if actual(|a| a.0) != saved_balances || actual(|a| a.1) != saved_nonces {
             return Err(ChainError::SnapshotStateMismatch);
         }
         Ok(chain)
@@ -1518,8 +1486,7 @@ mod tests {
             first.blocks[1].header.hash(),
             second.blocks[1].header.hash()
         );
-        assert_eq!(first.balances, second.balances);
-        assert_eq!(first.nonces, second.nonces);
+        assert_eq!(first.state.accounts(), second.state.accounts());
     }
 
     #[test]
@@ -2811,6 +2778,28 @@ mod tests {
     }
 
     #[test]
+    fn rewinding_matches_a_replay_exactly() {
+        let (mut chain, alice, bob) = funded_chain();
+        for nonce in 0..4u64 {
+            let tx = Transaction::transfer(
+                "test-chain",
+                crate::PROTOCOL_VERSION,
+                &alice,
+                bob.address(),
+                5,
+                0,
+                nonce,
+            );
+            chain.add_block(next_block(&chain, vec![tx])).unwrap();
+        }
+        for height in 0..=4 {
+            let rewound = chain.rewound(height).unwrap();
+            let replayed = chain.truncated(height).unwrap();
+            assert_eq!(rewound.state.accounts(), replayed.state.accounts());
+        }
+    }
+
+    #[test]
     fn reorg_depth_counts_discarded_local_blocks() {
         let (mut a, _, _) = funded_chain();
         let (mut b, _, _) = funded_chain();
@@ -2874,7 +2863,7 @@ mod tests {
         for block in &chain.blocks[11..] {
             rebuilt.add_block(block.clone()).unwrap();
         }
-        assert_eq!(rebuilt.balances, chain.balances);
+        assert_eq!(rebuilt.state.accounts(), chain.state.accounts());
     }
 
     #[test]
@@ -2920,7 +2909,6 @@ mod tests {
 
     #[test]
     fn account_proofs_verify_against_the_tip_state_root() {
-        use crate::state::decode_value;
         let (mut chain, alice, bob) = funded_chain();
         let tx = Transaction::transfer(
             "test-chain",
@@ -2983,21 +2971,19 @@ mod tests {
                 "height {height}"
             );
         }
-        // restoring stored maps checks them against the tip's root
+        // restoring stored accounts checks them against the tip's root
         let mut target = chain.truncated(0).unwrap();
-        let mut wrong = chain.balances.clone();
-        *wrong.get_mut(&bob.address()).unwrap() += 1;
+        let mut wrong = chain.state.clone();
+        wrong.set(
+            bob.address(),
+            account_value(chain.balance(&bob.address()) + 1, 0),
+        );
         assert!(matches!(
-            target.restore(chain.blocks.clone(), wrong, chain.nonces.clone(), 0),
+            target.restore(chain.blocks.clone(), wrong, 0),
             Err(ChainError::BadStateRoot)
         ));
         target
-            .restore(
-                chain.blocks.clone(),
-                chain.balances.clone(),
-                chain.nonces.clone(),
-                0,
-            )
+            .restore(chain.blocks.clone(), chain.state.clone(), 0)
             .unwrap();
         assert_eq!(target.state_root(), chain.state_root());
     }

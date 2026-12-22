@@ -9,7 +9,7 @@
 //! | `headers`    | block hash → header JSON                      | block |
 //! | `bodies`     | block hash → transaction list JSON            | block |
 //! | `canonical`  | height (u64) → block hash                     | block |
-//! | `accounts`   | address → balance, nonce, presence flags      | state |
+//! | `accounts`   | address → balance, nonce, flags (always 3)    | state |
 //! | `tx_index`   | tx hash → height, position                    | index |
 //! | `addr_index` | address ‖ height ‖ position → tx hash         | index |
 //!
@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use weyachain::block::BlockHeader;
 use weyachain::chain::ChainParams;
+use weyachain::state::{StateTree, account_value, decode_value};
 use weyachain::{Address, Block, Chain, CoinMetadata, Transaction, sha256};
 
 pub type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -214,7 +215,7 @@ impl Fault {
 struct Row {
     balance: u64,
     nonce: u64,
-    /// bit 0: present in the balance map, bit 1: present in the nonce map.
+    /// Always 3. Kept so that the row layout, and with it the digest, stays as it was.
     flags: u8,
 }
 
@@ -239,15 +240,11 @@ impl Row {
     }
 
     fn of(chain: &Chain, address: &Address) -> Option<Row> {
-        let balance = chain.balances.get(address);
-        let nonce = chain.nonces.get(address);
-        if balance.is_none() && nonce.is_none() {
-            return None;
-        }
+        let (balance, nonce) = decode_value(&chain.state.get(address)?);
         Some(Row {
-            balance: balance.copied().unwrap_or(0),
-            nonce: nonce.copied().unwrap_or(0),
-            flags: u8::from(balance.is_some()) | (u8::from(nonce.is_some()) << 1),
+            balance,
+            nonce,
+            flags: 3,
         })
     }
 
@@ -493,8 +490,7 @@ impl Store {
                         &self.options.pruning.keep().to_le_bytes()[..],
                     )?;
                     meta.insert("pruned_below", &0u64.to_le_bytes()[..])?;
-                    touched.extend(chain.balances.keys().copied());
-                    touched.extend(chain.nonces.keys().copied());
+                    touched.extend(chain.state.accounts().iter().map(|(address, _)| *address));
                 }
                 Some(stored_tip) => {
                     check_identity(&meta, chain, &genesis_hash)?;
@@ -820,20 +816,14 @@ fn load_from<D: ReadableDatabase>(
     }
 
     let accounts = rtx.open_table(ACCOUNTS)?;
-    let mut balances: HashMap<Address, u64> = HashMap::new();
-    let mut nonces: HashMap<Address, u64> = HashMap::new();
+    let mut state = StateTree::new();
     let mut digest = [0u8; 32];
     for item in accounts.iter()? {
         let (key, value) = item?;
         let address: Address = key.value().try_into().map_err(|_| "corrupt account key")?;
         let row = Row::decode(value.value())?;
         add256(&mut digest, &row.leaf(&address));
-        if row.flags & 1 != 0 {
-            balances.insert(address, row.balance);
-        }
-        if row.flags & 2 != 0 {
-            nonces.insert(address, row.nonce);
-        }
+        state.set(address, account_value(row.balance, row.nonce));
     }
     if digest != expected_digest {
         return Err("stored account state does not match its digest (database is damaged)".into());
@@ -842,8 +832,8 @@ fn load_from<D: ReadableDatabase>(
     // Validates the genesis block against the stored parameters, then adopts the stored state.
     let mut chain =
         Chain::new_with_coin(chain_id, protocol_version, blocks[0].clone(), coin, params)?;
-    // Rebuilds the state tree and checks its root against the tip header's `state_root`.
-    chain.restore(blocks, balances, nonces, pruned_below)?;
+    // Checks the root of the loaded accounts against the tip header's `state_root`.
+    chain.restore(blocks, state, pruned_below)?;
 
     if mode == VerifyMode::Replay {
         let replayed = chain.truncated(tip_height)?;
@@ -1078,8 +1068,7 @@ mod tests {
         for (x, y) in a.blocks.iter().zip(&b.blocks) {
             assert_eq!(x.header.hash(), y.header.hash());
         }
-        assert_eq!(a.balances, b.balances);
-        assert_eq!(a.nonces, b.nonces);
+        assert_eq!(a.state.accounts(), b.state.accounts());
         assert_eq!(a.chain_id, b.chain_id);
         assert_eq!(a.params, b.params);
     }
