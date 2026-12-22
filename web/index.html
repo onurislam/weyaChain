@@ -22,7 +22,7 @@
       <div class="hero-chip"><span class="chip-dot"></span><span>CONSENSUS <strong>PROOF OF WORK</strong></span></div>
     </section>
     <section class="stats-grid" id="overview" aria-label="Network overview">
-      <article class="stat-card"><span class="stat-label">CHAIN HEIGHT</span><strong id="height-value">—</strong><span class="stat-foot">latest confirmed block</span></article>
+      <article class="stat-card"><span class="stat-label">CHAIN HEIGHT</span><strong id="height-value">—</strong><span class="stat-foot">latest block</span></article>
       <article class="stat-card"><span class="stat-label">CHAIN ID</span><strong id="chain-value" class="stat-text">—</strong><span class="stat-foot">active network</span></article>
       <article class="stat-card"><span class="stat-label">PENDING TX</span><strong id="pending-value">—</strong><span class="stat-foot">pending transactions</span></article>
       <article class="stat-card"><span class="stat-label">NODE API</span><strong id="api-value" class="api-state">OFFLINE</strong><span id="tip-value" class="stat-foot mono">tip: —</span></article>
@@ -32,9 +32,9 @@
     <section class="panel explorer-panel" id="explorer">
       <div class="section-head"><div><p class="eyebrow">NETWORK DATA</p><h2>Chain explorer</h2></div><form id="lookup-form" class="lookup-form"><label class="visually-hidden" for="lookup-address">Look up address balance</label><input id="lookup-address" name="address" inputmode="text" autocomplete="off" autocapitalize="none" spellcheck="false" minlength="64" maxlength="64" pattern="[0-9a-fA-F]{64}" placeholder="Look up address balance · 64 hex" required><button class="button button-quiet" type="submit">Search</button></form></div>
       <div id="lookup-result" class="lookup-result" hidden></div>
-      <div class="table-wrap" tabindex="0" role="region" aria-labelledby="blocks-caption"><table><caption id="blocks-caption">Latest blocks</caption><thead><tr><th scope="col">HEIGHT</th><th scope="col">BLOCK HASH</th><th scope="col">TRANSACTIONS</th><th scope="col">DIFFICULTY</th><th scope="col">TIME</th></tr></thead><tbody id="blocks-body"><tr><td colspan="5" class="empty-cell">Waiting for data from node…</td></tr></tbody></table></div>
+      <div class="table-wrap" tabindex="0" role="region" aria-labelledby="blocks-caption"><table><caption id="blocks-caption">Latest blocks</caption><thead><tr><th scope="col">HEIGHT</th><th scope="col">BLOCK HASH</th><th scope="col">TRANSACTIONS</th><th scope="col">DIFFICULTY</th><th scope="col">TIME</th><th scope="col">CONFIRMATIONS</th></tr></thead><tbody id="blocks-body"><tr><td colspan="6" class="empty-cell">Waiting for data from node…</td></tr></tbody></table></div>
     </section>
-    <footer><span>WEYACHAIN LOCAL DEVNET · PROTOCOL V1</span><span>Prototype network — do not use real assets.</span></footer>
+    <footer><span>WEYACHAIN LOCAL DEVNET · PROTOCOL V4</span><span>Prototype network — do not use real assets.</span></footer>
   </main>
 </body>
 </html>
