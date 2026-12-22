@@ -35,6 +35,9 @@ const RATE_PER_SECOND: f64 = 100.0;
 const RATE_BURST: f64 = 200.0;
 const BYTES_PER_WINDOW: usize = 64 * 1024 * 1024;
 const BYTES_WINDOW: Duration = Duration::from_secs(10);
+/// Pause between our own sync requests: below `RATE_PER_SECOND`, or the peer would count an
+/// honest long sync as a flood and drop requests.
+const REQUEST_INTERVAL: Duration = Duration::from_millis(12);
 
 #[derive(Clone, Debug)]
 pub struct NetConfig {
@@ -538,6 +541,7 @@ impl Net {
             refilled: Instant::now(),
             window_start: Instant::now(),
             window_bytes: 0,
+            last_request: Instant::now(),
         };
         if self.addrbook.lock().unwrap().len() < 20 {
             session.send(&Message::GetPeers);
@@ -700,6 +704,7 @@ struct Session {
     refilled: Instant,
     window_start: Instant,
     window_bytes: usize,
+    last_request: Instant,
 }
 
 fn header_links(prev: &BlockHeader, next: &BlockHeader) -> bool {
@@ -935,6 +940,7 @@ impl Session {
         }
         if full_batch {
             let last = collected.last().expect("non-empty").hash();
+            self.pace_requests();
             self.send(&Message::GetHeaders {
                 locator: vec![hex::encode(last)],
                 max: MAX_HEADERS_PER_MESSAGE as u32,
@@ -1004,7 +1010,19 @@ impl Session {
         Ok(())
     }
 
+    /// Waits until the next sync request fits the peer's message limit and its answer our own
+    /// bandwidth budget.
+    fn pace_requests(&mut self) {
+        let mut next = self.last_request + REQUEST_INTERVAL;
+        if self.window_bytes > BYTES_PER_WINDOW / 2 {
+            next = next.max(self.window_start + BYTES_WINDOW + Duration::from_millis(10));
+        }
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        self.last_request = Instant::now();
+    }
+
     fn request_blocks(&mut self) {
+        self.pace_requests();
         if let Sync::Blocks { headers, next, .. } = &self.sync {
             let hashes: Vec<String> = headers[*next..]
                 .iter()
@@ -1387,6 +1405,21 @@ mod tests {
         });
         assert!(install_candidate(&state, Path::new(""), remote).unwrap());
         assert_eq!(state.lock().unwrap().pool, vec![transfer(0), transfer(1)]);
+    }
+
+    /// More requests than the peer's message limit allows in one burst.
+    #[test]
+    fn a_long_sync_stays_within_the_rate_limit() {
+        let funded = Keypair::from_seed([44; 32]);
+        let mut long = base_chain("net-pace", &funded);
+        extend_past(&mut long, 2_400, 1);
+        let a = node(long, &[], |_| {});
+        let b = node(base_chain("net-pace", &funded), &[&a], |_| {});
+        wait_for("the whole chain", || b.height() == 2_400);
+        let score = |node: &TestNode| node.net.summaries()["peers"][0]["score"].as_i64();
+        assert_eq!((score(&a), score(&b)), (Some(0), Some(0)));
+        a.net.stop();
+        b.net.stop();
     }
 
     #[test]

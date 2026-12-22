@@ -6,7 +6,8 @@
 //! effective fee; removing a last transfer never leaves a gap in anyone's nonces.
 
 use crate::{replace_file, sync_parent_directory, temporary_path};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -48,24 +49,23 @@ pub fn admit(
     let Some(new) = tx.as_transfer() else {
         return Err(AdmitError::Invalid(ChainError::UnexpectedTransactionKind));
     };
-    let mut queues: HashMap<Address, Queue> = HashMap::new();
-    for (position, queued) in pool.iter().enumerate() {
-        if let Some(queued) = queued.as_transfer() {
-            queues.entry(queued.from).or_default().add(position, queued);
-        }
-    }
-    let own = queues.remove(&new.from).unwrap_or_default();
-    if own.len >= limits.per_sender {
+    let queued = || pool.iter().filter_map(Transaction::as_transfer);
+    if queued().filter(|other| other.from == new.from).count() >= limits.per_sender {
         return Err(AdmitError::SenderLimit);
     }
     if pool.len() < limits.total {
         pool.push(tx);
         return Ok(None);
     }
+    let mut queues: HashMap<Address, Queue> = HashMap::new();
+    for (position, other) in queued().enumerate() {
+        queues.entry(other.from).or_default().add(position, other);
+    }
+    let own = queues.remove(&new.from).unwrap_or_default();
     // Lowest effective fee first; among equals the newest entry gives way.
     let Some(victim) = queues
         .values()
-        .min_by_key(|queue| (queue.lowest_fee, std::cmp::Reverse(queue.last_position)))
+        .min_by_key(|queue| (queue.lowest_fee, Reverse(queue.last_position)))
     else {
         return Err(AdmitError::SenderLimit);
     };
@@ -81,7 +81,6 @@ pub fn admit(
 
 /// The queued transfers of one sender.
 struct Queue {
-    len: usize,
     /// Effective fee of the last transfer.
     lowest_fee: u64,
     last_nonce: u64,
@@ -91,7 +90,6 @@ struct Queue {
 impl Default for Queue {
     fn default() -> Self {
         Queue {
-            len: 0,
             lowest_fee: u64::MAX,
             last_nonce: 0,
             last_position: 0,
@@ -101,11 +99,10 @@ impl Default for Queue {
 
 impl Queue {
     fn add(&mut self, position: usize, tx: &TransferTx) {
-        if self.len == 0 || tx.nonce >= self.last_nonce {
+        if tx.nonce >= self.last_nonce {
             self.last_nonce = tx.nonce;
             self.last_position = position;
         }
-        self.len += 1;
         self.lowest_fee = self.lowest_fee.min(tx.fee);
     }
 }
@@ -125,13 +122,44 @@ pub fn readmit(
     pool
 }
 
-/// Drops transactions whose nonce the chain has used: confirmed ones and those that lost to
-/// another transaction with the same nonce. The latter would block their sender for good.
+/// Brings the pool up to date with a new block. Drops transactions whose nonce the chain has
+/// used (confirmed, or lost to another one with the same nonce) and those that their sender can
+/// no longer pay, with everything queued behind them. Either would block the sender for good.
 pub fn remove_used(chain: &Chain, pool: &mut Vec<Transaction>) {
     pool.retain(|tx| {
         tx.as_transfer()
             .is_some_and(|tx| tx.nonce >= chain.nonce(&tx.from))
     });
+    let mut payable: HashSet<(Address, u64)> = HashSet::new();
+    for (sender, queue) in by_sender(pool) {
+        let mut left = chain.balance(&sender);
+        for (_, tx) in queue {
+            let cost = tx.amount.saturating_add(tx.fee);
+            let Some(rest) = left.checked_sub(cost) else {
+                break;
+            };
+            left = rest;
+            payable.insert((sender, tx.nonce));
+        }
+    }
+    pool.retain(|tx| {
+        tx.as_transfer()
+            .is_some_and(|tx| payable.contains(&(tx.from, tx.nonce)))
+    });
+}
+
+/// Every sender's transfers with their pool positions, in nonce order.
+fn by_sender(pool: &[Transaction]) -> HashMap<Address, Vec<(usize, &TransferTx)>> {
+    let mut queues: HashMap<Address, Vec<(usize, &TransferTx)>> = HashMap::new();
+    for (position, tx) in pool.iter().enumerate() {
+        if let Some(tx) = tx.as_transfer() {
+            queues.entry(tx.from).or_default().push((position, tx));
+        }
+    }
+    for queue in queues.values_mut() {
+        queue.sort_by_key(|(_, tx)| tx.nonce);
+    }
+    queues
 }
 
 pub fn load_pending_pool(
@@ -253,55 +281,61 @@ pub fn validate_pending(
     Ok(())
 }
 
+/// The transfers for the next block, at most as many as fit beside the coinbase. Among the
+/// transfers whose nonce is next for their sender the highest fee goes first (ties keep pool
+/// order), so a sender's transfers still go out in nonce order.
 pub fn valid_pool_prefix(chain: &Chain, pool: &[Transaction]) -> Vec<Transaction> {
-    let mut transactions = Vec::new();
-    let mut remaining: Vec<TransferTx> = pool
-        .iter()
-        .filter_map(|tx| tx.as_transfer().cloned())
+    let limit = chain.params.max_block_transactions.saturating_sub(1) as usize;
+    let mut queues = by_sender(pool);
+    for (sender, queue) in &mut queues {
+        queue.reverse(); // the next one is at the end
+        if queue.last().map(|(_, tx)| tx.nonce) != Some(chain.nonce(sender)) {
+            queue.clear();
+        }
+    }
+    let rank = |position: usize, tx: &TransferTx| (tx.fee, Reverse(position), tx.from);
+    let mut ready: BinaryHeap<_> = queues
+        .values()
+        .filter_map(|queue| queue.last().map(|(position, tx)| rank(*position, tx)))
         .collect();
     let mut balances: HashMap<Address, u64> = HashMap::new();
-    let mut nonces: HashMap<Address, u64> = HashMap::new();
-    loop {
-        // Among transfers whose nonce is next for their sender, take the highest fee first
-        // (ties keep pool order), so a sender's transfers still go out in nonce order.
-        let position = remaining
-            .iter()
-            .enumerate()
-            .filter(|(_, tx)| tx.nonce == *nonces.get(&tx.from).unwrap_or(&chain.nonce(&tx.from)))
-            .max_by_key(|(index, tx)| (tx.fee, std::cmp::Reverse(*index)))
-            .map(|(index, _)| index);
-        let Some(position) = position else {
-            break;
+    let mut transactions = Vec::new();
+    while transactions.len() < limit
+        && let Some((_, _, sender)) = ready.pop()
+    {
+        let Some((_, tx)) = queues.get_mut(&sender).and_then(Vec::pop) else {
+            continue;
         };
-        let tx = remaining.remove(position);
-        if !tx.verify_signature()
-            || tx.chain_id != chain.chain_id
-            || tx.protocol_version != chain.protocol_version
-            || tx.fee < chain.params.min_fee
-            || tx.amount == 0
-        {
-            break;
-        }
-        let sender_balance = *balances
-            .entry(tx.from)
-            .or_insert_with(|| chain.balance(&tx.from));
-        let recipient_balance = *balances
-            .entry(tx.to)
-            .or_insert_with(|| chain.balance(&tx.to));
-        let Some(sender_after) = tx
+        let mut balance_of = |address: Address| {
+            *balances
+                .entry(address)
+                .or_insert_with(|| chain.balance(&address))
+        };
+        let after = tx
             .amount
             .checked_add(tx.fee)
-            .and_then(|total| sender_balance.checked_sub(total))
-        else {
-            break;
+            .and_then(|total| balance_of(tx.from).checked_sub(total));
+        let recipient = balance_of(tx.to);
+        // An invalid transfer holds back only its own sender.
+        let Some(after) = after.filter(|_| {
+            recipient.checked_add(tx.amount).is_some()
+                && tx.verify_signature()
+                && tx.chain_id == chain.chain_id
+                && tx.protocol_version == chain.protocol_version
+                && tx.fee >= chain.params.min_fee
+                && tx.amount > 0
+        }) else {
+            continue;
         };
-        let Some(recipient_after) = recipient_balance.checked_add(tx.amount) else {
-            break;
-        };
-        balances.insert(tx.from, sender_after);
-        balances.insert(tx.to, recipient_after);
-        nonces.insert(tx.from, tx.nonce.saturating_add(1));
-        transactions.push(Transaction::Transfer(tx));
+        balances.insert(tx.from, after);
+        *balances.entry(tx.to).or_insert(0) += tx.amount;
+        transactions.push(Transaction::Transfer(tx.clone()));
+        let next = queues.get(&sender).and_then(|queue| queue.last());
+        if let Some((position, next)) = next
+            && next.nonce == tx.nonce.saturating_add(1)
+        {
+            ready.push(rank(*position, next));
+        }
     }
     transactions
 }
@@ -443,6 +477,46 @@ mod tests {
         let chain = chain();
         let pool = readmit(&chain, vec![tx(1, 5, 1), tx(1, 5, 0)], &THREE);
         assert_eq!(pool, vec![tx(1, 5, 0), tx(1, 5, 1)]);
+    }
+
+    #[test]
+    fn a_transfer_the_sender_can_no_longer_pay_leaves_the_pool() {
+        let mut chain = chain();
+        let pay = |amount, nonce| {
+            Transaction::transfer("pool", VERSION, &key(1), [9; 32], amount, 50, nonce)
+        };
+        let mut pool = Vec::new();
+        for tx in [pay(1, 0), pay(800, 1), pay(1, 2), tx(2, 5, 0)] {
+            admit(&chain, &mut pool, tx, &POOL_LIMITS).unwrap();
+        }
+        // a different first transfer spends what the second one needs
+        let block = crate::make_block(&chain, [7; 32], vec![pay(500, 0)]).unwrap();
+        chain.add_block(block).unwrap();
+        remove_used(&chain, &mut pool);
+        assert_eq!(pool, vec![tx(2, 5, 0)], "and so does everything behind it");
+        admit(&chain, &mut pool, pay(1, 1), &POOL_LIMITS).unwrap();
+    }
+
+    #[test]
+    fn one_unpayable_transfer_does_not_empty_the_template() {
+        let chain = chain();
+        let unpayable = Transaction::transfer("pool", VERSION, &key(1), [9; 32], 5_000, 90, 0);
+        let picked = valid_pool_prefix(&chain, &[unpayable, tx(2, 5, 0), tx(3, 7, 0)]);
+        assert_eq!(picked, vec![tx(3, 7, 0), tx(2, 5, 0)]);
+    }
+
+    #[test]
+    fn a_full_pool_is_handled_quickly() {
+        let mut pool = Vec::new();
+        for nonce in 0..100 {
+            for seed in 1..=4 {
+                pool.push(tx(seed, 1 + (seed as u64 * nonce) % 7, nonce));
+            }
+        }
+        let chain = chain();
+        // the template stops at what fits into a block (100 with the coinbase)
+        assert_eq!(valid_pool_prefix(&chain, &pool).len(), 99);
+        assert_eq!(readmit(&chain, pool, &POOL_LIMITS).len(), 400);
     }
 
     #[test]

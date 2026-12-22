@@ -588,13 +588,15 @@ impl Store {
                 fault.step()?;
             }
 
-            // Rewards that matured while applying the new blocks belong to older blocks.
+            // Rewards that matured in the new or in the removed blocks belong to older blocks.
+            // The new chain can be the shorter one, so both tips count.
+            let highest_tip = tip_height.max(stored_tip.unwrap_or(0));
             if let Some(ancestor) = ancestor {
                 let maturity = chain.params.coinbase_maturity;
                 let low = (ancestor + 1).saturating_sub(maturity).max(1);
                 for height in low..=ancestor {
-                    if height + maturity > tip_height {
-                        break; // still immature at the new tip
+                    if height + maturity > highest_tip {
+                        break; // matured on neither chain
                     }
                     let body = chain
                         .body(height)
@@ -1651,6 +1653,43 @@ pub(crate) mod tests {
             body_bytes > 1_024,
             "the bodies must be larger than the limit"
         );
+    }
+
+    /// A heavier chain can be shorter. Rewards that had matured on the old chain are then
+    /// immature again, and their accounts must be rewritten too.
+    #[test]
+    fn a_reorg_to_a_shorter_heavier_chain_stores_the_right_accounts() {
+        let params = ChainParams {
+            coinbase_maturity: 5,
+            retarget_interval: 10,
+            max_reorg_depth: 100,
+            ..PRUNE_PARAMS
+        };
+        let genesis = genesis_block(6, vec![], &coin(), params).unwrap();
+        let version = weyachain::PROTOCOL_VERSION;
+        let mut old =
+            Chain::new_with_coin("store-shorter".into(), version, genesis, coin(), params).unwrap();
+        let add = |chain: &mut Chain, miner: u8, timestamp: u64| {
+            let mut block = crate::make_block_template(chain, [miner; 32], vec![]).unwrap();
+            block.header.timestamp = timestamp;
+            let block = weyachain::mine_block(block.header, block.transactions).unwrap();
+            chain.add_block(block).unwrap();
+        };
+        for i in 1..=8 {
+            add(&mut old, i, 1_000 + i as u64);
+        }
+        let mut new = old.clone();
+        for i in 9..=14 {
+            add(&mut old, 100, 5_000 + i * 30);
+        }
+        for i in 9..=11 {
+            add(&mut new, 200, 1_000 + i); // fast blocks: the target gets harder at 10
+        }
+        assert!(new.is_better_than(&old).unwrap());
+        let store = Store::open(&temp_db("shorter")).unwrap();
+        store.save(&old).unwrap();
+        store.save(&new).unwrap();
+        same_state(&new, &store.load(VerifyMode::Replay).unwrap());
     }
 
     /// Window 5 + 2 + 10 = 17.

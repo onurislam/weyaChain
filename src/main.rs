@@ -458,15 +458,11 @@ fn handle_http(
                             )
                         }
                     } else {
-                        match guard.chain.validate_block_pow_candidate(&block) {
+                        match guard.chain.add_block(block.clone()) {
                             Err(error) => {
                                 json_response(400, &serde_json::json!({"error":error.to_string()}))
                             }
                             Ok(()) => {
-                                guard
-                                    .chain
-                                    .add_block(block.clone())
-                                    .expect("candidate validated immediately before commit");
                                 p2p::announce_block(&block);
                                 let NodeState { chain, pool, .. } = &mut *guard;
                                 pool::remove_used(chain, pool);
@@ -1562,12 +1558,41 @@ mod api_tests {
         assert!(load_or_initialize_chain(&tight).is_err());
     }
 
-    /// One request against the HTTP handler: status and JSON body.
+    #[test]
+    fn a_block_from_the_future_is_refused_without_harm() {
+        let (_, chain) = deep_fork_pair(0);
+        let height = chain.height().unwrap();
+        let mut block = make_block_template(&chain, [1; 32], Vec::new()).unwrap();
+        block.header.timestamp += 100_000;
+        let block = mine_block(block.header, block.transactions).unwrap();
+        let state = Arc::new(Mutex::new(NodeState {
+            chain,
+            pool: Vec::new(),
+            pool_path: None,
+        }));
+        let body = serde_json::to_vec(&block).unwrap();
+        let path = Path::new("");
+        let (status, _) = call_with_body(&state, path, "POST", "/blocks", Some(&body));
+        assert_eq!(status, 400);
+        assert_eq!(state.lock().unwrap().chain.height().unwrap(), height);
+    }
+
     fn call(
         state: &Arc<Mutex<NodeState>>,
         path: &Path,
         method: &str,
         target: &str,
+    ) -> (u16, serde_json::Value) {
+        call_with_body(state, path, method, target, None)
+    }
+
+    /// One request against the HTTP handler: status (0 without a reply) and JSON body.
+    fn call_with_body(
+        state: &Arc<Mutex<NodeState>>,
+        path: &Path,
+        method: &str,
+        target: &str,
+        body: Option<&[u8]>,
     ) -> (u16, serde_json::Value) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -1576,9 +1601,9 @@ mod api_tests {
             let (stream, _) = listener.accept().unwrap();
             let _ = handle_http(stream, state, &path);
         });
-        let response =
-            httpc::request(&addr, method, target, None, Duration::from_secs(20)).unwrap();
+        let response = httpc::request(&addr, method, target, body, Duration::from_secs(20));
         server.join().unwrap();
+        let response = response.unwrap();
         (
             response.status,
             serde_json::from_slice(&response.body).unwrap_or_default(),
