@@ -27,11 +27,12 @@ use redb::{
     TableDefinition,
 };
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use weyachain::block::BlockHeader;
 use weyachain::chain::ChainParams;
+use weyachain::headers::HeaderChain;
 use weyachain::state::{StateTree, account_value, decode_value};
 use weyachain::{Address, Block, Chain, CoinMetadata, Transaction, sha256};
 
@@ -39,6 +40,8 @@ pub type R<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Bumped on any incompatible change to the table layout or value encoding.
 pub const SCHEMA_VERSION: u32 = 1;
+
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const HEADERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("headers");
@@ -120,7 +123,7 @@ impl Pruning {
         }
     }
 
-    /// A pruned node must keep enough bodies to undo a reorg, mature rewards and retarget.
+    /// A pruned node must keep enough bodies to undo the deepest reorg and mature rewards.
     pub fn validate(&self, params: &ChainParams) -> R<()> {
         if let Pruning::Pruned { keep_blocks } = self {
             let Some(window) = params.body_window() else {
@@ -129,10 +132,9 @@ impl Pruning {
                         .into(),
                 );
             };
-            let need = window.max(params.retarget_interval.saturating_add(10));
-            if *keep_blocks < need {
+            if *keep_blocks < window {
                 return Err(format!(
-                    "keep_blocks {keep_blocks} is too small: this chain needs at least {need}"
+                    "keep_blocks {keep_blocks} is too small: this chain needs at least {window}"
                 )
                 .into());
             }
@@ -336,6 +338,8 @@ fn builder() -> Builder {
     // One writer (the node) plus any number of read-only handles in other processes, so
     // `status` and `validate` work while a node is running.
     builder.set_concurrency_mode(ConcurrencyMode::SingleWriter);
+    // The default page cache grows to 1 GiB, more than everything else a node holds.
+    builder.set_cache_size(CACHE_BYTES);
     builder
 }
 
@@ -416,6 +420,15 @@ impl Store {
         load_from(&self.db, mode, Some(&self.options))
     }
 
+    /// The transactions of a stored block; `None` if the block is unknown or was pruned.
+    pub fn read_body(&self, hash: &[u8; 32]) -> R<Option<Vec<Transaction>>> {
+        let bodies = self.db.begin_read()?.open_table(BODIES)?;
+        let Some(body) = bodies.get(&hash[..])? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(body.value())?))
+    }
+
     /// Where a transaction was confirmed: (height, position in block).
     #[allow(dead_code)] // read API for the explorer indexer (Phase 4); covered by tests
     pub fn find_tx(&self, hash: &[u8; 32]) -> R<Option<(u64, u32)>> {
@@ -455,7 +468,11 @@ impl Store {
 
     fn save_inner(&self, chain: &Chain, fault: &Fault) -> R<()> {
         let tip_height = chain.height()?;
-        let genesis_hash = chain.blocks[0].header.hash();
+        let genesis_hash = chain.genesis_hash();
+        let hash_at = |height: u64| -> R<[u8; 32]> {
+            let entry = chain.headers.get(height).ok_or("chain has a gap")?;
+            Ok(entry.hash)
+        };
         let wtx = self.db.begin_write()?;
         {
             let mut meta = wtx.open_table(META)?;
@@ -505,7 +522,7 @@ impl Store {
                             .get(height)?
                             .map(|g| g.value().to_vec())
                             .ok_or("stored chain has a gap")?;
-                        if stored[..] == chain.blocks[height as usize].header.hash()[..] {
+                        if stored[..] == hash_at(height)?[..] {
                             break;
                         }
                         if height == 0 {
@@ -543,19 +560,19 @@ impl Store {
             // Blocks that are new relative to the store.
             let first_new = ancestor.map_or(0, |a| a + 1);
             for height in first_new..=tip_height {
-                let block = &chain.blocks[height as usize];
-                let hash = block.header.hash();
-                headers.insert(&hash[..], serde_json::to_vec(&block.header)?.as_slice())?;
+                let header = chain.header(height).ok_or("chain has a gap")?;
+                let hash = hash_at(height)?;
+                headers.insert(&hash[..], serde_json::to_vec(header)?.as_slice())?;
                 canonical.insert(height, &hash[..])?;
                 if height >= 1 && height < chain.pruned_below {
                     continue; // header-only block of a pruned in-memory chain
                 }
-                bodies.insert(
-                    &hash[..],
-                    serde_json::to_vec(&block.transactions)?.as_slice(),
-                )?;
+                let transactions = chain
+                    .body(height)
+                    .ok_or_else(|| format!("transactions of unsaved block {height} are gone"))?;
+                bodies.insert(&hash[..], serde_json::to_vec(&**transactions)?.as_slice())?;
                 let pruned_node = matches!(self.options.pruning, Pruning::Pruned { .. });
-                for (position, tx) in block.transactions.iter().enumerate() {
+                for (position, tx) in transactions.iter().enumerate() {
                     let mut value = [0u8; 12];
                     value[..8].copy_from_slice(&height.to_le_bytes());
                     value[8..].copy_from_slice(&(position as u32).to_le_bytes());
@@ -581,9 +598,13 @@ impl Store {
                 let maturity = chain.params.coinbase_maturity;
                 let low = (ancestor + 1).saturating_sub(maturity).max(1);
                 for height in low..=ancestor {
-                    if let Some(Transaction::Coinbase(cb)) =
-                        chain.blocks[height as usize].transactions.first()
-                    {
+                    if height + maturity > tip_height {
+                        break; // still immature at the new tip
+                    }
+                    let body = chain
+                        .body(height)
+                        .ok_or_else(|| format!("transactions of block {height} are missing"))?;
+                    if let Some(Transaction::Coinbase(cb)) = body.first() {
                         touched.insert(cb.to);
                     }
                 }
@@ -630,7 +651,7 @@ impl Store {
                 meta.insert("keep_blocks", &keep_blocks.to_le_bytes()[..])?;
                 fault.step()?;
             }
-            let tip_hash = chain.blocks[tip_height as usize].header.hash();
+            let tip_hash = hash_at(tip_height)?;
             meta.insert("tip_height", &tip_height.to_le_bytes()[..])?;
             meta.insert("tip_hash", &tip_hash[..])?;
             meta.insert("state_digest", &digest[..])?;
@@ -775,11 +796,21 @@ fn load_from<D: ReadableDatabase>(
     if canonical.len()? != tip_height + 1 {
         return Err("stored chain is incomplete (block count does not match the tip)".into());
     }
-    let mut blocks: Vec<Block> = Vec::with_capacity(tip_height as usize + 1);
+    // Older bodies stay on disk: a running node needs only the ones a reorg can reach.
+    let window_start = params
+        .body_window()
+        .map_or(1, |window| (tip_height + 1).saturating_sub(window).max(1))
+        .max(pruned_below);
+    let read_body = |hash: &[u8]| -> R<Vec<Transaction>> {
+        let body = bodies.get(hash)?.ok_or("stored block body missing")?;
+        Ok(serde_json::from_slice(body.value())?)
+    };
+    let mut chain_headers = HeaderChain::default();
+    let mut recent: BTreeMap<u64, Arc<Vec<Transaction>>> = BTreeMap::new();
     for item in canonical.iter()? {
         let (height, hash) = item?;
         let (height, hash) = (height.value(), hash.value().to_vec());
-        if height != blocks.len() as u64 {
+        if height != chain_headers.len() {
             return Err("stored chain has a gap".into());
         }
         let header: BlockHeader = serde_json::from_slice(
@@ -788,30 +819,20 @@ fn load_from<D: ReadableDatabase>(
                 .ok_or("stored header missing")?
                 .value(),
         )?;
-        let transactions: Vec<Transaction> = if height >= 1 && height < pruned_below {
-            Vec::new() // pruned: header only
-        } else {
-            serde_json::from_slice(
-                bodies
-                    .get(&hash[..])?
-                    .ok_or("stored block body missing")?
-                    .value(),
-            )?
-        };
         if header.hash()[..] != hash[..] || header.index != height {
             return Err(format!("stored block {height} does not match its hash").into());
         }
-        if let Some(previous) = blocks.last()
-            && header.prev_hash != previous.header.hash()
+        if let Some(previous) = chain_headers.last()
+            && header.prev_hash != previous.hash
         {
             return Err(format!("stored block {height} does not link to its parent").into());
         }
-        blocks.push(Block {
-            header,
-            transactions,
-        });
+        if height == 0 || height >= window_start {
+            recent.insert(height, Arc::new(read_body(&hash)?));
+        }
+        chain_headers.push(header);
     }
-    if blocks.last().map(|b| b.header.hash().to_vec()) != Some(tip_hash) {
+    if chain_headers.last().map(|entry| entry.hash.to_vec()) != Some(tip_hash) {
         return Err("stored tip does not match the metadata".into());
     }
 
@@ -830,13 +851,29 @@ fn load_from<D: ReadableDatabase>(
     }
 
     // Validates the genesis block against the stored parameters, then adopts the stored state.
-    let mut chain =
-        Chain::new_with_coin(chain_id, protocol_version, blocks[0].clone(), coin, params)?;
+    let genesis = Block {
+        header: chain_headers
+            .get(0)
+            .ok_or("stored chain is empty")?
+            .header
+            .clone(),
+        transactions: recent[&0].to_vec(),
+    };
+    let mut chain = Chain::new_with_coin(chain_id, protocol_version, genesis, coin, params)?;
+    let mut replayed = chain.clone();
     // Checks the root of the loaded accounts against the tip header's `state_root`.
-    chain.restore(blocks, state, pruned_below)?;
+    chain.restore(chain_headers, recent, state, pruned_below)?;
 
     if mode == VerifyMode::Replay {
-        let replayed = chain.truncated(tip_height)?;
+        // One body at a time, so that checking a long chain needs no more memory than running it.
+        for height in 1..=tip_height {
+            let entry = chain.headers.get(height).ok_or("stored chain has a gap")?;
+            replayed.add_block(Block {
+                header: entry.header.clone(),
+                transactions: read_body(&entry.hash)?,
+            })?;
+            replayed.release_saved_bodies();
+        }
         if replayed.state_root() != chain.state_root() {
             return Err("replaying the blocks gives a different state than the stored one".into());
         }
@@ -895,24 +932,48 @@ pub fn migrate(chain_path: &Path) -> R<(u32, u32)> {
     run_migrations(&store.db, SCHEMA_VERSION, MIGRATIONS)
 }
 
-/// Copies a database into a new file by loading it and saving it, so the copy is consistent
-/// even if the source is being written (loading uses one read snapshot).
+/// Copies a database into a new file, table by table from one read snapshot, so the copy is
+/// consistent even if the source is being written. Both ends are checked by loading them.
 pub fn backup(chain_path: &Path, to: &Path) -> R<()> {
     let target = db_path(to);
     if target.exists() {
         return Err(format!("{} already exists", target.display()).into());
     }
-    let info = read_info(chain_path)?;
-    let chain = load_read_only(chain_path, VerifyMode::Normal)?;
-    let pruning = Pruning::parse(&info.pruning, Some(info.keep_blocks))?;
-    let store = Store::open_with(
-        &target,
-        StoreOptions {
-            network: info.network,
-            pruning,
-        },
-    )?;
-    store.save(&chain)
+    load_read_only(chain_path, VerifyMode::Normal)?;
+    let result = copy_database(&db_path(chain_path), &target)
+        .and_then(|()| load_read_only(to, VerifyMode::Normal).map(|_| ()));
+    if result.is_err() {
+        std::fs::remove_file(&target).ok();
+    }
+    result
+}
+
+fn copy_database(source: &Path, target: &Path) -> R<()> {
+    fn copy<K: redb::Key + 'static, V: redb::Value + 'static>(
+        from: &redb::ReadTransaction,
+        to: &redb::WriteTransaction,
+        table: TableDefinition<K, V>,
+    ) -> R<()> {
+        let rows = from.open_table(table)?;
+        let mut copied = to.open_table(table)?;
+        for row in rows.iter()? {
+            let (key, value) = row?;
+            copied.insert(key.value(), value.value())?;
+        }
+        Ok(())
+    }
+    let from = builder().open_read_only(source)?.begin_read()?;
+    let database = builder().create(target)?;
+    let to = database.begin_write()?;
+    copy(&from, &to, META)?;
+    copy(&from, &to, HEADERS)?;
+    copy(&from, &to, BODIES)?;
+    copy(&from, &to, CANONICAL)?;
+    copy(&from, &to, ACCOUNTS)?;
+    copy(&from, &to, TX_INDEX)?;
+    copy(&from, &to, ADDR_INDEX)?;
+    to.commit()?;
+    Ok(())
 }
 
 /// What `db info` reports.
@@ -997,7 +1058,7 @@ pub fn shared(chain_path: &Path) -> R<Arc<Store>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use weyachain::Keypair;
     use weyachain::chain::genesis_block;
@@ -1033,13 +1094,13 @@ mod tests {
     }
 
     /// Appends one block carrying a transfer from `from` to a new address.
-    fn grow(chain: &mut Chain, from: &Keypair, miner: u8) {
+    pub(crate) fn grow(chain: &mut Chain, from: &Keypair, miner: u8) {
         let nonce = chain.nonce(&from.address());
         let tx = Transaction::transfer(
             &chain.chain_id,
             weyachain::PROTOCOL_VERSION,
             from,
-            [(chain.blocks.len() % 250) as u8 + 3; 32],
+            [(chain.headers.len() % 250) as u8 + 3; 32],
             7 + miner as u64,
             0,
             nonce,
@@ -1055,7 +1116,7 @@ mod tests {
         }
     }
 
-    fn temp_db(name: &str) -> PathBuf {
+    pub(crate) fn temp_db(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("bc-store-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("chain.db");
@@ -1064,9 +1125,13 @@ mod tests {
     }
 
     fn same_state(a: &Chain, b: &Chain) {
-        assert_eq!(a.blocks.len(), b.blocks.len());
-        for (x, y) in a.blocks.iter().zip(&b.blocks) {
-            assert_eq!(x.header.hash(), y.header.hash());
+        assert_eq!(a.headers.len(), b.headers.len());
+        for height in 0..a.headers.len() {
+            let hash = |chain: &Chain| chain.headers.get(height).unwrap().hash;
+            assert_eq!(hash(a), hash(b));
+            if let (Some(x), Some(y)) = (a.body(height), b.body(height)) {
+                assert_eq!(x, y);
+            }
         }
         assert_eq!(a.state.accounts(), b.state.accounts());
         assert_eq!(a.chain_id, b.chain_id);
@@ -1093,12 +1158,12 @@ mod tests {
         same_state(&chain, &replayed);
 
         // indexes: the transfer in block 5, and the funded address' history
-        let Transaction::Transfer(t) = &chain.blocks[5].transactions[1] else {
+        let Transaction::Transfer(t) = &chain.block(5).unwrap().transactions[1] else {
             panic!("expected a transfer")
         };
         assert_eq!(
             store
-                .find_tx(&chain.blocks[5].transactions[1].hash())
+                .find_tx(&chain.block(5).unwrap().transactions[1].hash())
                 .unwrap(),
             Some((5, 1))
         );
@@ -1127,7 +1192,7 @@ mod tests {
         }
         let store = Store::open(&path).unwrap();
         store.save(&mine).unwrap();
-        let old_tx = mine.blocks[3].transactions[1].hash();
+        let old_tx = mine.block(3).unwrap().transactions[1].hash();
         assert!(store.find_tx(&old_tx).unwrap().is_some());
         store.save(&theirs).unwrap();
         assert_eq!(
@@ -1324,7 +1389,7 @@ mod tests {
         max_reorg_depth: 5,
     };
 
-    fn prune_chain(id: &str, funded: &Keypair) -> Chain {
+    pub(crate) fn prune_chain(id: &str, funded: &Keypair) -> Chain {
         let genesis =
             genesis_block(0, vec![(funded.address(), 100_000)], &coin(), PRUNE_PARAMS).unwrap();
         Chain::new_with_coin(
@@ -1337,7 +1402,7 @@ mod tests {
         .unwrap()
     }
 
-    fn options(pruning: Pruning) -> StoreOptions {
+    pub(crate) fn options(pruning: Pruning) -> StoreOptions {
         StoreOptions {
             network: "devnet".into(),
             pruning,
@@ -1375,13 +1440,10 @@ mod tests {
         let loaded = store.load(VerifyMode::Normal).unwrap();
         assert_eq!(loaded.pruned_below, 45 - keep);
         assert_eq!(loaded.height().unwrap(), 45);
+        assert!(loaded.block(10).is_none(), "old body is gone");
+        assert!(!loaded.block(40).unwrap().transactions.is_empty());
         assert!(
-            loaded.blocks[10].transactions.is_empty(),
-            "old body is gone"
-        );
-        assert!(!loaded.blocks[40].transactions.is_empty());
-        assert!(
-            !loaded.blocks[0].transactions.is_empty(),
+            !loaded.block(0).unwrap().transactions.is_empty(),
             "genesis is always kept"
         );
         assert_eq!(loaded.state_root(), chain.state_root());
@@ -1409,7 +1471,7 @@ mod tests {
     }
 
     #[test]
-    fn pruning_limits_protect_reorgs_maturity_and_retargeting() {
+    fn pruning_limits_protect_reorgs_and_maturity() {
         let params = ChainParams {
             max_reorg_depth: 20,
             coinbase_maturity: 3,
@@ -1417,12 +1479,12 @@ mod tests {
             ..PRUNE_PARAMS
         };
         assert!(
-            Pruning::Pruned { keep_blocks: 59 }
+            Pruning::Pruned { keep_blocks: 32 }
                 .validate(&params)
                 .is_err()
         );
         assert!(
-            Pruning::Pruned { keep_blocks: 60 }
+            Pruning::Pruned { keep_blocks: 33 }
                 .validate(&params)
                 .is_ok()
         );
@@ -1518,7 +1580,7 @@ mod tests {
             assert!(store.address_history(&funded.address()).unwrap().is_empty());
             assert!(
                 store
-                    .find_tx(&chain.blocks[5].transactions[1].hash())
+                    .find_tx(&chain.block(5).unwrap().transactions[1].hash())
                     .unwrap()
                     .is_some()
             );
@@ -1542,6 +1604,93 @@ mod tests {
         let store = Store::open_with(&path, options(Pruning::Archive)).unwrap();
         let error = store.load(VerifyMode::Normal).unwrap_err().to_string();
         assert!(error.contains("cannot be restored"), "{error}");
+    }
+
+    /// What the node itself keeps per block, without the database's own page cache.
+    #[test]
+    #[ignore = "a measurement: run it alone, in release mode"]
+    fn retained_memory_per_block_is_bounded() {
+        let params = ChainParams {
+            max_reorg_depth: 100,
+            coinbase_maturity: 100,
+            ..PRUNE_PARAMS
+        };
+        let (alice, bob) = (Keypair::from_seed([36; 32]), Keypair::from_seed([37; 32]));
+        let genesis =
+            genesis_block(0, vec![(alice.address(), 1_000_000)], &coin(), params).unwrap();
+        let version = weyachain::PROTOCOL_VERSION;
+        let mut chain =
+            Chain::new_with_coin("store-memory".into(), version, genesis, coin(), params).unwrap();
+        let path = temp_db("memory");
+        let mut body_bytes = 0;
+        let mut live_at = Vec::new();
+        for target in [1_000u64, 3_000] {
+            let store = Store::open(&path).unwrap();
+            while chain.height().unwrap() < target {
+                let nonce = chain.nonce(&alice.address());
+                let transfers = (0..10)
+                    .map(|i| {
+                        let to = bob.address();
+                        Transaction::transfer("store-memory", version, &alice, to, 1, 0, nonce + i)
+                    })
+                    .collect();
+                // Timestamps from the past: thousands of blocks would run ahead of the clock.
+                let mut block = crate::make_block_template(&chain, [1; 32], transfers).unwrap();
+                block.header.timestamp = chain.tip().unwrap().header.timestamp + 1;
+                let block = weyachain::mine_block(block.header, block.transactions).unwrap();
+                body_bytes = block.transactions.len() * std::mem::size_of::<Transaction>();
+                chain.add_block(block).unwrap();
+                if chain.height().unwrap().is_multiple_of(10) {
+                    store.save(&chain).unwrap();
+                    chain.release_saved_bodies();
+                }
+            }
+            drop(store);
+            live_at.push(crate::live_heap_bytes());
+        }
+        let per_block = (live_at[1] - live_at[0]) / 2_000;
+        println!("retained: {per_block} bytes per block; a body is at least {body_bytes} bytes");
+        assert!(per_block < 1_024, "{per_block} bytes per block");
+        assert!(
+            body_bytes > 1_024,
+            "the bodies must be larger than the limit"
+        );
+    }
+
+    /// Window 5 + 2 + 10 = 17.
+    #[test]
+    fn bodies_leave_memory_only_after_they_are_saved() {
+        let funded = Keypair::from_seed([35; 32]);
+        let mut chain = prune_chain("store-window", &funded);
+        for _ in 0..60 {
+            grow(&mut chain, &funded, 1);
+        }
+        assert_eq!(chain.bodies_in_memory(), 61, "nothing was saved yet");
+        let store = Store::open(&temp_db("window")).unwrap();
+        store.save(&chain).unwrap();
+        let everything = chain.clone();
+        chain.release_saved_bodies();
+        assert_eq!(chain.bodies_in_memory(), 18, "genesis and the window");
+        assert!(chain.block(43).is_none() && chain.block(44).is_some());
+        // the rest is on disk
+        let old = everything.block(10).unwrap();
+        let stored = store.read_body(&old.header.hash()).unwrap();
+        assert_eq!(stored.unwrap(), old.transactions);
+        assert!(store.read_body(&[1; 32]).unwrap().is_none());
+        // a loaded chain holds the same window and can still undo the deepest reorg
+        for mode in [VerifyMode::Normal, VerifyMode::Replay] {
+            let loaded = store.load(mode).unwrap();
+            assert_eq!(loaded.bodies_in_memory(), 18);
+            assert_eq!(loaded.state_root(), chain.state_root());
+            let mut fork = loaded.rewound(55).unwrap();
+            assert_eq!(fork.state_root(), everything.header(55).unwrap().state_root);
+            for _ in 0..6 {
+                grow(&mut fork, &funded, 7);
+            }
+            store.save(&fork).unwrap();
+            same_state(&fork, &store.load(VerifyMode::Replay).unwrap());
+            store.save(&chain).unwrap();
+        }
     }
 
     #[test]

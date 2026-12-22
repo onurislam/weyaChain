@@ -1,11 +1,13 @@
 use crate::block::{Block, BlockHeader, Hash, Target};
 use crate::crypto::Address;
+use crate::headers::{HeaderChain, HeaderEntry};
 use crate::state::{StateProof, StateTree, account_value, decode_value};
 use crate::transaction::Transaction;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 pub const MAX_FUTURE_BLOCK_SECONDS: u64 = 120;
 
@@ -134,7 +136,10 @@ impl<'a> Changes<'a> {
 pub struct Chain {
     pub chain_id: String,
     pub protocol_version: u32,
-    pub blocks: Vec<Block>,
+    pub headers: HeaderChain,
+    /// Transactions by height: genesis and the newest blocks. Older ones leave memory once
+    /// they are stored (`release_saved_bodies`), so an absent body is not an empty block.
+    pub bodies: BTreeMap<u64, Arc<Vec<Transaction>>>,
     /// Every balance and nonce; its root is `tip().header.state_root`.
     pub state: StateTree,
     pub coin: CoinMetadata,
@@ -248,10 +253,14 @@ impl Chain {
         {
             return Err(ChainError::InvalidGenesisBlock);
         }
+        let mut headers = HeaderChain::default();
+        headers.push(genesis.header);
+        let genesis_root = headers.last().map(|entry| entry.header.state_root);
         let mut chain = Chain {
             chain_id,
             protocol_version,
-            blocks: vec![genesis],
+            headers,
+            bodies: BTreeMap::from([(0, Arc::new(genesis.transactions))]),
             state: StateTree::new(),
             coin,
             params,
@@ -259,7 +268,7 @@ impl Chain {
             pruned_below: 0,
         };
         let mut changes = Changes::new(&chain.state);
-        for tx in &chain.blocks[0].transactions {
+        for tx in chain.bodies[&0].iter() {
             let Transaction::Genesis(tx) = tx else {
                 return Err(ChainError::InvalidGenesisBlock);
             };
@@ -269,30 +278,28 @@ impl Chain {
             changes.credit(tx.to, tx.amount)?;
         }
         chain.state = changes.into_state();
-        if chain.state.root() != chain.blocks[0].header.state_root {
+        if Some(chain.state.root()) != genesis_root {
             return Err(ChainError::InvalidGenesisBlock);
         }
         Ok(chain)
     }
 
-    /// Adopts blocks and accounts loaded from trusted local storage without replaying them,
-    /// after checking the accounts against the tip's `state_root`.
-    /// `blocks[0]` must be this chain's genesis block.
+    /// Adopts headers, recent bodies and accounts loaded from trusted local storage without
+    /// replaying them, after checking the accounts against the tip's `state_root`.
+    /// Header 0 must be this chain's genesis block.
     pub fn restore(
         &mut self,
-        blocks: Vec<Block>,
+        headers: HeaderChain,
+        bodies: BTreeMap<u64, Arc<Vec<Transaction>>>,
         state: StateTree,
         pruned_below: u64,
     ) -> Result<(), ChainError> {
-        let tip_root = blocks
-            .last()
-            .ok_or(ChainError::EmptyChain)?
-            .header
-            .state_root;
-        if state.root() != tip_root {
+        let tip = headers.last().ok_or(ChainError::EmptyChain)?;
+        if state.root() != tip.header.state_root {
             return Err(ChainError::BadStateRoot);
         }
-        self.blocks = blocks;
+        self.headers = headers;
+        self.bodies = bodies;
         self.state = state;
         self.pruned_below = pruned_below;
         Ok(())
@@ -307,37 +314,74 @@ impl Chain {
         self.state.root()
     }
 
-    pub fn tip(&self) -> Result<&Block, ChainError> {
-        self.blocks.last().ok_or(ChainError::EmptyChain)
+    /// Header, hash and cumulative work of the newest block.
+    pub fn tip_entry(&self) -> Result<&HeaderEntry, ChainError> {
+        self.headers.last().ok_or(ChainError::EmptyChain)
+    }
+
+    /// The newest block with its transactions.
+    pub fn tip(&self) -> Result<Block, ChainError> {
+        self.block(self.height()?).ok_or(ChainError::PrunedBlock)
     }
 
     pub fn height(&self) -> Result<u64, ChainError> {
-        self.tip().map(|block| block.header.index)
+        self.tip_entry().map(|entry| entry.header.index)
+    }
+
+    pub fn genesis_hash(&self) -> Hash {
+        self.headers.get(0).map_or([0; 32], |entry| entry.hash)
+    }
+
+    pub fn header(&self, height: u64) -> Option<&BlockHeader> {
+        self.headers.get(height).map(|entry| &entry.header)
+    }
+
+    /// The transactions of a block, if they are in memory.
+    pub fn body(&self, height: u64) -> Option<&Arc<Vec<Transaction>>> {
+        self.bodies.get(&height)
+    }
+
+    /// A whole block, if its transactions are in memory.
+    pub fn block(&self, height: u64) -> Option<Block> {
+        Some(Block {
+            header: self.header(height)?.clone(),
+            transactions: self.body(height)?.to_vec(),
+        })
+    }
+
+    pub fn bodies_in_memory(&self) -> usize {
+        self.bodies.len()
+    }
+
+    /// Drops the bodies that a reorg can no longer need. Call only after they were stored.
+    pub fn release_saved_bodies(&mut self) {
+        let (Some(window), Ok(tip)) = (self.params.body_window(), self.height()) else {
+            return;
+        };
+        let first_kept = (tip + 1).saturating_sub(window).max(1);
+        while let Some((&height, _)) = self.bodies.range(1..first_kept).next() {
+            self.bodies.remove(&height);
+        }
     }
 
     /// Block locator for headers-first sync: tip, then exponentially sparser ancestors, genesis last.
     pub fn locator(&self) -> Vec<Hash> {
         let mut out = Vec::new();
-        let mut height = self.blocks.len() as i64 - 1;
+        let mut height = self.headers.len() as i64 - 1;
         let mut step = 1i64;
         while height > 0 {
-            out.push(self.blocks[height as usize].header.hash());
+            out.extend(self.headers.get(height as u64).map(|entry| entry.hash));
             if out.len() >= 10 {
                 step *= 2;
             }
             height -= step;
         }
-        if let Some(genesis) = self.blocks.first() {
-            out.push(genesis.header.hash());
-        }
+        out.extend(self.headers.get(0).map(|entry| entry.hash));
         out
     }
 
     pub fn height_of(&self, hash: &Hash) -> Option<u64> {
-        self.blocks
-            .iter()
-            .rposition(|block| block.header.hash() == *hash)
-            .map(|height| height as u64)
+        self.headers.height_of(hash)
     }
 
     /// Highest locator entry that is on this chain.
@@ -347,37 +391,24 @@ impl Chain {
 
     /// Up to `max` headers following `height`.
     pub fn headers_after(&self, height: u64, max: usize) -> Vec<BlockHeader> {
-        self.blocks
-            .iter()
-            .skip(height as usize + 1)
+        (height.saturating_add(1)..self.headers.len())
             .take(max)
-            .map(|block| block.header.clone())
+            .filter_map(|height| self.header(height).cloned())
             .collect()
     }
 
-    pub fn blocks_by_hash(&self, hashes: &[Hash]) -> Vec<Block> {
-        hashes
-            .iter()
-            .filter_map(|hash| self.height_of(hash))
-            .filter(|height| *height == 0 || *height >= self.pruned_below)
-            .map(|height| self.blocks[height as usize].clone())
-            .collect()
-    }
-
-    /// Work of blocks 0..=height.
+    /// Work of blocks 0..=height, or of the whole chain if it is shorter.
     pub fn cumulative_work_at(&self, height: u64) -> u128 {
-        self.blocks
-            .iter()
-            .take(height as usize + 1)
-            .fold(0u128, |work, block| {
-                work.saturating_add(block.header.target.work())
-            })
+        self.headers
+            .get(height)
+            .or_else(|| self.headers.last())
+            .map_or(0, |entry| entry.work)
     }
 
     /// This chain cut back to `height` by undoing the blocks above it (newest first), without
     /// replaying from genesis: cost grows with the number of undone blocks, not the chain
     /// length. Needs the bodies of the undone blocks and of the blocks whose rewards they
-    /// matured, so it fails with `PrunedBlock` if those were pruned. Keeps checkpoints.
+    /// matured, so it fails with `PrunedBlock` if those are not in memory. Keeps checkpoints.
     pub fn rewound(&self, height: u64) -> Result<Chain, ChainError> {
         let tip = self.height()?;
         if height > tip {
@@ -385,11 +416,8 @@ impl Chain {
         }
         let mut changes = Changes::new(&self.state);
         for index in (height + 1..=tip).rev() {
-            if index < self.pruned_below {
-                return Err(ChainError::PrunedBlock);
-            }
-            let block = &self.blocks[index as usize];
-            for tx in block.transactions.iter().rev() {
+            let body = self.body(index).ok_or(ChainError::PrunedBlock)?;
+            for tx in body.iter().rev() {
                 let Transaction::Transfer(tx) = tx else {
                     continue;
                 };
@@ -407,21 +435,22 @@ impl Chain {
                 .checked_sub(self.params.coinbase_maturity)
                 .filter(|h| *h >= 1)
             {
-                if matured < self.pruned_below {
-                    return Err(ChainError::PrunedBlock);
-                }
-                if let Some(Transaction::Coinbase(cb)) =
-                    self.blocks[matured as usize].transactions.first()
-                {
+                let body = self.body(matured).ok_or(ChainError::PrunedBlock)?;
+                if let Some(Transaction::Coinbase(cb)) = body.first() {
                     changes.debit(cb.to, cb.amount)?;
                 }
             }
         }
+        let state = changes.into_state();
+        let mut headers = self.headers.clone();
+        headers.truncate(height + 1);
+        let bodies = self.bodies.range(..=height);
         Ok(Chain {
             chain_id: self.chain_id.clone(),
             protocol_version: self.protocol_version,
-            blocks: self.blocks[..=height as usize].to_vec(),
-            state: changes.into_state(),
+            headers,
+            bodies: bodies.map(|(h, body)| (*h, Arc::clone(body))).collect(),
+            state,
             coin: self.coin.clone(),
             params: self.params,
             checkpoints: self.checkpoints.clone(),
@@ -430,8 +459,9 @@ impl Chain {
     }
 
     /// This chain cut back to `height`, rebuilt by replaying its blocks (keeps checkpoints).
+    /// Needs every body up to `height` in memory.
     pub fn truncated(&self, height: u64) -> Result<Chain, ChainError> {
-        let genesis = self.blocks.first().ok_or(ChainError::EmptyChain)?.clone();
+        let genesis = self.block(0).ok_or(ChainError::EmptyChain)?;
         let mut chain = Chain::new_with_coin(
             self.chain_id.clone(),
             self.protocol_version,
@@ -439,8 +469,8 @@ impl Chain {
             self.coin.clone(),
             self.params,
         )?;
-        for block in self.blocks.iter().skip(1).take(height as usize) {
-            chain.add_block(block.clone())?;
+        for height in 1..=height.min(self.height()?) {
+            chain.add_block(self.block(height).ok_or(ChainError::PrunedBlock)?)?;
         }
         chain.checkpoints = self.checkpoints.clone();
         Ok(chain)
@@ -449,8 +479,8 @@ impl Chain {
     /// Pins trusted block hashes. Fails if the existing chain contradicts one.
     pub fn set_checkpoints(&mut self, checkpoints: Vec<Checkpoint>) -> Result<(), ChainError> {
         for cp in &checkpoints {
-            if let Some(block) = self.blocks.get(cp.height as usize)
-                && block.header.hash() != cp.hash
+            if let Some(entry) = self.headers.get(cp.height)
+                && entry.hash != cp.hash
             {
                 return Err(ChainError::CheckpointMismatch);
             }
@@ -462,13 +492,14 @@ impl Chain {
     /// Number of local blocks a switch to `other` would discard (distance from the local tip
     /// to the last common block).
     pub fn reorg_depth_to(&self, other: &Chain) -> u64 {
-        let shared = self.blocks.len().min(other.blocks.len());
+        let hash_at = |chain: &Chain, height| chain.headers.get(height).map(|entry| entry.hash);
+        let shared = self.headers.len().min(other.headers.len());
         let common = (0..shared)
             .rev()
-            .find(|h| self.blocks[*h].header.hash() == other.blocks[*h].header.hash());
+            .find(|height| hash_at(self, *height) == hash_at(other, *height));
         match common {
-            Some(h) => (self.blocks.len() - 1 - h) as u64,
-            None => self.blocks.len() as u64,
+            Some(height) => self.headers.len() - 1 - height,
+            None => self.headers.len(),
         }
     }
 
@@ -481,8 +512,8 @@ impl Chain {
             .saturating_sub(self.params.coinbase_maturity.saturating_sub(1))
             .max(1);
         (first..=height)
-            .filter_map(|h| self.blocks.get(h as usize))
-            .filter_map(|b| match b.transactions.first() {
+            .filter_map(|h| self.body(h))
+            .filter_map(|body| match body.first() {
                 Some(Transaction::Coinbase(cb)) if cb.to == *addr => Some(cb.amount),
                 _ => None,
             })
@@ -498,16 +529,14 @@ impl Chain {
     }
 
     pub fn cumulative_work(&self) -> u128 {
-        self.blocks.iter().fold(0u128, |work, block| {
-            work.saturating_add(block.header.target.work())
-        })
+        self.headers.last().map_or(0, |entry| entry.work)
     }
 
     /// Target the next block must carry. With a non-zero `retarget_interval` the target is
     /// rescaled every interval by (actual / expected) timespan, clamped to a factor of 4 per
     /// step and never easier than the genesis target.
     pub fn next_target(&self) -> Result<Target, ChainError> {
-        let tip = self.tip()?;
+        let tip = self.tip_entry()?;
         let interval = self.params.retarget_interval;
         let next_index = tip
             .header
@@ -520,7 +549,7 @@ impl Chain {
         // The genesis timestamp is a placeholder (0), so the first window starts at block 1.
         let anchor = (next_index - interval).max(1);
         let gaps = tip.header.index.saturating_sub(anchor);
-        let Some(first) = self.blocks.get(anchor as usize).filter(|_| gaps > 0) else {
+        let Some(first) = self.header(anchor).filter(|_| gaps > 0) else {
             return Ok(tip.header.target);
         };
         let expected = gaps
@@ -530,10 +559,10 @@ impl Chain {
         let actual = tip
             .header
             .timestamp
-            .saturating_sub(first.header.timestamp)
+            .saturating_sub(first.timestamp)
             .clamp((expected / 4).max(1), expected.saturating_mul(4));
         let scaled = tip.header.target.to_biguint() * actual / expected;
-        let max = self.blocks[0].header.target;
+        let max = self.header(0).ok_or(ChainError::EmptyChain)?.target;
         Ok(Target::from_biguint(&scaled).capped_at(max))
     }
 
@@ -544,7 +573,7 @@ impl Chain {
         if own_work != other_work {
             return Ok(own_work > other_work);
         }
-        Ok(self.tip()?.header.hash() < other.tip()?.header.hash())
+        Ok(self.tip_entry()?.hash < other.tip_entry()?.hash)
     }
 
     pub fn validate_block(&self, block: &Block) -> Result<(), ChainError> {
@@ -557,7 +586,7 @@ impl Chain {
     }
 
     pub fn validate_transaction(&self, transaction: &Transaction) -> Result<(), ChainError> {
-        let tip = self.tip()?;
+        let tip = self.tip_entry()?;
         let next_index = tip
             .header
             .index
@@ -577,7 +606,7 @@ impl Chain {
         let block = Block {
             header: BlockHeader {
                 index: next_index,
-                prev_hash: tip.header.hash(),
+                prev_hash: tip.hash,
                 merkle_root: crate::block::merkle_root(&probe),
                 state_root: [0; 32],
                 timestamp: tip
@@ -594,7 +623,7 @@ impl Chain {
     }
 
     pub fn validate_block_pow_candidate(&self, block: &Block) -> Result<(), ChainError> {
-        let tip = self.tip()?;
+        let tip = self.tip_entry()?;
         if block.header.index
             != tip
                 .header
@@ -610,7 +639,7 @@ impl Chain {
         if block.header.timestamp <= tip.header.timestamp {
             return Err(ChainError::BadTimestamp);
         }
-        if block.header.prev_hash != tip.header.hash() {
+        if block.header.prev_hash != tip.hash {
             return Err(ChainError::BadPrevHash);
         }
         if crate::block::merkle_root(&block.transactions) != block.header.merkle_root {
@@ -623,7 +652,7 @@ impl Chain {
     }
 
     fn transition(&self, block: &Block, now: u64) -> Result<StateTree, ChainError> {
-        let tip = self.tip()?;
+        let tip = self.tip_entry()?;
         if block.header.index
             != tip
                 .header
@@ -641,7 +670,7 @@ impl Chain {
         {
             return Err(ChainError::BadTimestamp);
         }
-        if block.header.prev_hash != tip.header.hash() {
+        if block.header.prev_hash != tip.hash {
             return Err(ChainError::BadPrevHash);
         }
         if !block.header.meets_difficulty() {
@@ -693,16 +722,16 @@ impl Chain {
 
         let mut changes = Changes::new(&self.state);
         // The coinbase of the block `coinbase_maturity` heights back becomes spendable now.
-        if let Some(matured) = block
+        if let Some(height) = block
             .header
             .index
             .checked_sub(self.params.coinbase_maturity)
             .filter(|height| *height >= 1)
-            .and_then(|height| self.blocks.get(height as usize))
-            .and_then(|b| b.transactions.first())
-            && let Transaction::Coinbase(matured) = matured
         {
-            changes.credit(matured.to, matured.amount)?;
+            let body = self.body(height).ok_or(ChainError::PrunedBlock)?;
+            if let Some(Transaction::Coinbase(matured)) = body.first() {
+                changes.credit(matured.to, matured.amount)?;
+            }
         }
         let mut total_fees = 0u64;
         for tx in transactions {
@@ -754,14 +783,16 @@ impl Chain {
     pub fn add_block(&mut self, block: Block) -> Result<(), ChainError> {
         let now = crate::block::current_timestamp().map_err(|_| ChainError::BadTimestamp)?;
         self.state = self.transition(&block, now)?;
-        self.blocks.push(block);
+        self.bodies
+            .insert(block.header.index, Arc::new(block.transactions));
+        self.headers.push(block.header);
         Ok(())
     }
 
     pub fn to_json(&self) -> Result<String, ChainError> {
-        if self.pruned_below > 0 {
-            return Err(ChainError::PrunedBlock);
-        }
+        let blocks = (0..self.headers.len())
+            .map(|height| self.block(height).ok_or(ChainError::PrunedBlock))
+            .collect::<Result<Vec<_>, _>>()?;
         let snapshot = ChainSnapshot {
             snapshot_version: 1,
             chain_id: &self.chain_id,
@@ -774,7 +805,7 @@ impl Chain {
             retarget_interval: self.params.retarget_interval,
             max_block_transactions: self.params.max_block_transactions,
             max_reorg_depth: self.params.max_reorg_depth,
-            blocks: &self.blocks,
+            blocks: &blocks,
             balances: self
                 .state
                 .accounts()
@@ -1483,8 +1514,8 @@ mod tests {
         first.add_block(block_one).unwrap();
         second.add_block(block_two).unwrap();
         assert_eq!(
-            first.blocks[1].header.hash(),
-            second.blocks[1].header.hash()
+            first.header(1).unwrap().hash(),
+            second.header(1).unwrap().hash()
         );
         assert_eq!(first.state.accounts(), second.state.accounts());
     }
@@ -1608,9 +1639,9 @@ mod tests {
         assert_eq!(restored.balance(&alice.address()), 999_750 - fee);
         assert_eq!(restored.balance(&bob.address()), 250);
         assert_eq!(restored.nonce(&alice.address()), 1);
-        assert_eq!(restored.blocks[1].transactions[1].hash(), tx.hash());
+        assert_eq!(restored.block(1).unwrap().transactions[1].hash(), tx.hash());
         assert!(matches!(
-            restored.blocks[1].transactions[0],
+            restored.block(1).unwrap().transactions[0],
             Transaction::Coinbase(_)
         ));
         assert_eq!(restored.balance(&TEST_MINER), 0, "reward is still immature");
@@ -1906,8 +1937,8 @@ mod tests {
         assert_eq!(valid.coin.symbol, "WEYA");
         let base = valid.build_chain().unwrap();
         assert_eq!(
-            base.blocks[0].header.hash(),
-            valid.build_chain().unwrap().blocks[0].header.hash()
+            base.header(0).unwrap().hash(),
+            valid.build_chain().unwrap().header(0).unwrap().hash()
         );
         for (field, value) in [
             ("name", serde_json::json!("")),
@@ -1924,8 +1955,8 @@ mod tests {
         let mut changed = valid.clone();
         changed.coin.name = "Different Coin".into();
         assert_ne!(
-            base.blocks[0].header.hash(),
-            changed.build_chain().unwrap().blocks[0].header.hash()
+            base.header(0).unwrap().hash(),
+            changed.build_chain().unwrap().header(0).unwrap().hash()
         );
         let mut missing: serde_json::Value = serde_json::to_value(&valid).unwrap();
         missing.as_object_mut().unwrap().remove("coin");
@@ -2123,8 +2154,8 @@ mod tests {
         // maturity 1: the first reward is spendable once the second block is applied.
         assert_eq!(chain.balance(&TEST_MINER), TEST_REWARD);
         assert_eq!(chain.immature_balance(&TEST_MINER), TEST_REWARD);
-        let first = chain.blocks[1].transactions[0].hash();
-        let second = chain.blocks[2].transactions[0].hash();
+        let first = chain.block(1).unwrap().transactions[0].hash();
+        let second = chain.block(2).unwrap().transactions[0].hash();
         assert_ne!(first, second, "height keeps coinbase hashes unique");
     }
 
@@ -2451,7 +2482,7 @@ mod tests {
         let (chain, _, _) = fee_chain();
         let restored = Chain::from_json(&chain.to_json().unwrap()).unwrap();
         assert_eq!(restored.params, FEE_PARAMS);
-        let genesis = chain.blocks[0].clone();
+        let genesis = chain.block(0).unwrap();
         let other = ChainParams {
             min_fee: 6,
             ..FEE_PARAMS
@@ -2626,12 +2657,11 @@ mod tests {
     fn cumulative_work_follows_retargeted_difficulty() {
         let mut chain = retarget_chain(4);
         extend(&mut chain, 8, 1);
-        let expected: u128 = chain.blocks.iter().map(|b| b.header.target.work()).sum();
+        let expected: u128 = (0..chain.headers.len())
+            .map(|height| chain.header(height).unwrap().target.work())
+            .sum();
         assert_eq!(chain.cumulative_work(), expected);
-        assert!(
-            chain.blocks.last().unwrap().header.target.work()
-                > chain.blocks[0].header.target.work()
-        );
+        assert!(chain.tip().unwrap().header.target.work() > chain.header(0).unwrap().target.work());
     }
 
     #[test]
@@ -2743,7 +2773,7 @@ mod tests {
     fn checkpoints_pin_blocks_and_reject_contradicting_ones() {
         let (mut chain, _, _) = funded_chain();
         chain.add_block(next_block(&chain, vec![])).unwrap();
-        let pinned = chain.blocks[1].header.hash();
+        let pinned = chain.header(1).unwrap().hash();
         let (mut sibling, _, _) = funded_chain();
         let rival = {
             let cb = Transaction::coinbase(
@@ -2766,7 +2796,7 @@ mod tests {
             sibling.validate_block(&rival),
             Err(ChainError::CheckpointMismatch)
         ));
-        sibling.validate_block(&chain.blocks[1].clone()).unwrap();
+        sibling.validate_block(&chain.block(1).unwrap()).unwrap();
         // pins that contradict the existing chain are refused up front
         assert!(matches!(
             chain.set_checkpoints(vec![Checkpoint {
@@ -2837,19 +2867,20 @@ mod tests {
         }
         let locator = chain.locator();
         assert_eq!(locator[0], chain.tip().unwrap().header.hash());
-        assert_eq!(*locator.last().unwrap(), chain.blocks[0].header.hash());
+        assert_eq!(*locator.last().unwrap(), chain.header(0).unwrap().hash());
         assert!(locator.len() < 26, "sparse");
         assert_eq!(chain.find_in_locator(&locator), Some(25));
-        assert_eq!(chain.height_of(&chain.blocks[7].header.hash()), Some(7));
+        assert_eq!(chain.height_of(&chain.header(7).unwrap().hash()), Some(7));
         assert_eq!(chain.height_of(&[3; 32]), None);
 
         let headers = chain.headers_after(20, 100);
         assert_eq!(headers.len(), 5);
         assert_eq!(headers[0].index, 21);
         assert_eq!(chain.headers_after(20, 2).len(), 2);
-        let hashes: Vec<Hash> = headers.iter().map(|h| h.hash()).collect();
-        let blocks = chain.blocks_by_hash(&hashes);
-        assert_eq!(blocks.len(), 5);
+        for header in &headers {
+            let height = chain.height_of(&header.hash()).unwrap();
+            assert_eq!(chain.block(height).unwrap().header.hash(), header.hash());
+        }
 
         let cut = chain.truncated(10).unwrap();
         assert_eq!(cut.height().unwrap(), 10);
@@ -2860,8 +2891,8 @@ mod tests {
         );
         // the truncated chain can be extended with the original later blocks
         let mut rebuilt = cut;
-        for block in &chain.blocks[11..] {
-            rebuilt.add_block(block.clone()).unwrap();
+        for height in 11..=25 {
+            rebuilt.add_block(chain.block(height).unwrap()).unwrap();
         }
         assert_eq!(rebuilt.state.accounts(), chain.state.accounts());
     }
@@ -2870,7 +2901,7 @@ mod tests {
     fn state_root_commits_to_the_post_block_state_and_wrong_roots_are_rejected() {
         let (mut chain, alice, bob) = funded_chain();
         // genesis commits to the allocations
-        assert_eq!(chain.state_root(), chain.blocks[0].header.state_root);
+        assert_eq!(chain.state_root(), chain.header(0).unwrap().state_root);
         let tx = Transaction::transfer(
             "test-chain",
             crate::PROTOCOL_VERSION,
@@ -2967,7 +2998,7 @@ mod tests {
         for height in 0..=4u64 {
             assert_eq!(
                 chain.truncated(height).unwrap().state_root(),
-                chain.blocks[height as usize].header.state_root,
+                chain.header(height).unwrap().state_root,
                 "height {height}"
             );
         }
@@ -2979,11 +3010,16 @@ mod tests {
             account_value(chain.balance(&bob.address()) + 1, 0),
         );
         assert!(matches!(
-            target.restore(chain.blocks.clone(), wrong, 0),
+            target.restore(chain.headers.clone(), chain.bodies.clone(), wrong, 0),
             Err(ChainError::BadStateRoot)
         ));
         target
-            .restore(chain.blocks.clone(), chain.state.clone(), 0)
+            .restore(
+                chain.headers.clone(),
+                chain.bodies.clone(),
+                chain.state.clone(),
+                0,
+            )
             .unwrap();
         assert_eq!(target.state_root(), chain.state_root());
     }
@@ -3058,8 +3094,8 @@ mod tests {
         // a rewound chain accepts the same next block again and ends where it started
         let rewound = chain.rewound(3).unwrap();
         let mut again = rewound.clone();
-        for block in &chain.blocks[4..] {
-            again.add_block(block.clone()).unwrap();
+        for height in 4..chain.headers.len() {
+            again.add_block(chain.block(height).unwrap()).unwrap();
         }
         assert_eq!(
             again.tip().unwrap().header.hash(),
@@ -3084,16 +3120,15 @@ mod tests {
             chain.add_block(next_block(&chain, vec![tx])).unwrap();
         }
         // pretend blocks 1 and 2 were pruned
-        for block in &mut chain.blocks[1..3] {
-            block.transactions.clear();
-        }
+        chain
+            .bodies
+            .retain(|height, _| *height == 0 || *height >= 3);
         chain.pruned_below = 3;
         assert!(chain.rewound(4).is_ok());
         assert!(chain.rewound(3).is_ok());
         assert!(matches!(chain.rewound(2), Err(ChainError::PrunedBlock)));
         assert!(matches!(chain.to_json(), Err(ChainError::PrunedBlock)));
-        // pruned bodies are not served to peers
-        let hashes: Vec<_> = (0..=5).map(|h| chain.blocks[h].header.hash()).collect();
-        assert_eq!(chain.blocks_by_hash(&hashes).len(), 4);
+        // a missing body is reported as missing, not as an empty block
+        assert_eq!((0..=5).filter(|h| chain.block(*h).is_some()).count(), 4);
     }
 }

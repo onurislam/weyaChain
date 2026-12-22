@@ -74,6 +74,36 @@ fn apply_config(cfg: &config::NodeConfig) {
     });
 }
 
+/// Counts live heap bytes in test builds, for the memory measurement in `store.rs`.
+#[cfg(test)]
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    pub static LIVE: AtomicI64 = AtomicI64::new(0);
+    pub struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            LIVE.fetch_add(layout.size() as i64, Ordering::Relaxed);
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            LIVE.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+            unsafe { System.dealloc(pointer, layout) }
+        }
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: counting::Counting = counting::Counting;
+
+#[cfg(test)]
+fn live_heap_bytes() -> i64 {
+    counting::LIVE.load(Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 struct NodeState {
     chain: Chain,
@@ -261,17 +291,22 @@ fn handle_http(
         }
         ("GET", "/block") => {
             let values = query_values(query);
-            match values.get("height").and_then(|s| s.parse::<usize>().ok()) {
+            match values.get("height").and_then(|s| s.parse::<u64>().ok()) {
                 Some(height) => {
                     let guard = state.lock().unwrap();
-                    let pruned = height != 0 && (height as u64) < guard.chain.pruned_below;
-                    match guard.chain.blocks.get(height) {
-                        Some(_) if pruned => json_response(
-                            410,
-                            &serde_json::json!({"error":"block body was pruned on this node","pruned_below":guard.chain.pruned_below}),
-                        ),
-                        Some(block) => json_response(200, &serde_json::to_value(block).unwrap()),
-                        None => json_response(404, &serde_json::json!({"error":"block not found"})),
+                    if guard.chain.header(height).is_none() {
+                        json_response(404, &serde_json::json!({"error":"block not found"}))
+                    } else {
+                        match stored_block(&guard.chain, path, height) {
+                            Ok(Some(block)) => {
+                                json_response(200, &serde_json::to_value(&block).unwrap())
+                            }
+                            Ok(None) => json_response(
+                                410,
+                                &serde_json::json!({"error":"block body was pruned on this node"}),
+                            ),
+                            Err(error) => json_response(500, &serde_json::json!({"error":error})),
+                        }
                     }
                 }
                 None => json_response(
@@ -335,12 +370,7 @@ fn handle_http(
         }
         ("GET", "/chain-params") => {
             let guard = state.lock().unwrap();
-            let genesis = guard
-                .chain
-                .blocks
-                .first()
-                .map(|block| block.header.hash())
-                .unwrap_or([0; 32]);
+            let genesis = guard.chain.genesis_hash();
             json_response(
                 200,
                 &serde_json::json!({"chain_id":guard.chain.chain_id,"protocol_version":guard.chain.protocol_version,"genesis_hash":hex::encode(genesis),"difficulty":guard.chain.next_target().map(|t| t.leading_zero_bits()).unwrap_or(0),"target":guard.chain.next_target().map(|t| hex::encode(t.0)).unwrap_or_default(),"target_block_time":guard.chain.params.target_block_time,"retarget_interval":guard.chain.params.retarget_interval}),
@@ -355,11 +385,23 @@ fn handle_http(
                 ),
                 Ok(block) => {
                     let mut guard = state.lock().unwrap();
-                    if let Some(existing) = guard.chain.blocks.iter().find(|existing| {
-                        existing.header.index == block.header.index
-                            && existing.header.prev_hash == block.header.prev_hash
-                    }) {
-                        // Rebuild the chain up to the competing block's parent (replaying state).
+                    let height = guard.chain.height().unwrap_or(0);
+                    let sibling = guard
+                        .chain
+                        .headers
+                        .get(block.header.index)
+                        .filter(|existing| existing.header.prev_hash == block.header.prev_hash)
+                        .map(|existing| existing.hash);
+                    if let Some(existing) = sibling
+                        && block.header.index < height
+                    {
+                        // Same parent, so same target and work: it cannot beat a longer chain.
+                        json_response(
+                            409,
+                            &serde_json::json!({"error":"competing block lost fork choice","current_tip":hex::encode(existing)}),
+                        )
+                    } else if let Some(existing) = sibling {
+                        // Undo our tip and try the competing block in its place.
                         let mut candidate =
                             match guard.chain.rewound(block.header.index.saturating_sub(1)) {
                                 Ok(candidate) => candidate,
@@ -394,7 +436,7 @@ fn handle_http(
                                     .unwrap(),
                                 );
                             }
-                            match save_chain(&guard.chain, path) {
+                            match save_chain(&mut guard.chain, path) {
                                 Ok(()) => json_response(
                                     200,
                                     &serde_json::json!({"accepted":true,"height":guard.chain.height().unwrap_or(0),"tip_hash":hex::encode(guard.chain.tip().unwrap().header.hash()),"fork_choice":true}),
@@ -407,7 +449,7 @@ fn handle_http(
                         } else {
                             json_response(
                                 409,
-                                &serde_json::json!({"error":"competing block lost fork choice","current_tip":hex::encode(existing.header.hash())}),
+                                &serde_json::json!({"error":"competing block lost fork choice","current_tip":hex::encode(existing)}),
                             )
                         }
                     } else {
@@ -435,7 +477,7 @@ fn handle_http(
                                         .unwrap(),
                                     );
                                 }
-                                match save_chain(&guard.chain, path) {
+                                match save_chain(&mut guard.chain, path) {
                                     Ok(()) => json_response(
                                         200,
                                         &serde_json::json!({"accepted":true,"height":guard.chain.height().unwrap_or(0),"tip_hash":hex::encode(guard.chain.tip().unwrap().header.hash())}),
@@ -529,7 +571,7 @@ fn handle_http(
                     }
                     Ok(()) => {
                         if let Ok(tip) = guard.chain.tip() {
-                            p2p::announce_block(tip);
+                            p2p::announce_block(&tip);
                         }
                         let confirmed: Vec<_> = pool.iter().map(Transaction::hash).collect();
                         guard.pool.retain(|tx| !confirmed.contains(&tx.hash()));
@@ -544,7 +586,7 @@ fn handle_http(
                                 .unwrap(),
                             );
                         }
-                        match save_chain(&guard.chain, path) {
+                        match save_chain(&mut guard.chain, path) {
                             Ok(()) => json_response(
                                 200,
                                 &serde_json::json!({"height":guard.chain.height().unwrap_or(0),"tip_hash":hex::encode(guard.chain.tip().unwrap().header.hash()),"confirmed_transactions":pool.len()}),
@@ -925,9 +967,9 @@ fn command_init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if chain_data_exists(&path) {
         return Err(format!("chain data already exists: {}", path.display()).into());
     }
-    let chain = config::build_genesis_chain(&cfg)?;
+    let mut chain = config::build_genesis_chain(&cfg)?;
     cfg.pruning.validate(&chain.params)?;
-    save_chain(&chain, &path)?;
+    save_chain(&mut chain, &path)?;
     println!("Initialized {}", path.display());
     print_status(&chain, &path)?;
     Ok(())
@@ -947,7 +989,7 @@ fn command_mine(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut chain = load_chain(&path, store::VerifyMode::Normal)?;
     let block = make_block(&chain, miner, Vec::new())?;
     chain.add_block(block)?;
-    save_chain(&chain, &path)?;
+    save_chain(&mut chain, &path)?;
     println!("Mined and stored block at height {}", chain.height()?);
     print_status(&chain, &path)
 }
@@ -985,7 +1027,7 @@ fn command_transfer(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(from);
     let block = make_block(&chain, miner, vec![transaction.clone()])?;
     chain.add_block(block)?;
-    save_chain(&chain, &path)?;
+    save_chain(&mut chain, &path)?;
     println!(
         "Transaction {} confirmed in block {}",
         hex::encode(transaction.hash()),
@@ -1079,19 +1121,45 @@ fn load_or_initialize_chain(cfg: &config::NodeConfig) -> Result<Chain, Box<dyn s
         cfg.pruning.validate(&chain.params)?;
         Ok(chain)
     } else {
-        let chain = config::build_genesis_chain(cfg)?;
+        let mut chain = config::build_genesis_chain(cfg)?;
         cfg.pruning.validate(&chain.params)?;
-        save_chain(&chain, path)?;
+        save_chain(&mut chain, path)?;
         Ok(chain)
     }
 }
 
-/// Persists the chain incrementally (one atomic database transaction).
-fn save_chain(chain: &Chain, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+/// Persists the chain incrementally (one atomic database transaction), then drops the block
+/// bodies that are only needed on disk from now on.
+fn save_chain(chain: &mut Chain, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
-    store::shared(path)?.save(chain)
+    store::shared(path)?.save(chain)?;
+    chain.release_saved_bodies();
+    Ok(())
+}
+
+/// A block of the local chain from memory or, for older ones, from the database. `None` means
+/// that this node does not have its transactions (any more).
+fn stored_block(
+    chain: &Chain,
+    path: &Path,
+    height: u64,
+) -> Result<Option<weyachain::Block>, String> {
+    let Some(entry) = chain.headers.get(height) else {
+        return Ok(None);
+    };
+    let transactions = match chain.body(height) {
+        Some(body) => Some(body.to_vec()),
+        None if path.as_os_str().is_empty() => None,
+        None => store::shared(path)
+            .and_then(|store| store.read_body(&entry.hash))
+            .map_err(|error| error.to_string())?,
+    };
+    Ok(transactions.map(|transactions| weyachain::Block {
+        header: entry.header.clone(),
+        transactions,
+    }))
 }
 
 fn replace_file(temp_path: &Path, path: &Path) -> std::io::Result<()> {
@@ -1558,7 +1626,7 @@ mod api_tests {
         let (mut local, remote) = deep_fork_pair(0);
         let pin = weyachain::chain::Checkpoint {
             height: 1,
-            hash: local.blocks[1].header.hash(),
+            hash: local.header(1).unwrap().hash(),
         };
         local.set_checkpoints(vec![pin]).unwrap();
         let state = Mutex::new(NodeState {
@@ -1622,6 +1690,70 @@ mod api_tests {
         // a history mode that cannot work with the chain parameters is refused at startup
         let tight = devnet_config(&dir, &[("PRUNING", "pruned"), ("KEEP_BLOCKS", "1")]);
         assert!(load_or_initialize_chain(&tight).is_err());
+    }
+
+    /// One request against the HTTP handler: status and JSON body.
+    fn call(
+        state: &Arc<Mutex<NodeState>>,
+        path: &Path,
+        method: &str,
+        target: &str,
+    ) -> (u16, serde_json::Value) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (state, path) = (Arc::clone(state), path.to_owned());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = handle_http(stream, state, &path);
+        });
+        let response =
+            httpc::request(&addr, method, target, None, Duration::from_secs(20)).unwrap();
+        server.join().unwrap();
+        (
+            response.status,
+            serde_json::from_slice(&response.body).unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn old_blocks_are_served_from_disk() {
+        use store::tests::{grow, options, prune_chain, temp_db};
+        let funded = Keypair::from_seed([38; 32]);
+        for (name, pruning, expected) in [
+            ("api-old-full", store::Pruning::Full, 200),
+            (
+                "api-old-pruned",
+                store::Pruning::Pruned { keep_blocks: 17 },
+                410,
+            ),
+        ] {
+            let mut chain = prune_chain(name, &funded);
+            for _ in 0..60 {
+                grow(&mut chain, &funded, 1);
+            }
+            let old = chain.block(10).unwrap();
+            let db = temp_db(name);
+            let path = db.with_extension("json");
+            let store = store::Store::open_with(&db, options(pruning)).unwrap();
+            store.save(&chain).unwrap();
+            drop(store);
+            chain.release_saved_bodies();
+            assert!(chain.block(10).is_none());
+            let state = Arc::new(Mutex::new(NodeState {
+                chain,
+                pool: Vec::new(),
+                pool_path: None,
+            }));
+            let (status, body) = call(&state, &path, "GET", "/block?height=10");
+            assert_eq!(status, expected, "{name}");
+            if expected == 200 {
+                let served: weyachain::Block = serde_json::from_value(body).unwrap();
+                assert_eq!(served.header.hash(), old.header.hash());
+                assert_eq!(served.transactions, old.transactions);
+            }
+            assert_eq!(call(&state, &path, "GET", "/block?height=55").0, 200);
+            assert_eq!(call(&state, &path, "GET", "/block?height=61").0, 404);
+        }
     }
 
     #[test]

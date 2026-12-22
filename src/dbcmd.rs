@@ -46,7 +46,7 @@ pub fn run(args: &[String]) -> R<()> {
             let chain = store::load_read_only(&path, VerifyMode::Replay)?;
             println!(
                 "Database is consistent: full replay of {} blocks reproduces the stored state",
-                chain.blocks.len()
+                chain.headers.len()
             );
             Ok(())
         }
@@ -124,7 +124,7 @@ pub fn import_json(from: &Path, to: &Path) -> R<String> {
     }
     Ok(format!(
         "Imported {} blocks (tip {}) from {} into {}",
-        chain.blocks.len(),
+        chain.headers.len(),
         hex::encode(tip),
         from.display(),
         target.display()
@@ -214,9 +214,13 @@ mod tests {
             chain.balance(&funded.address())
         );
         assert_eq!(loaded.nonce(&funded.address()), 25);
-        for (a, b) in loaded.blocks.iter().zip(&chain.blocks) {
-            assert_eq!(a.header.hash(), b.header.hash());
-            assert_eq!(a.transactions.len(), b.transactions.len());
+        for height in 0..=25 {
+            let expected = chain.block(height).unwrap();
+            let stored = crate::stored_block(&loaded, &json_path, height)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.header.hash(), expected.header.hash());
+            assert_eq!(stored.transactions, expected.transactions);
         }
         // the transaction index was built from the history
         let info = store::read_info(&json_path).unwrap();
@@ -271,6 +275,14 @@ mod tests {
         assert!(
             run(&a(&["backup", "--data", &data, "--to", &copy])).is_err(),
             "no overwrite"
+        );
+        // the copy holds every block, including those a node does not keep in memory
+        run(&a(&["verify", "--data", &copy])).unwrap();
+        let copied = store::read_info(Path::new(&copy)).unwrap();
+        assert_eq!(copied.block_bodies, 41);
+        assert_eq!(
+            copied.tx_index_rows,
+            store::read_info(&path).unwrap().tx_index_rows
         );
         run(&a(&[
             "prune",

@@ -418,7 +418,7 @@ impl Net {
             p2p_version: P2P_VERSION,
             chain_id: chain.chain_id.clone(),
             protocol_version: chain.protocol_version,
-            genesis_hash: hex::encode(chain.blocks[0].header.hash()),
+            genesis_hash: hex::encode(chain.genesis_hash()),
             height: chain.height().unwrap_or(0),
             tip_hash: hex::encode(chain.tip().map(|b| b.header.hash()).unwrap_or([0; 32])),
             cumulative_work: chain.cumulative_work().to_string(),
@@ -626,7 +626,7 @@ pub fn install_candidate(
     let mut guard = state.lock().map_err(|_| "node lock poisoned".to_owned())?;
     if candidate.chain_id != guard.chain.chain_id
         || candidate.protocol_version != guard.chain.protocol_version
-        || candidate.blocks[0].header.hash() != guard.chain.blocks[0].header.hash()
+        || candidate.genesis_hash() != guard.chain.genesis_hash()
     {
         return Err("candidate belongs to a different network".to_owned());
     }
@@ -646,16 +646,17 @@ pub fn install_candidate(
     candidate
         .set_checkpoints(guard.chain.checkpoints.clone())
         .map_err(|e| format!("candidate contradicts a checkpoint: {e}"))?;
-    let ancestor = guard.chain.blocks.len() as u64 - 1 - depth;
+    let ancestor = guard.chain.headers.len() - 1 - depth;
     // Transactions of discarded blocks that the new chain does not contain go back to the pool.
     let mut reinstate = guard.pool.clone();
-    for block in guard.chain.blocks.iter().skip(ancestor as usize + 1) {
-        for tx in &block.transactions {
-            let on_candidate = candidate
-                .blocks
-                .iter()
-                .any(|b| b.transactions.iter().any(|t| t.hash() == tx.hash()));
-            if !on_candidate && !reinstate.iter().any(|p| p.hash() == tx.hash()) {
+    let confirmed: HashSet<[u8; 32]> = candidate
+        .bodies
+        .range(ancestor + 1..)
+        .flat_map(|(_, body)| body.iter().map(Transaction::hash))
+        .collect();
+    for (_, body) in guard.chain.bodies.range(ancestor + 1..) {
+        for tx in body.iter() {
+            if !confirmed.contains(&tx.hash()) && !reinstate.iter().any(|p| p.hash() == tx.hash()) {
                 reinstate.push(tx.clone());
             }
         }
@@ -667,16 +668,16 @@ pub fn install_candidate(
             guard.pool.push(tx);
         }
     }
-    persist_chain(&guard, chain_path);
+    persist_chain(&mut guard, chain_path);
     if let Err(error) = crate::persist_pool_if_enabled(&guard) {
         eprintln!("p2p: failed to save pool: {error}");
     }
     Ok(true)
 }
 
-fn persist_chain(guard: &NodeState, chain_path: &Path) {
+fn persist_chain(guard: &mut NodeState, chain_path: &Path) {
     if !chain_path.as_os_str().is_empty()
-        && let Err(error) = crate::save_chain(&guard.chain, chain_path)
+        && let Err(error) = crate::save_chain(&mut guard.chain, chain_path)
     {
         eprintln!("p2p: failed to save chain: {error}");
     }
@@ -840,7 +841,17 @@ impl Session {
             return Err(fault(20, "too many blocks requested"));
         }
         let parsed: Vec<[u8; 32]> = hashes.iter().filter_map(|h| parse_hash(h)).collect();
-        let blocks = self.net.state.lock().unwrap().chain.blocks_by_hash(&parsed);
+        let mut blocks = Vec::new();
+        {
+            let guard = self.net.state.lock().unwrap();
+            for height in parsed.iter().filter_map(|h| guard.chain.height_of(h)) {
+                // A body this node no longer has is left out; the peer then asks someone else.
+                blocks.extend(
+                    crate::stored_block(&guard.chain, &self.net.chain_path, height)
+                        .map_err(|e| fault(0, e))?,
+                );
+            }
+        }
         self.send(&Message::Blocks { blocks });
         Ok(())
     }
@@ -908,11 +919,12 @@ impl Session {
             let mut previous = match collected.last() {
                 Some(last) => last.clone(),
                 None => {
-                    let Some(height) = guard.chain.height_of(&headers[0].prev_hash) else {
+                    let known = guard.chain.height_of(&headers[0].prev_hash);
+                    let Some(header) = known.and_then(|height| guard.chain.header(height)) else {
                         return Err(fault(20, "headers do not connect to our chain"));
                     };
-                    *ancestor = Some(height);
-                    guard.chain.blocks[height as usize].header.clone()
+                    *ancestor = known;
+                    header.clone()
                 }
             };
             for header in &headers {
@@ -1048,7 +1060,7 @@ impl Session {
         };
         match install_candidate(&self.net.state, &self.net.chain_path, *candidate) {
             Ok(true) => {
-                let tip = self.net.state.lock().unwrap().chain.tip().cloned();
+                let tip = self.net.state.lock().unwrap().chain.tip();
                 if let Ok(tip) = tip {
                     self.update_peer_tip(&tip);
                     self.net
@@ -1077,16 +1089,16 @@ impl Session {
         }
         let tip = guard
             .chain
-            .tip()
+            .tip_entry()
             .map_err(|e| fault(0, e.to_string()))?
             .clone();
-        if block.header.prev_hash == tip.header.hash() {
+        if block.header.prev_hash == tip.hash {
             if let Err(error) = guard.chain.add_block(block.clone()) {
                 return Err(fault(50, format!("invalid new block: {error}")));
             }
             let included: Vec<_> = block.transactions.iter().map(|t| t.hash()).collect();
             guard.pool.retain(|tx| !included.contains(&tx.hash()));
-            persist_chain(&guard, &self.net.chain_path);
+            persist_chain(&mut guard, &self.net.chain_path);
             crate::persist_pool_if_enabled(&guard).ok();
             drop(guard);
             self.update_peer_tip(&block);
@@ -1179,6 +1191,16 @@ mod tests {
     }
 
     fn node(chain: Chain, seeds: &[&TestNode], tweak: impl FnOnce(&mut NetConfig)) -> TestNode {
+        node_at(chain, seeds, PathBuf::new(), tweak)
+    }
+
+    /// A node that keeps its chain in the database at `path`.
+    fn node_at(
+        chain: Chain,
+        seeds: &[&TestNode],
+        path: PathBuf,
+        tweak: impl FnOnce(&mut NetConfig),
+    ) -> TestNode {
         let state = Arc::new(Mutex::new(NodeState {
             chain,
             pool: Vec::new(),
@@ -1188,7 +1210,7 @@ mod tests {
         cfg.dial_interval = Duration::from_millis(100);
         cfg.seeds = seeds.iter().map(|s| s.net.local_addr.to_string()).collect();
         tweak(&mut cfg);
-        let net = Net::start(cfg, Keypair::generate(), Arc::clone(&state), PathBuf::new()).unwrap();
+        let net = Net::start(cfg, Keypair::generate(), Arc::clone(&state), path).unwrap();
         TestNode { net, state }
     }
 
@@ -1303,9 +1325,9 @@ mod tests {
             p2p_version: P2P_VERSION,
             chain_id: chain.chain_id.clone(),
             protocol_version: chain.protocol_version,
-            genesis_hash: hex::encode(chain.blocks[0].header.hash()),
+            genesis_hash: hex::encode(chain.header(0).unwrap().hash()),
             height: 0,
-            tip_hash: hex::encode(chain.blocks[0].header.hash()),
+            tip_hash: hex::encode(chain.header(0).unwrap().hash()),
             cumulative_work: "0".into(),
             listen_addr: None,
         };
@@ -1375,13 +1397,32 @@ mod tests {
     }
 
     #[test]
+    fn a_new_node_syncs_blocks_that_its_peer_keeps_only_on_disk() {
+        use crate::store::tests::{grow, prune_chain, temp_db};
+        let funded = Keypair::from_seed([39; 32]);
+        let mut chain = prune_chain("net-disk", &funded);
+        let start = chain.clone();
+        for _ in 0..60 {
+            grow(&mut chain, &funded, 1);
+        }
+        let path = temp_db("net-disk");
+        crate::save_chain(&mut chain, &path).unwrap();
+        assert!(chain.block(10).is_none());
+        let a = node_at(chain, &[], path, |_| {});
+        let b = node(start, &[&a], |_| {});
+        wait_for("the new node to catch up", || b.tip() == a.tip());
+        assert_eq!(b.height(), 60);
+        a.net.stop();
+        b.net.stop();
+    }
+
+    #[test]
     fn a_pruned_peer_that_cannot_serve_old_blocks_is_not_punished() {
         let funded = Keypair::from_seed([7; 32]);
         let mut long = base_chain("net-pruned", &funded);
         extend(&mut long, 20, 1);
-        for block in &mut long.blocks[1..10] {
-            block.transactions.clear();
-        }
+        long.bodies
+            .retain(|height, _| *height == 0 || *height >= 10);
         long.pruned_below = 10;
         let a = node(long, &[], |_| {});
         let b = node(base_chain("net-pruned", &funded), &[&a], |_| {});

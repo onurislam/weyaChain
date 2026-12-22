@@ -381,7 +381,7 @@ pub fn build_genesis_chain(config: &NodeConfig) -> R<weyachain::Chain> {
 /// For testnet/mainnet the genesis block hash must equal the one pinned in this binary.
 pub fn check_pinned_genesis(network: Network, chain: &weyachain::Chain) -> R<()> {
     if let Some((_, pinned)) = network.embedded_genesis() {
-        let actual = hex::encode(chain.blocks[0].header.hash());
+        let actual = hex::encode(chain.genesis_hash());
         if actual != pinned {
             return Err(format!(
                 "genesis hash {actual} does not match the one pinned for {} ({pinned}); wrong data directory or a different network",
@@ -601,15 +601,21 @@ mod tests {
         let m = build_genesis_chain(&mainnet).unwrap();
         assert_eq!(t.chain_id, "weya-testnet-1");
         assert_eq!(m.chain_id, "weya-mainnet-1");
-        assert_ne!(t.blocks[0].header.hash(), m.blocks[0].header.hash());
-        assert_eq!(hex::encode(t.blocks[0].header.hash()), TESTNET_GENESIS_HASH);
-        assert_eq!(hex::encode(m.blocks[0].header.hash()), MAINNET_GENESIS_HASH);
+        assert_ne!(t.header(0).unwrap().hash(), m.header(0).unwrap().hash());
+        assert_eq!(
+            hex::encode(t.header(0).unwrap().hash()),
+            TESTNET_GENESIS_HASH
+        );
+        assert_eq!(
+            hex::encode(m.header(0).unwrap().hash()),
+            MAINNET_GENESIS_HASH
+        );
         for chain in [&t, &m] {
             assert_eq!(chain.coin.name, "Weya");
             assert_eq!(chain.coin.symbol, "WEYA");
             assert_eq!(chain.coin.decimals, 6);
             assert!(
-                chain.blocks[0].transactions.is_empty(),
+                chain.block(0).unwrap().transactions.is_empty(),
                 "public networks start without allocations"
             );
         }
