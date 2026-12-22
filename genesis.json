@@ -1,6 +1,6 @@
 {
   "chain_id": "weya-devnet-1",
-  "protocol_version": 4,
+  "protocol_version": 5,
   "difficulty": 8,
   "unit": "smallest-unit",
   "coin": { "name": "Weya", "symbol": "WEYA", "decimals": 6 },
@@ -13,7 +13,7 @@
   "max_reorg_depth": 100,
   "allocations": [
     {
-      "address": "b600306cfa76723fdec395e53a9b3d9fdb78b1e2d7a23c32fcbcd2dc6d0c4092",
+      "address": "069f3a15d41fe847113486a59e5c5aba223795859dfb080f5e84ccbc1680ffde",
       "amount": 1000000
     }
   ]

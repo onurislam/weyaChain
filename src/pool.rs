@@ -330,9 +330,6 @@ pub fn validate_pending(
     let Some(tx) = tx.as_transfer() else {
         return Err(ChainError::UnexpectedTransactionKind);
     };
-    if !tx.verify_signature() {
-        return Err(ChainError::InvalidSignature);
-    }
     if tx.chain_id != chain.chain_id {
         return Err(ChainError::WrongChainId);
     }
@@ -396,6 +393,10 @@ pub fn validate_pending(
         .checked_add(pending_received)
         .and_then(|value| value.checked_add(tx.amount))
         .ok_or(ChainError::ArithmeticOverflow)?;
+    // By far the most expensive check, so it comes last.
+    if !tx.verify_signature() {
+        return Err(ChainError::InvalidSignature);
+    }
     Ok(())
 }
 
@@ -437,11 +438,11 @@ pub fn valid_pool_prefix(chain: &Chain, pool: &[Transaction]) -> Vec<Transaction
         // An invalid transfer holds back only its own sender.
         let Some(after) = after.filter(|_| {
             recipient.checked_add(tx.amount).is_some()
-                && tx.verify_signature()
                 && tx.chain_id == chain.chain_id
                 && tx.protocol_version == chain.protocol_version
                 && tx.fee >= chain.params.min_fee
                 && tx.amount > 0
+                && tx.verify_signature()
         }) else {
             continue;
         };

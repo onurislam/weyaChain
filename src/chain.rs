@@ -756,9 +756,6 @@ impl Chain {
             let Transaction::Transfer(tx) = tx else {
                 return Err(ChainError::UnexpectedTransactionKind);
             };
-            if check_signatures && !tx.verify_signature() {
-                return Err(ChainError::InvalidSignature);
-            }
             if tx.chain_id != self.chain_id {
                 return Err(ChainError::WrongChainId);
             }
@@ -785,6 +782,10 @@ impl Chain {
             total_fees = total_fees
                 .checked_add(tx.fee)
                 .ok_or(ChainError::ArithmeticOverflow)?;
+            // By far the most expensive check, so it comes last.
+            if check_signatures && !tx.verify_signature() {
+                return Err(ChainError::InvalidSignature);
+            }
         }
         // Reward plus all fees of the block; credited only after the maturity period.
         let expected = self

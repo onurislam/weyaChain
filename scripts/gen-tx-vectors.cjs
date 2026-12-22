@@ -1,9 +1,11 @@
 // Reference implementation of the typed-transaction encoding, written from
-// docs/architecture/design/0001-typed-transaction.md (NOT from the Rust code).
-// It produces tests/vectors/tx-v2.json, which both the Rust tests and the
-// browser/Node tests must reproduce byte for byte.
-// Usage: node scripts/gen-tx-vectors.cjs
-const { createHash, createPrivateKey, createPublicKey, sign } = require('node:crypto');
+// docs/PROTOCOL.md (NOT from the Rust code). It produces tests/vectors/tx-v5.json, which both
+// the Rust tests and the browser/Node tests must reproduce byte for byte.
+//
+// Keys come from OpenSSL. OpenSSL adds randomness to ML-DSA signatures, so the reproducible
+// ones in the file come from web/weya-core.wasm, and OpenSSL checks them here.
+// Usage: node scripts/gen-tx-vectors.cjs   (Node.js 24.7 or newer, for ML-DSA)
+const { createHash, createPrivateKey, createPublicKey, sign, verify } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -21,11 +23,17 @@ const KIND_TRANSFER = 0x01;
 const KIND_COINBASE = 0x02;
 const KIND_GENESIS = 0x03;
 
+// PKCS#8 with the bare 32-byte seed, for Ed25519 and for ML-DSA-44.
+const privateKey = (prefix, seed) => createPrivateKey({ key: cat(Buffer.from(prefix, 'hex'), seed), format: 'der', type: 'pkcs8' });
+const publicBytes = (key, length) => Buffer.from(key.export({ format: 'der', type: 'spki' }).subarray(-length));
+
 function keypair(seedByte) {
-  const der = Buffer.from('302e020100300506032b657004220420' + seedByte.toString(16).padStart(2, '0').repeat(32), 'hex');
-  const priv = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
-  const pub = createPublicKey(priv).export({ format: 'der', type: 'spki' }).subarray(-32);
-  return { priv, pub: Buffer.from(pub), address: sha(pub) };
+  const secret = Buffer.alloc(32, seedByte);
+  const priv = privateKey('302e020100300506032b657004220420', sha(cat(text('WEYACHAIN-KEY-ED25519\0'), secret)));
+  const mldsaKey = createPublicKey(privateKey('3034020100300b06096086480165030403110422' + '8020', sha(cat(text('WEYACHAIN-KEY-MLDSA44\0'), secret))));
+  const pub = publicBytes(createPublicKey(priv), 32);
+  const mldsaPub = publicBytes(mldsaKey, 1312);
+  return { secret, priv, pub, mldsaKey, mldsaPub, address: sha(cat(text('WEYACHAIN-ADDRESS\0'), pub, mldsaPub)) };
 }
 
 function transferSigningBytes(t) {
@@ -33,11 +41,11 @@ function transferSigningBytes(t) {
   return cat(
     text('WEYACHAIN-TX\0'), Buffer.from([KIND_TRANSFER]),
     le(chain.length, 8), chain, le(t.protocol_version, 4),
-    t.from, t.pubkey, t.to, le(t.amount, 8), le(t.fee, 8), le(t.nonce, 8),
+    t.from, t.pubkey, t.mldsa_pubkey, t.to, le(t.amount, 8), le(t.fee, 8), le(t.nonce, 8),
   );
 }
 const HASH_DOMAIN = text('WEYACHAIN-TX-HASH\0\x01');
-const transferHash = (sb, signature) => sha(cat(sb, HASH_DOMAIN, signature));
+const transferHash = (sb, signature, mldsaSignature) => sha(cat(sb, HASH_DOMAIN, signature, mldsaSignature));
 const genesisBody = (g) => cat(g.to, le(g.amount, 8));
 const coinbaseBody = (c) => cat(le(text(c.chain_id).length, 8), text(c.chain_id), le(c.protocol_version, 4), le(c.height, 8), c.to, le(c.amount, 8));
 const coinbaseHash = (c) => sha(cat(HASH_DOMAIN, Buffer.from([KIND_COINBASE]), coinbaseBody(c)));
@@ -58,16 +66,21 @@ function merkle(hashes) {
 }
 
 const headerBytes = (h) => cat(text('WEYACHAIN-BLOCK\0\x03'), le(h.index, 8), h.prev_hash, h.merkle_root, h.state_root, le(h.timestamp, 8), h.target, le(h.nonce, 8));
+(async () => {
+const core = await (await import('../web/weya-core.js')).loadCore();
 const alice = keypair(1);
 const bob = keypair(2);
 const CHAIN = 'vector-chain';
-const PV = 4;
+const PV = 5;
 
 function makeTransfer(name, from, to, amount, fee, nonce) {
-  const t = { chain_id: CHAIN, protocol_version: PV, from: from.address, pubkey: from.pub, to: to.address, amount, fee, nonce };
+  const t = { chain_id: CHAIN, protocol_version: PV, from: from.address, pubkey: from.pub, mldsa_pubkey: from.mldsaPub, to: to.address, amount, fee, nonce };
   const sb = transferSigningBytes(t);
   const signature = sign(null, sb, from.priv);
-  return { name, t, sb, signature, hash: transferHash(sb, signature) };
+  const signed = JSON.parse(core.signTransfer({ secret: from.secret, chainId: CHAIN, protocolVersion: PV, to: to.address, amount, fee, nonce }).json);
+  const mldsaSignature = Buffer.from(signed.mldsa_signature, 'hex');
+  if (!verify(null, sb, { key: from.mldsaKey, context: text('WEYACHAIN-TX') }, mldsaSignature)) throw Error(`${name}: OpenSSL refuses the ML-DSA signature`);
+  return { name, t, sb, signature, mldsaSignature, hash: transferHash(sb, signature, mldsaSignature) };
 }
 
 const t1 = makeTransfer('transfer_small', alice, bob, 30n, 0n, 0n);
@@ -77,20 +90,20 @@ const g1 = { name: 'genesis_allocation', to: bob.address, amount: 1000000n };
 const c1 = { name: 'coinbase_reward', chain_id: CHAIN, protocol_version: PV, height: 5n, to: bob.address, amount: 50000000n };
 
 const hex = (b) => Buffer.from(b).toString('hex');
-const transferJson = ({ name, t, sb, signature, hash }) => ({
+const transferJson = ({ name, t, sb, signature, mldsaSignature, hash }) => ({
   name,
   tx: {
     type: 'transfer', chain_id: t.chain_id, protocol_version: t.protocol_version,
-    from: hex(t.from), pubkey: hex(t.pubkey), to: hex(t.to),
+    from: hex(t.from), pubkey: hex(t.pubkey), mldsa_pubkey: hex(t.mldsa_pubkey), to: hex(t.to),
     amount: t.amount.toString(), fee: t.fee.toString(), nonce: t.nonce.toString(),
-    signature: hex(signature),
+    signature: hex(signature), mldsa_signature: hex(mldsaSignature),
   },
   signing_bytes: hex(sb),
   hash: hex(hash),
 });
 
 const out = {
-  description: 'Typed transaction v2 vectors. Generated by scripts/gen-tx-vectors.cjs from the design note, independent of the Rust code. Amounts/fee/nonce are decimal strings (u64).',
+  description: 'Transaction vectors for protocol version 5. Generated by scripts/gen-tx-vectors.cjs from docs/PROTOCOL.md; keys and signature checks by OpenSSL, independent of the Rust code. Amounts/fee/nonce are decimal strings (u64).',
   kinds: { transfer: KIND_TRANSFER, coinbase: KIND_COINBASE, genesis: KIND_GENESIS },
   keys: { alice_seed_byte: 1, bob_seed_byte: 2, alice_address: hex(alice.address), bob_address: hex(bob.address) },
   transfers: [transferJson(t1), transferJson(t2)],
@@ -118,7 +131,8 @@ const out = {
   ],
 };
 
-const target = path.join(__dirname, '..', 'tests', 'vectors', 'tx-v2.json');
+const target = path.join(__dirname, '..', 'tests', 'vectors', 'tx-v5.json');
 fs.mkdirSync(path.dirname(target), { recursive: true });
 fs.writeFileSync(target, JSON.stringify(out, null, 2) + '\n');
 console.log('wrote', target);
+})().catch((error) => { console.error(error); process.exitCode = 1; });

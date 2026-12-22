@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use transport::{PeerId, SecureConn};
 use weyachain::block::BlockHeader;
-use weyachain::{Block, Chain, Keypair, Transaction};
+use weyachain::{Block, Chain, NodeKey, Transaction};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -97,7 +97,7 @@ pub struct Peer {
 
 pub struct Net {
     cfg: NetConfig,
-    identity: Keypair,
+    identity: NodeKey,
     pub id: PeerId,
     state: Arc<Mutex<NodeState>>,
     chain_path: PathBuf,
@@ -187,7 +187,7 @@ fn fault(penalty: i32, reason: impl Into<String>) -> Fault {
 impl Net {
     pub fn start(
         cfg: NetConfig,
-        identity: Keypair,
+        identity: NodeKey,
         state: Arc<Mutex<NodeState>>,
         chain_path: PathBuf,
     ) -> std::io::Result<Arc<Net>> {
@@ -1248,6 +1248,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use weyachain::Keypair;
     use weyachain::chain::{ChainParams, CoinMetadata, genesis_block};
 
     const PARAMS: ChainParams = ChainParams {
@@ -1314,7 +1315,13 @@ mod tests {
         cfg.dial_interval = Duration::from_millis(100);
         cfg.seeds = seeds.iter().map(|s| s.net.local_addr.to_string()).collect();
         tweak(&mut cfg);
-        let net = Net::start(cfg, Keypair::generate(), Arc::clone(&state), path).unwrap();
+        let net = Net::start(
+            cfg,
+            NodeKey::from_seed(rand::random()),
+            Arc::clone(&state),
+            path,
+        )
+        .unwrap();
         TestNode { net, state }
     }
 
@@ -1550,7 +1557,7 @@ mod tests {
 
     fn raw_peer_with_work(target: &Net, chain: &Chain, work: u128) -> Option<SecureConn> {
         let stream = TcpStream::connect_timeout(&target.local_addr, Duration::from_secs(2)).ok()?;
-        let conn = transport::handshake(stream, &Keypair::generate(), true).ok()?;
+        let conn = transport::handshake(stream, &NodeKey::from_seed(rand::random()), true).ok()?;
         let hello = Hello {
             p2p_version: P2P_VERSION,
             chain_id: chain.chain_id.clone(),

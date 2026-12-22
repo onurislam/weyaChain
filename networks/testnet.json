@@ -1,6 +1,6 @@
 {
   "chain_id": "weya-testnet-1",
-  "protocol_version": 4,
+  "protocol_version": 5,
   "difficulty": 16,
   "unit": "smallest-unit",
   "coin": {

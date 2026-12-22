@@ -4,7 +4,7 @@ use std::fs;
 #[cfg(unix)]
 use std::fs::File;
 use weyachain::block::{BlockHeader, current_timestamp, mine_block};
-use weyachain::{Address, Chain, Keypair, Transaction};
+use weyachain::{Address, Chain, Keypair, NodeKey, Transaction};
 mod config;
 mod dbcmd;
 mod events;
@@ -251,14 +251,14 @@ fn peers_path(chain_path: &Path) -> PathBuf {
 }
 
 /// The node's network identity: a random Ed25519 seed kept in the data directory.
-fn load_or_create_node_key(path: &Path) -> Result<Keypair, Box<dyn std::error::Error>> {
+fn load_or_create_node_key(path: &Path) -> Result<NodeKey, Box<dyn std::error::Error>> {
     if let Ok(text) = fs::read_to_string(path) {
         let seed = parse_seed(text.trim())?;
-        return Ok(Keypair::from_seed(seed));
+        return Ok(NodeKey::from_seed(seed));
     }
     let seed: [u8; 32] = rand::random();
     fs::write(path, hex::encode(seed))?;
-    Ok(Keypair::from_seed(seed))
+    Ok(NodeKey::from_seed(seed))
 }
 
 fn handle_http(
