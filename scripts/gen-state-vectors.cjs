@@ -1,7 +1,7 @@
 // Independent reference vectors for the account-state tree (docs/PROTOCOL.md, "State root").
 // Written from the specification, not from src/state.rs: naive recursive root, naive proofs.
 // Output: tests/vectors/state-v1.json, checked by Rust (src/state.rs tests) and by
-// web/tests/state-proof.test.js.
+// tests/web/state-proof.test.js.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');

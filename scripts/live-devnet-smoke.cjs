@@ -1,7 +1,7 @@
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
-const base = process.env.API_BASE || 'http://127.0.0.1:8080/api';
+const base = process.env.API_BASE || 'http://127.0.0.1:8080';
 const hex = (bytes) => bytes.toString('hex');
 async function api(path, options) {
   const response = await fetch(`${base}${path}`, options);

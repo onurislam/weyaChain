@@ -1,7 +1,7 @@
 // What the live scripts share: keys and signatures from the wallet's own module, and mining.
 import { createHash } from 'node:crypto';
-import { loadCore } from '../web/weya-core.js';
-import { headerBytes, hex, meetsTarget, merkleRoot, txHash } from '../web/tx-codec.js';
+import { loadCore } from '../apps/wallet/weya-core.js';
+import { headerBytes, hex, meetsTarget, merkleRoot, txHash } from '../apps/shared/tx-codec.js';
 
 const core = await loadCore();
 export { hex };

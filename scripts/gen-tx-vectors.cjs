@@ -3,7 +3,7 @@
 // the Rust tests and the browser/Node tests must reproduce byte for byte.
 //
 // Keys come from OpenSSL. OpenSSL adds randomness to ML-DSA signatures, so the reproducible
-// ones in the file come from web/weya-core.wasm, and OpenSSL checks them here.
+// ones in the file come from apps/wallet/weya-core.wasm, and OpenSSL checks them here.
 // Usage: node scripts/gen-tx-vectors.cjs   (Node.js 24.7 or newer, for ML-DSA)
 const { createHash, createPrivateKey, createPublicKey, sign, verify } = require('node:crypto');
 const fs = require('node:fs');
@@ -67,7 +67,7 @@ function merkle(hashes) {
 
 const headerBytes = (h) => cat(text('WEYACHAIN-BLOCK\0\x03'), le(h.index, 8), h.prev_hash, h.merkle_root, h.state_root, le(h.timestamp, 8), h.target, le(h.nonce, 8));
 (async () => {
-const core = await (await import('../web/weya-core.js')).loadCore();
+const core = await (await import('../apps/wallet/weya-core.js')).loadCore();
 const alice = keypair(1);
 const bob = keypair(2);
 const CHAIN = 'vector-chain';

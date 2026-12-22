@@ -1,8 +1,8 @@
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
-const mainApi = 'http://127.0.0.1:8080/api';
-const peerApi = 'http://127.0.0.1:8082/api';
+const mainApi = 'http://127.0.0.1:8080';
+const peerApi = 'http://127.0.0.1:8082';
 let hex, keypair, mine, signedTx; // from client.mjs
 async function api(path, options, base=mainApi) { const response=await fetch(`${base}${path}`,options); const text=await response.text(); if(!response.ok)throw new Error(`${base}${path}: HTTP ${response.status}: ${text}`); return text?JSON.parse(text):null; }
 const MINER_A = '11'.repeat(32), MINER_B = '22'.repeat(32); // coinbase recipients of the two competing miners

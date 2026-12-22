@@ -1,6 +1,6 @@
 // Process-split smoke: node, gateway and miner as separate containers. Checks that the gateway
 // only passes the whitelisted routes, rate-limits a flood, and that a standalone miner that only
-// talks RPC extends the chain. Needs `docker compose --profile split up -d node gateway`.
+// talks RPC extends the chain. Needs `docker compose up -d node gateway`.
 const { execFileSync } = require('node:child_process');
 const gateway = process.env.GATEWAY_BASE || 'http://127.0.0.1:8084';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
