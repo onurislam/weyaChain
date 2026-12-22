@@ -350,6 +350,11 @@ impl Slots {
         }
     }
 
+    /// Connections open right now.
+    pub fn used(&self) -> usize {
+        self.usage.lock().unwrap().total
+    }
+
     /// Takes a place out of the total, before anything is known about the client.
     pub fn enter(&self) -> Option<SlotGuard> {
         let mut usage = self.usage.lock().unwrap();

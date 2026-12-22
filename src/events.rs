@@ -85,6 +85,8 @@ struct Subscribers {
     /// Open subscriptions, including those that were cut off and have not noticed yet.
     open: usize,
     latest: Option<Event>,
+    reorgs: u64,
+    last_reorg_depth: u64,
 }
 
 /// Hands events to a limited number of subscribers without ever waiting for one.
@@ -108,6 +110,8 @@ impl Hub {
                 senders: Vec::new(),
                 open: 0,
                 latest: None,
+                reorgs: 0,
+                last_reorg_depth: 0,
             })),
             max,
         }
@@ -118,7 +122,17 @@ impl Hub {
         inner
             .senders
             .retain(|(_, sender)| sender.try_send(event.clone()).is_ok());
+        if let Event::Reorg { depth, .. } = &event {
+            inner.reorgs += 1;
+            inner.last_reorg_depth = *depth;
+        }
         inner.latest = Some(event);
+    }
+
+    /// Number of reorgs published so far, and the depth of the last one.
+    pub fn reorgs(&self) -> (u64, u64) {
+        let inner = self.subscribers.lock().unwrap();
+        (inner.reorgs, inner.last_reorg_depth)
     }
 
     /// A subscription and the last event before it; `None` if all places are taken.

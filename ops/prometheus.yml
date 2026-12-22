@@ -1,0 +1,16 @@
+# Example scrape configuration. Prometheus must share a private network with both processes.
+global:
+  scrape_interval: 15s
+rule_files:
+  - alerts.yml
+scrape_configs:
+  - job_name: weya-node
+    authorization:
+      # a file that holds the node's OPERATOR_TOKEN
+      credentials_file: /etc/prometheus/operator-token
+    static_configs:
+      - targets: ["node:8081"]
+  - job_name: weya-gateway
+    static_configs:
+      # GATEWAY_METRICS_BIND of the gateway
+      - targets: ["gateway:9100"]

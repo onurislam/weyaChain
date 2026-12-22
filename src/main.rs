@@ -11,6 +11,7 @@ mod events;
 mod gateway;
 mod http;
 mod httpc;
+mod metrics;
 mod miner;
 mod p2p;
 mod pool;
@@ -626,6 +627,11 @@ fn handle_http(
             }
         }
         ("GET", "/peers") => json_response(200, &p2p::peer_summaries()),
+        ("GET", "/metrics") => {
+            let (inbound, outbound) = p2p::peer_counts();
+            let text = metrics::node(&state.lock().unwrap(), inbound, outbound);
+            (200, metrics::CONTENT_TYPE.to_owned(), text.into_bytes())
+        }
         ("OPTIONS", _) => (204, "application/json".to_owned(), Vec::new()),
         ("GET", _) | ("POST", _) => {
             json_response(404, &serde_json::json!({"error":"route not found"}))
@@ -1982,5 +1988,43 @@ mod api_tests {
         assert_eq!(mined.unwrap().status, 200);
         let tip = hex::encode(state.lock().unwrap().chain.tip_entry().unwrap().hash);
         assert!(next().unwrap().contains(&tip), "a mined block is announced");
+    }
+
+    #[test]
+    fn node_metrics_report_height_peers_and_pool() {
+        let (short, long) = deep_fork_pair(0);
+        let state = NodeState {
+            chain: long.clone(),
+            pool: vec![Transaction::transfer(
+                "deep",
+                weyachain::PROTOCOL_VERSION,
+                &Keypair::from_seed([1; 32]),
+                [2; 32],
+                1,
+                0,
+                0,
+            )],
+            journal: None,
+            events: Default::default(),
+        };
+        let text = metrics::node(&state, 2, 5);
+        let has = |line: &str| assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        let tip = long.tip_entry().unwrap();
+        has(&format!("weya_height {}", tip.header.index));
+        has(&format!(
+            "weya_tip_timestamp_seconds {}",
+            tip.header.timestamp
+        ));
+        has("weya_peers{direction=\"inbound\"} 2");
+        has("weya_peers{direction=\"outbound\"} 5");
+        has("weya_pool_transactions 1");
+        has("weya_reorgs_total 0");
+        state
+            .events
+            .publish(events::between(&short, &long).unwrap());
+        let text = metrics::node(&state, 0, 0);
+        let depth = short.reorg_depth_to(&long);
+        assert!(text.contains("\nweya_reorgs_total 1\n"));
+        assert!(text.contains(&format!("\nweya_last_reorg_depth {depth}\n")));
     }
 }

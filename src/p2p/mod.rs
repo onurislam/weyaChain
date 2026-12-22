@@ -136,6 +136,16 @@ pub fn peer_summaries() -> serde_json::Value {
     }
 }
 
+/// Connected peers: (inbound, outbound).
+pub fn peer_counts() -> (usize, usize) {
+    let Some(net) = NET.get() else {
+        return (0, 0);
+    };
+    let peers = net.peers.lock().unwrap();
+    let inbound = peers.values().filter(|peer| peer.inbound).count();
+    (inbound, peers.len() - inbound)
+}
+
 fn subnet_of(ip: IpAddr) -> Vec<u8> {
     match ip {
         IpAddr::V4(v4) => v4.octets()[..3].to_vec(),

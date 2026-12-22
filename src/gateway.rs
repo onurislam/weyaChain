@@ -5,10 +5,11 @@
 use crate::events::{self, Event, Hub};
 use crate::http::{self, Cors, SlotGuard, Slots, error_body, write_response};
 use crate::httpc;
+use crate::metrics;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -37,6 +38,8 @@ pub struct GatewayConfig {
     pub cors: Cors,
     pub max_connections: usize,
     pub max_per_client: usize,
+    /// Where to serve metrics; never the public address.
+    pub metrics_listen: Option<SocketAddr>,
 }
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -94,6 +97,10 @@ pub fn config_from(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> R<G
         )?,
         max_connections: count("max-connections", "GATEWAY_MAX_CONNECTIONS", 512)?,
         max_per_client: count("max-per-client", "GATEWAY_MAX_PER_CLIENT", 32)?,
+        metrics_listen: pick("metrics", "GATEWAY_METRICS_BIND")
+            .map(|v| v.parse())
+            .transpose()
+            .map_err(|_| "gateway metrics address must be host:port")?,
     })
 }
 
@@ -123,6 +130,14 @@ pub fn route_allowed(method: &str, route: &str, allow_mining: bool) -> bool {
     PUBLIC_ROUTES
         .iter()
         .any(|(m, r, mining)| *m == method && *r == route && (allow_mining || !mining))
+}
+
+/// The route as a metrics label; clients cannot invent new ones.
+fn route_label(route: &str) -> &'static str {
+    PUBLIC_ROUTES
+        .iter()
+        .find(|(_, known, _)| *known == route)
+        .map_or("other", |(_, known, _)| known)
 }
 
 /// The node's name for a public target: `/v1/status` is `/status` there. The plain form is
@@ -295,6 +310,7 @@ fn handle(
     config: &GatewayConfig,
     limiter: &Mutex<RateLimiter>,
     live: &Live,
+    metrics: &metrics::Gateway,
 ) {
     let peer = stream
         .peer_addr()
@@ -303,7 +319,12 @@ fn handle(
     let read = http::read_request(&mut stream, config.allow_mining, http::REQUEST_DEADLINE);
     let origin = read.as_ref().ok().and_then(|r| r.header("origin"));
     let cors = config.cors.headers(origin);
+    let label = read.as_ref().map_or("other", |request| {
+        let target = unversioned(&request.target);
+        route_label(target.split('?').next().unwrap_or("/"))
+    });
     let reply = |stream: &mut TcpStream, status: u16, body: &[u8], extra: &str| {
+        metrics.count(label, status);
         let _ = write_response(
             stream,
             status,
@@ -331,6 +352,7 @@ fn handle(
         return reply(&mut stream, 204, b"", "");
     }
     if !limiter.lock().unwrap().allow(client, Instant::now()) {
+        metrics.count_rate_limited();
         let body = error_body("rate limit exceeded");
         return reply(&mut stream, 429, &body, "Retry-After: 1\r\n");
     }
@@ -361,6 +383,7 @@ fn handle(
             let body = error_body("too many event streams");
             return reply(&mut stream, 429, &body, "Retry-After: 30\r\n");
         };
+        metrics.count(label, 200);
         live.start();
         drop(slot);
         let mut watch = hash.map(|hash| TransactionWatch {
@@ -390,13 +413,33 @@ fn handle(
     }
 }
 
-/// Accepts connections forever on `listener`.
-pub fn serve(listener: TcpListener, config: GatewayConfig) {
+/// Accepts connections forever on `listener`, and serves metrics on the other one if given.
+pub fn serve(listener: TcpListener, metrics_listener: Option<TcpListener>, config: GatewayConfig) {
     let limiter = Mutex::new(RateLimiter::new(config.rate_per_sec, config.burst));
     let slots = Slots::new(config.max_connections, config.max_per_client);
     let live = Live::new(config.upstream.clone());
+    let metrics = Arc::new(metrics::Gateway::default());
+    if let Some(listener) = metrics_listener {
+        let (metrics, slots, streams) = (Arc::clone(&metrics), slots.clone(), live.streams.clone());
+        std::thread::spawn(move || {
+            http::serve(listener, Slots::new(16, 16), move |mut stream, _slot| {
+                let read = http::read_request(&mut stream, false, http::REQUEST_DEADLINE);
+                let Ok(request) = read else {
+                    return;
+                };
+                let _ = if (request.method.as_str(), request.target.as_str()) == ("GET", "/metrics")
+                {
+                    let text = metrics.render(slots.used(), streams.used());
+                    write_response(&mut stream, 200, metrics::CONTENT_TYPE, text.as_bytes(), "")
+                } else {
+                    let body = error_body("route not found");
+                    write_response(&mut stream, 404, "application/json", &body, "")
+                };
+            })
+        });
+    }
     http::serve(listener, slots, move |stream, slot| {
-        handle(stream, slot, &config, &limiter, &live)
+        handle(stream, slot, &config, &limiter, &live, &metrics)
     });
 }
 
@@ -411,7 +454,8 @@ pub fn run(args: &[String]) -> R<()> {
         config.rate_per_sec,
         config.burst
     );
-    serve(listener, config);
+    let metrics = config.metrics_listen.map(TcpListener::bind).transpose()?;
+    serve(listener, metrics, config);
     Ok(())
 }
 
@@ -420,7 +464,6 @@ mod tests {
     use super::*;
     use crate::http::MAX_BODY_BYTES;
     use std::io::Read;
-    use std::sync::Arc;
 
     /// A stand-in node: answers every request with a JSON echo of the request line and body.
     fn fake_node() -> (String, Arc<Mutex<Vec<String>>>) {
@@ -461,9 +504,10 @@ mod tests {
             cors: Cors::Any,
             max_connections: 100,
             max_per_client: 100,
+            metrics_listen: None,
         };
         tweak(&mut config);
-        std::thread::spawn(move || serve(listener, config));
+        std::thread::spawn(move || serve(listener, None, config));
         addr
     }
 
@@ -886,5 +930,58 @@ mod tests {
         }
         assert_eq!(call(&gateway, "GET", "/v1/transaction?hash=aa", b"").0, 200);
         assert_eq!(call(&gateway, "GET", "/v1/events", b"").0, 429);
+    }
+
+    /// A gateway with its metrics listener: (public address, metrics address).
+    fn start_with_metrics() -> (String, String) {
+        let (node, _) = fake_node();
+        let public = TcpListener::bind("127.0.0.1:0").unwrap();
+        let metrics = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addrs = (
+            public.local_addr().unwrap().to_string(),
+            metrics.local_addr().unwrap().to_string(),
+        );
+        let env = |name: &str| (name == "UPSTREAM").then(|| node.clone());
+        let config = config_from(&[], &env).unwrap();
+        std::thread::spawn(move || serve(public, Some(metrics), config));
+        addrs
+    }
+
+    #[test]
+    fn gateway_public_port_has_no_metrics() {
+        let (public, metrics) = start_with_metrics();
+        assert_eq!(call(&public, "GET", "/metrics", b"").0, 404);
+        assert_eq!(call(&public, "GET", "/v1/metrics", b"").0, 404);
+        assert_eq!(call(&metrics, "GET", "/metrics", b"").0, 200);
+        assert_eq!(call(&metrics, "GET", "/status", b"").0, 404);
+        assert!(
+            config_from(&[], &|_| None)
+                .unwrap()
+                .metrics_listen
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unknown_routes_share_one_label() {
+        let (public, metrics) = start_with_metrics();
+        call(&public, "GET", "/v1/status", b"");
+        call(&public, "GET", "/status", b"");
+        call(&public, "GET", "/a\"b", b"");
+        call(&public, "GET", "/c", b"");
+        let text = call(&metrics, "GET", "/metrics", b"").1;
+        let requests: Vec<_> = text
+            .lines()
+            .filter(|l| l.starts_with("weya_gateway_requests_total{"))
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                "weya_gateway_requests_total{route=\"/status\",status=\"200\"} 2",
+                "weya_gateway_requests_total{route=\"other\",status=\"404\"} 2",
+            ]
+        );
+        assert!(text.contains("\nweya_gateway_rate_limited_total 0\n"));
+        assert!(text.contains("\nweya_gateway_event_streams 0\n"));
     }
 }
