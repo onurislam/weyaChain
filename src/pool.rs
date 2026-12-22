@@ -5,13 +5,16 @@
 //! pool is full, the newcomer replaces the last transfer of the sender with the lowest
 //! effective fee; removing a last transfer never leaves a gap in anyone's nonces.
 
-use crate::{replace_file, sync_parent_directory, temporary_path};
+use crate::{sync_parent_directory, temporary_path};
+use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use weyachain::{Address, Chain, ChainError, Transaction, TransferTx};
+
+type R<T> = Result<T, Box<dyn std::error::Error>>;
 
 pub struct PoolLimits {
     pub total: usize,
@@ -162,46 +165,151 @@ fn by_sender(pool: &[Transaction]) -> HashMap<Address, Vec<(usize, &TransferTx)>
     queues
 }
 
-pub fn load_pending_pool(
-    path: &Path,
-    chain: &Chain,
-) -> Result<Vec<Transaction>, Box<dyn std::error::Error>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let stored: Vec<Transaction> = serde_json::from_slice(&fs::read(path)?)?;
-    let count = stored.len();
-    let pool = readmit(chain, stored, &POOL_LIMITS);
-    if pool.len() < count {
-        save_pending_pool(&pool, path)?;
-    }
-    Ok(pool)
+/// One line of the pool file.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Record<T> {
+    Add(T),
+    /// Hash of a transaction that was pushed out by a better paying one.
+    Drop(String),
 }
 
-pub fn save_pending_pool(
-    pool: &[Transaction],
-    path: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+/// The pending pool on disk: one JSON record per line. Accepting a transaction only appends;
+/// `rewrite` replaces the file with the current pool.
+#[derive(Clone)]
+pub struct Journal {
+    path: PathBuf,
+    records: usize,
+}
+
+impl Journal {
+    /// Loads the pool, or converts the `legacy` file (one JSON array) if there is no journal yet.
+    /// Transactions that are no longer valid on `chain` are left out.
+    pub fn open(path: &Path, legacy: &Path, chain: &Chain) -> R<(Journal, Vec<Transaction>)> {
+        let mut journal = Journal {
+            path: path.to_owned(),
+            records: 0,
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let (stored, intact) = if path.exists() {
+            journal.read()?
+        } else if legacy.exists() {
+            (serde_json::from_slice(&fs::read(legacy)?)?, false)
+        } else {
+            return Ok((journal, Vec::new()));
+        };
+        let count = stored.len();
+        let pool = readmit(chain, stored, &POOL_LIMITS);
+        if !intact || pool.len() < count {
+            journal.rewrite(&pool)?;
+        }
+        if legacy.exists() {
+            fs::remove_file(legacy)?;
+        }
+        Ok((journal, pool))
     }
-    let temp_path = temporary_path(path);
-    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+
+    /// Replays the records. The flag is false if a crash cut the last one short.
+    fn read(&mut self) -> R<(Vec<Transaction>, bool)> {
+        let bytes = fs::read(&self.path)?;
+        let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+        let mut live: Vec<Option<Transaction>> = Vec::new();
+        let mut positions: HashMap<String, usize> = HashMap::new();
+        for line in bytes[..end]
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+        {
+            self.records += 1;
+            let record = serde_json::from_slice(line).map_err(|error| {
+                format!(
+                    "{} is damaged at record {}: {error}",
+                    self.path.display(),
+                    self.records
+                )
+            })?;
+            match record {
+                Record::Add(tx) => {
+                    let tx: Transaction = tx;
+                    positions.insert(hex::encode(tx.hash()), live.len());
+                    live.push(Some(tx));
+                }
+                Record::Drop(hash) => {
+                    if let Some(position) = positions.remove(&hash) {
+                        live[position] = None;
+                    }
+                }
+            }
+        }
+        Ok((live.into_iter().flatten().collect(), end == bytes.len()))
+    }
+
+    /// Records an accepted transaction and the one it pushed out. `pool` is the pool after the
+    /// change; it is written out in full once the file holds too many outdated records.
+    pub fn append(
+        &mut self,
+        added: &Transaction,
+        evicted: Option<&Transaction>,
+        pool: &[Transaction],
+    ) -> R<()> {
+        if self.records >= 2 * POOL_LIMITS.total {
+            return self.rewrite(pool);
+        }
+        let mut lines = Vec::new();
+        if let Some(evicted) = evicted {
+            push_line(
+                &mut lines,
+                &Record::<&Transaction>::Drop(hex::encode(evicted.hash())),
+            )?;
+        }
+        push_line(&mut lines, &Record::Add(added))?;
         let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        file.write_all(&serde_json::to_vec(pool)?)?;
-        file.sync_all()?;
-        drop(file);
-        replace_file(&temp_path, path)?;
-        sync_parent_directory(path)?;
+            .append(true)
+            .create(true)
+            .open(&self.path)?;
+        let length = file.metadata()?.len();
+        if let Err(error) = file.write_all(&lines).and_then(|()| file.sync_data()) {
+            // Do not leave half a record for the next append to run into.
+            let _ = file.set_len(length);
+            return Err(error.into());
+        }
+        if length == 0 {
+            sync_parent_directory(&self.path)?;
+        }
+        self.records += 1 + usize::from(evicted.is_some());
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
     }
-    result
+
+    /// Replaces the file with exactly `pool`.
+    pub fn rewrite(&mut self, pool: &[Transaction]) -> R<()> {
+        let mut lines = Vec::new();
+        for tx in pool {
+            push_line(&mut lines, &Record::Add(tx))?;
+        }
+        let temp_path = temporary_path(&self.path);
+        let result = (|| -> R<()> {
+            let mut file = File::create(&temp_path)?;
+            file.write_all(&lines)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp_path, &self.path)?;
+            sync_parent_directory(&self.path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+            return result;
+        }
+        self.records = pool.len();
+        Ok(())
+    }
+}
+
+fn push_line(lines: &mut Vec<u8>, record: &Record<&Transaction>) -> R<()> {
+    serde_json::to_writer(&mut *lines, record)?;
+    lines.push(b'\n');
+    Ok(())
 }
 
 pub fn validate_pending(
@@ -529,5 +637,116 @@ mod tests {
         remove_used(&chain, &mut pool);
         assert_eq!(pool, vec![tx(2, 5, 0)]);
         admit(&chain, &mut pool, tx(1, 5, 1), &THREE).unwrap();
+    }
+
+    /// A fresh directory with the paths of the journal and the legacy file.
+    fn files(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("weya-journal-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        (dir.join("pending.jsonl"), dir.join("pending.json"))
+    }
+
+    fn reopened(chain: &Chain, files: &(PathBuf, PathBuf)) -> Vec<Transaction> {
+        Journal::open(&files.0, &files.1, chain).unwrap().1
+    }
+
+    #[test]
+    fn journal_survives_reopen() {
+        let (chain, files) = (chain(), files("reopen"));
+        let (mut journal, pool) = Journal::open(&files.0, &files.1, &chain).unwrap();
+        assert!(pool.is_empty());
+        let pool = vec![tx(1, 5, 0), tx(2, 6, 0)];
+        journal.append(&pool[0], None, &pool[..1]).unwrap();
+        journal.append(&pool[1], None, &pool).unwrap();
+        assert_eq!(reopened(&chain, &files), pool);
+        journal.rewrite(&pool[1..]).unwrap();
+        assert_eq!(reopened(&chain, &files), pool[1..]);
+    }
+
+    #[test]
+    fn torn_last_record_is_dropped_and_next_append_is_readable() {
+        let (chain, files) = (chain(), files("torn"));
+        let (mut journal, _) = Journal::open(&files.0, &files.1, &chain).unwrap();
+        let pool = vec![tx(1, 5, 0), tx(2, 6, 0)];
+        journal.append(&pool[0], None, &pool[..1]).unwrap();
+        journal.append(&pool[1], None, &pool).unwrap();
+        let bytes = fs::read(&files.0).unwrap();
+        fs::write(&files.0, &bytes[..bytes.len() - 20]).unwrap();
+        let (mut journal, left) = Journal::open(&files.0, &files.1, &chain).unwrap();
+        assert_eq!(left, pool[..1]);
+        let next = tx(3, 7, 0);
+        journal
+            .append(&next, None, &[pool[0].clone(), next.clone()])
+            .unwrap();
+        assert_eq!(reopened(&chain, &files), vec![pool[0].clone(), next]);
+    }
+
+    #[test]
+    fn corrupt_middle_record_is_an_error() {
+        let (chain, files) = (chain(), files("corrupt"));
+        let (mut journal, _) = Journal::open(&files.0, &files.1, &chain).unwrap();
+        let first = tx(1, 5, 0);
+        journal
+            .append(&first, None, std::slice::from_ref(&first))
+            .unwrap();
+        let mut bytes = b"{broken}\n".to_vec();
+        bytes.extend(fs::read(&files.0).unwrap());
+        fs::write(&files.0, bytes).unwrap();
+        assert!(Journal::open(&files.0, &files.1, &chain).is_err());
+    }
+
+    #[test]
+    fn evicted_transaction_stays_out_after_reopen() {
+        let (chain, files) = (chain(), files("evicted"));
+        let (mut journal, _) = Journal::open(&files.0, &files.1, &chain).unwrap();
+        let (cheap, rich) = (tx(1, 5, 0), tx(2, 50, 0));
+        journal
+            .append(&cheap, None, std::slice::from_ref(&cheap))
+            .unwrap();
+        journal
+            .append(&rich, Some(&cheap), std::slice::from_ref(&rich))
+            .unwrap();
+        assert_eq!(reopened(&chain, &files), vec![rich]);
+    }
+
+    #[test]
+    fn legacy_file_is_converted_once() {
+        let (chain, files) = (chain(), files("legacy"));
+        let old = vec![tx(1, 5, 0), tx(2, 6, 0)];
+        fs::write(&files.1, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(reopened(&chain, &files), old);
+        assert!(!files.1.exists());
+        assert_eq!(reopened(&chain, &files), old);
+        // once converted, a stray old file no longer counts
+        fs::write(&files.1, b"[]").unwrap();
+        assert_eq!(reopened(&chain, &files), old);
+    }
+
+    #[test]
+    fn long_journal_is_compacted() {
+        let (chain, files) = (chain(), files("compact"));
+        let (mut journal, _) = Journal::open(&files.0, &files.1, &chain).unwrap();
+        let only = tx(1, 5, 0);
+        journal.records = 2 * POOL_LIMITS.total;
+        journal
+            .append(&only, None, std::slice::from_ref(&only))
+            .unwrap();
+        assert_eq!(journal.records, 1);
+        assert_eq!(reopened(&chain, &files), vec![only]);
+    }
+
+    #[test]
+    #[ignore = "measurement"]
+    fn measure_pool_accept() {
+        let files = files("measure");
+        let pool: Vec<_> = (0..10_000).map(|nonce| tx(1, 5, nonce)).collect();
+        let started = std::time::Instant::now();
+        let mut journal = Journal {
+            path: files.0.clone(),
+            records: pool.len(),
+        };
+        journal.append(&pool[9_999], None, &pool).unwrap();
+        println!("one accepted transaction: {:?}", started.elapsed());
     }
 }

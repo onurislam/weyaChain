@@ -108,7 +108,8 @@ fn live_heap_bytes() -> i64 {
 struct NodeState {
     chain: Chain,
     pool: Vec<Transaction>,
-    pool_path: Option<PathBuf>,
+    /// The pool file; `None` in tests that need no disk.
+    journal: Option<pool::Journal>,
 }
 
 /// Confirmations after which clients show a transaction as final. A display hint, not a
@@ -120,7 +121,6 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::load(args)?;
     apply_config(&cfg);
     let path = cfg.chain_data.clone();
-    let pool_path = pending_path(&path);
     let mut chain = load_or_initialize_chain(&cfg)?;
     println!(
         "Network {} (chain {}), history mode {}",
@@ -139,11 +139,15 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         );
         chain.set_checkpoints(checkpoints)?;
     }
-    let pool = pool::load_pending_pool(&pool_path, &chain)?;
+    let (journal, pool) = pool::Journal::open(
+        &pool_file(&path, "pending.jsonl"),
+        &pool_file(&path, "pending.json"),
+        &chain,
+    )?;
     let state = Arc::new(Mutex::new(NodeState {
         chain,
         pool,
-        pool_path: Some(pool_path),
+        journal: Some(journal),
     }));
     let identity = load_or_create_node_key(&node_key_path(&path))?;
     let mut net_config = p2p::NetConfig::new(cfg.p2p_bind);
@@ -430,7 +434,7 @@ fn handle_http(
                             guard.pool = pool::readmit(&candidate, pending, &pool::POOL_LIMITS);
                             guard.chain = candidate;
                             p2p::announce_block(&block);
-                            if let Err(error) = persist_pool_if_enabled(&guard) {
+                            if let Err(error) = save_pool(&mut guard) {
                                 return respond(
                                     &mut stream,
                                     500,
@@ -464,9 +468,7 @@ fn handle_http(
                             }
                             Ok(()) => {
                                 p2p::announce_block(&block);
-                                let NodeState { chain, pool, .. } = &mut *guard;
-                                pool::remove_used(chain, pool);
-                                if let Err(error) = persist_pool_if_enabled(&guard) {
+                                if let Err(error) = drop_used(&mut guard) {
                                     return respond(
                                         &mut stream,
                                         500,
@@ -505,8 +507,8 @@ fn handle_http(
                     let before = guard.pool.clone();
                     let NodeState { chain, pool, .. } = &mut *guard;
                     match pool::admit(chain, pool, tx.clone(), &pool::POOL_LIMITS) {
-                        Ok(_) => {
-                            if let Err(error) = persist_pool_if_enabled(&guard) {
+                        Ok(evicted) => {
+                            if let Err(error) = save_accepted(&mut guard, &tx, evicted.as_ref()) {
                                 guard.pool = before;
                                 json_response(500, &serde_json::json!({"error":error.to_string()}))
                             } else {
@@ -548,9 +550,7 @@ fn handle_http(
                             p2p::announce_block(&tip);
                         }
                         let confirmed = pool.len();
-                        let NodeState { chain, pool, .. } = &mut *guard;
-                        pool::remove_used(chain, pool);
-                        if let Err(error) = persist_pool_if_enabled(&guard) {
+                        if let Err(error) = drop_used(&mut guard) {
                             return respond(
                                 &mut stream,
                                 500,
@@ -664,17 +664,43 @@ fn admit_error_response(error: &pool::AdmitError) -> (u16, String, Vec<u8>) {
     }
 }
 
-fn pending_path(chain_path: &Path) -> PathBuf {
+fn pool_file(chain_path: &Path, extension: &str) -> PathBuf {
     let mut name = chain_path.as_os_str().to_owned();
-    name.push(".pending.json");
+    name.push(".");
+    name.push(extension);
     PathBuf::from(name)
 }
 
-fn persist_pool_if_enabled(state: &NodeState) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(path) = &state.pool_path {
-        pool::save_pending_pool(&state.pool, path)?;
+type SaveResult = Result<(), Box<dyn std::error::Error>>;
+
+/// Records an accepted transaction in the pool file.
+fn save_accepted(
+    state: &mut NodeState,
+    added: &Transaction,
+    evicted: Option<&Transaction>,
+) -> SaveResult {
+    match &mut state.journal {
+        Some(journal) => journal.append(added, evicted, &state.pool),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Writes the pool file anew after a reorg changed the pool.
+fn save_pool(state: &mut NodeState) -> SaveResult {
+    match &mut state.journal {
+        Some(journal) => journal.rewrite(&state.pool),
+        None => Ok(()),
+    }
+}
+
+/// Drops what a new block has used up, and saves the pool if that changed it.
+fn drop_used(state: &mut NodeState) -> SaveResult {
+    let before = state.pool.len();
+    pool::remove_used(&state.chain, &mut state.pool);
+    if state.pool.len() == before {
+        return Ok(());
+    }
+    save_pool(state)
 }
 
 /// Miner address for the coinbase: `?address=` query parameter, else the `MINER_ADDRESS` env var.
@@ -1024,31 +1050,6 @@ fn stored_block(
     }))
 }
 
-fn replace_file(temp_path: &Path, path: &Path) -> std::io::Result<()> {
-    if path.exists() {
-        let backup_path = path.with_extension(format!(
-            "{}-backup",
-            path.extension().and_then(|e| e.to_str()).unwrap_or("data")
-        ));
-        if backup_path.exists() {
-            fs::remove_file(&backup_path)?;
-        }
-        fs::rename(path, &backup_path)?;
-        match fs::rename(temp_path, path) {
-            Ok(()) => {
-                let _ = fs::remove_file(backup_path);
-                Ok(())
-            }
-            Err(error) => {
-                let _ = fs::rename(backup_path, path);
-                Err(error)
-            }
-        }
-    } else {
-        fs::rename(temp_path, path)
-    }
-}
-
 #[cfg(unix)]
 fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -1206,7 +1207,7 @@ mod api_tests {
         let state = NodeState {
             chain: chain.clone(),
             pool: vec![first],
-            pool_path: None,
+            journal: None,
         };
         let next = Transaction::transfer(
             "pool-test",
@@ -1270,19 +1271,18 @@ mod api_tests {
             std::process::id(),
             hex::encode(tx.hash())
         ));
-        pool::save_pending_pool(std::slice::from_ref(&tx), &path).unwrap();
-        assert_eq!(pool::load_pending_pool(&path, &chain).unwrap(), vec![tx]);
+        let legacy = path.with_extension("legacy");
+        let (mut journal, _) = pool::Journal::open(&path, &legacy, &chain).unwrap();
+        journal.rewrite(std::slice::from_ref(&tx)).unwrap();
+        let reopened = |chain: &Chain| pool::Journal::open(&path, &legacy, chain).unwrap().1;
+        assert_eq!(reopened(&chain), vec![tx]);
         let empty_chain = new_chain(
             "pool-persist-empty".into(),
             weyachain::PROTOCOL_VERSION,
             genesis_block(0, vec![]).unwrap(),
         )
         .unwrap();
-        assert!(
-            pool::load_pending_pool(&path, &empty_chain)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(reopened(&empty_chain).is_empty());
         let _ = fs::remove_file(path);
     }
 
@@ -1317,7 +1317,7 @@ mod api_tests {
         let state = NodeState {
             chain,
             pool: vec![valid, invalid],
-            pool_path: None,
+            journal: None,
         };
         assert_eq!(pool::valid_pool_prefix(&state.chain, &state.pool).len(), 1);
     }
@@ -1338,7 +1338,7 @@ mod api_tests {
             )
             .unwrap(),
             pool: Vec::new(),
-            pool_path: None,
+            journal: None,
         }
     }
 
@@ -1471,7 +1471,7 @@ mod api_tests {
         let state = Mutex::new(NodeState {
             chain: local,
             pool: Vec::new(),
-            pool_path: None,
+            journal: None,
         });
         let error = p2p::install_candidate(&state, Path::new(""), remote.clone()).unwrap_err();
         assert!(error.contains("exceeds the limit"), "{error}");
@@ -1481,7 +1481,7 @@ mod api_tests {
         let state = Mutex::new(NodeState {
             chain: local,
             pool: Vec::new(),
-            pool_path: None,
+            journal: None,
         });
         assert!(p2p::install_candidate(&state, Path::new(""), remote).unwrap());
         assert_eq!(state.lock().unwrap().chain.height().unwrap(), 3);
@@ -1498,7 +1498,7 @@ mod api_tests {
         let state = Mutex::new(NodeState {
             chain: local,
             pool: Vec::new(),
-            pool_path: None,
+            journal: None,
         });
         let error = p2p::install_candidate(&state, Path::new(""), remote).unwrap_err();
         assert!(error.contains("checkpoint"), "{error}");
@@ -1568,7 +1568,7 @@ mod api_tests {
         let state = Arc::new(Mutex::new(NodeState {
             chain,
             pool: Vec::new(),
-            pool_path: None,
+            journal: None,
         }));
         let body = serde_json::to_vec(&block).unwrap();
         let path = Path::new("");
@@ -1625,7 +1625,7 @@ mod api_tests {
         let state = Arc::new(Mutex::new(NodeState {
             chain,
             pool: vec![tx.clone()],
-            pool_path: None,
+            journal: None,
         }));
         let get = |target: &str| call(&state, &path, "GET", target);
         let pending = serde_json::json!({"hash": hash, "status": "pending"});
@@ -1701,7 +1701,7 @@ mod api_tests {
             let state = Arc::new(Mutex::new(NodeState {
                 chain,
                 pool: Vec::new(),
-                pool_path: None,
+                journal: None,
             }));
             let (status, body) = call(&state, &path, "GET", "/block?height=10");
             assert_eq!(status, expected, "{name}");
@@ -1724,7 +1724,7 @@ mod api_tests {
             let state = Arc::new(Mutex::new(NodeState {
                 chain,
                 pool: Vec::new(),
-                pool_path: None,
+                journal: None,
             }));
             std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
@@ -1804,7 +1804,7 @@ mod api_tests {
         let state = Mutex::new(NodeState {
             chain: remote.clone(),
             pool: Vec::new(),
-            pool_path: None,
+            journal: None,
         });
         assert!(!p2p::install_candidate(&state, Path::new(""), local).unwrap());
         let mut other = remote;

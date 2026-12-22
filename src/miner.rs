@@ -192,7 +192,7 @@ mod tests {
         let state = Arc::new(Mutex::new(NodeState {
             chain,
             pool: Vec::new(),
-            pool_path: None,
+            journal: None,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();

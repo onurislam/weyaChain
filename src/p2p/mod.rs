@@ -663,7 +663,7 @@ pub fn install_candidate(
     guard.pool = pool::readmit(&candidate, pending, &POOL_LIMITS);
     guard.chain = candidate;
     persist_chain(&mut guard, chain_path);
-    if let Err(error) = crate::persist_pool_if_enabled(&guard) {
+    if let Err(error) = crate::save_pool(&mut guard) {
         eprintln!("p2p: failed to save pool: {error}");
     }
     Ok(true)
@@ -1127,10 +1127,8 @@ impl Session {
             if let Err(error) = guard.chain.add_block(block.clone()) {
                 return Err(fault(50, format!("invalid new block: {error}")));
             }
-            let NodeState { chain, pool, .. } = &mut *guard;
-            pool::remove_used(chain, pool);
             persist_chain(&mut guard, &self.net.chain_path);
-            crate::persist_pool_if_enabled(&guard).ok();
+            crate::drop_used(&mut guard).ok();
             drop(guard);
             self.update_peer_tip(&block);
             self.net
@@ -1151,8 +1149,8 @@ impl Session {
         let mut guard = self.net.state.lock().unwrap();
         let NodeState { chain, pool, .. } = &mut *guard;
         match pool::admit(chain, pool, tx.clone(), &POOL_LIMITS) {
-            Ok(_) => {
-                crate::persist_pool_if_enabled(&guard).ok();
+            Ok(evicted) => {
+                crate::save_accepted(&mut guard, &tx, evicted.as_ref()).ok();
                 drop(guard);
                 self.net
                     .broadcast(&Message::NewTx { tx }, Some(self.peer.id));
@@ -1230,7 +1228,7 @@ mod tests {
         let state = Arc::new(Mutex::new(NodeState {
             chain,
             pool: Vec::new(),
-            pool_path: None,
+            journal: None,
         }));
         let mut cfg = NetConfig::new("127.0.0.1:0".parse().unwrap());
         cfg.dial_interval = Duration::from_millis(100);
@@ -1401,7 +1399,7 @@ mod tests {
         let state = Mutex::new(NodeState {
             chain: local,
             pool: vec![transfer(1)],
-            pool_path: None,
+            journal: None,
         });
         assert!(install_candidate(&state, Path::new(""), remote).unwrap());
         assert_eq!(state.lock().unwrap().pool, vec![transfer(0), transfer(1)]);
