@@ -894,7 +894,7 @@ fn refuse_retired(schema: u32) -> R<()> {
     }
     Err(
         "this database holds a chain from before protocol version 5, which cannot be continued; \
-         start with a new data directory (the old files are left as they are)"
+         start with a new data directory (the old one is neither converted nor deleted)"
             .into(),
     )
 }

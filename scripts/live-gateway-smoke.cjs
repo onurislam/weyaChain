@@ -5,26 +5,8 @@ const { execFileSync } = require('node:child_process');
 const base = 'http://127.0.0.1:8085/v1';
 const project = process.env.CHECK_PROJECT || 'weya-gateway-check';
 const allowed = process.env.GATEWAY_CORS_ORIGINS || 'https://wallet.example';
-const le = (v, n) => { const b = Buffer.alloc(n); let x = BigInt(v); for (let i = 0; i < n; i++) { b[i] = Number(x & 255n); x >>= 8n; } return b; };
-const sha = (b) => crypto.createHash('sha256').update(b).digest();
 const assert = (ok, message) => { if (!ok) throw Error(message); };
 const inGateway = (...args) => execFileSync('docker', ['compose', '-p', project, '-f', 'compose.coolify.yaml', '-f', 'compose.coolify.local.yaml', 'exec', '-T', 'gateway', '/usr/local/bin/weyachain-node', ...args], { encoding: 'utf8', stdio: 'pipe', env: { ...process.env, MSYS_NO_PATHCONV: '1', GATEWAY_CORS_ORIGINS: allowed } });
-
-function keyFromSeed(seed) {
-  const privateKey = crypto.createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]), format: 'der', type: 'pkcs8' });
-  const pubkey = crypto.createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32);
-  return { privateKey, pubkey, address: sha(pubkey) };
-}
-
-function transfer(from, to, amount, nonce, status) {
-  const chain = Buffer.from(status.chain_id);
-  const message = Buffer.concat([Buffer.from('WEYACHAIN-TX\0'), Buffer.from([1]), le(chain.length, 8), chain, le(status.protocol_version, 4), from.address, from.pubkey, to, le(amount, 8), le(status.min_fee, 8), le(nonce, 8)]);
-  const signature = crypto.sign(null, message, from.privateKey);
-  return {
-    hash: sha(Buffer.concat([message, Buffer.from('WEYACHAIN-TX-HASH\0\x01'), signature])).toString('hex'),
-    tx: { type: 'transfer', chain_id: status.chain_id, protocol_version: status.protocol_version, from: [...from.address], pubkey: [...from.pubkey], to: [...to], amount, fee: status.min_fee, nonce, signature: signature.toString('hex') },
-  };
-}
 
 /** Collects the data lines of an event stream and lets the caller wait for one. */
 async function listen(path) {
@@ -54,10 +36,12 @@ async function listen(path) {
 const get = async (path) => { const r = await fetch(base + path); assert(r.ok, `${path} HTTP ${r.status}`); return r.json(); };
 
 (async () => {
+  const { FAUCET_SECRET, hashOf, keypair, signedTx } = await import('./client.mjs');
   const status = await get('/status');
-  const faucet = keyFromSeed(Buffer.alloc(32, 42));
+  const faucet = keypair(FAUCET_SECRET);
   const { nonce } = await get(`/nonce?address=${faucet.address.toString('hex')}`);
-  const { hash, tx } = transfer(faucet, crypto.randomBytes(32), 25, nonce, status);
+  const tx = signedTx(faucet, { address: crypto.randomBytes(32) }, 25, nonce, status);
+  const hash = await hashOf(tx);
 
   const stream = await listen(`/events?tx=${hash}`);
   await stream.wait((e) => e.event === 'block' && e.height === status.height, 'current tip');
