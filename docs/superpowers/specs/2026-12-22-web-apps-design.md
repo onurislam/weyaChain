@@ -1,6 +1,6 @@
 # Package B2: four separate web apps
 
-Status: proposed, waiting for approval. Date: 2026-12-22.
+Status: approved. Date: 2026-12-22.
 
 ## Why
 
