@@ -3,7 +3,7 @@
 The local Compose environment runs one primary node and two peer nodes on the
 `weya-devnet-1` chain. The devnet starts at an 8-bit PoW target (retargets every 10 blocks toward 30 s blocks, never easier than the start)
 and pays a placeholder test-coin block reward plus transaction fees (genesis `block_reward`/`min_fee`/`coinbase_maturity`, no real value; rewards are spendable after `coinbase_maturity` blocks); it is intended for local integration testing only.
-Coin metadata and chain parameters are committed into the genesis hash. After changing the genesis file, reset the devnet volumes; data created under the previous genesis is refused with `genesis mismatch`.
+The coin is Weya (WEYA). Coin metadata and chain parameters are committed into the genesis hash. After changing the genesis file, reset the devnet volumes; data created under the previous genesis is refused with `genesis mismatch`.
 
 ## Start and inspect
 
@@ -22,7 +22,7 @@ Open the Explorer at `http://127.0.0.1:8080/`, Wallet at
 node scripts/live-devnet-smoke.cjs
 ```
 
-The test creates fresh Ed25519 accounts on each run, submits two signed
+Run it on a fresh devnet: it expects the starting difficulty. The test creates fresh Ed25519 accounts on each run, submits two signed
 transfers (faucet to Alice, then Alice to Bob), mines each into its own block,
 checks resulting balances, and verifies both peers reach the primary's height
 and tip hash. Existing chain data is preserved. Set `API_BASE` to test another

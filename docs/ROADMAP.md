@@ -14,12 +14,9 @@ Nothing has been deployed beyond a local machine yet. All economic and timing va
 
 The items below are the near-term priorities, roughly in order. Each links to its place in the phases further down.
 
-1. **Name the coin and regenerate the testnet genesis.** Choose the coin name and ticker, then regenerate `networks/testnet.json` with them, replace the placeholder chain ID prefix `brc`, and rename the `BLOCKCHAIN-CORE-*` domain tags in the same breaking change. (Phase 0, Phase 1)
-2. **Show confirmations in the wallet and explorer**, as ADR-0009 requires for probabilistic finality. (Phase 4)
-3. **Harden the public entry point.** TLS, authentication where needed and a versioned API description for the `gateway`. (Phase 4)
-4. **Finish the open protocol items.** Fee-based eviction when the pending pool is full, and the state overlay/undo layer so a node no longer keeps every block in memory. (Phase 1, Phase 3)
-5. **Finalise the Proposed ADRs** (threat model, governance, compliance, launch path) and write the capacity document. (Phase 0)
-6. **Closed testnet.** Run 5–10 nodes in several regions with known operators and measure block time, fork rate and sync time, then set real values for the genesis parameters. (Phase 8)
+1. **Harden the public entry point.** TLS, authentication where needed and a versioned API description for the `gateway`. (Phase 4)
+2. **Finalise the Proposed ADRs** (threat model, governance, compliance, launch path) and write the capacity document. (Phase 0)
+3. **Closed testnet.** Run 5–10 nodes in several regions with known operators and measure block time, fork rate and sync time, then set real values for the genesis parameters. (Phase 8)
 
 ## Phase 0: Decisions
 
@@ -31,7 +28,7 @@ The items below are the near-term priorities, roughly in order. Each links to it
 - [ ] Finalise governance (ADR-0006), compliance (ADR-0007) and the launch path (ADR-0008).
 - [ ] Set target block time, block size and throughput from testnet measurements.
 - [ ] Economic model: total supply, block reward schedule, fee policy, genesis allocation.
-- [ ] Coin name and ticker.
+- [x] Coin name and ticker: Weya (WEYA).
 - [ ] Capacity document and architecture diagrams (requirements and ADRs exist).
 
 ## Phase 1: Protocol and Consensus
@@ -45,7 +42,7 @@ The items below are the near-term priorities, roughly in order. Each links to it
 - [x] Reorg depth limit (`max_reorg_depth`) and a checkpoint file (`CHECKPOINTS`).
 - [x] Timestamp rule: strictly increasing and at most 120 s in the future, which blocks time-warp manipulation.
 - [x] `sender == recipient` is allowed and only costs the fee.
-- [ ] Fee-based eviction when the pending pool is full.
+- [x] Fee-based eviction when the pending pool is full, and a limit per sender.
 - [ ] Signed checkpoint lists (needs key management, Phase 7).
 - [ ] Hard-fork activation heights: designed in `docs/PROTOCOL.md` and ADR-0006, built when a second rule set is needed.
 - [ ] Cryptographic review of the hash and signature schemes, domain separation and malleability.
@@ -77,13 +74,13 @@ Design: [design note 0002](architecture/design/0002-storage-state-root-node.md).
 - [x] Process split into `node`, `gateway` and `miner`.
 - [x] Configuration from CLI, environment and a JSON file; separate genesis and chain ID per network; the database is bound to its network.
 - [x] Database tools: `db info`, `verify`, `prune`, `migrate`, `import-json`, `backup`.
-- [ ] State overlay/undo layer so a node does not hold every block in memory.
+- [x] Only headers and recent block bodies stay in memory; older bodies are read from the database.
 - [ ] Automatic pruning schedule (pruning is manual today).
 - [ ] Binary block encoding (schema v2) as the first real migration.
 
 ## Phase 4: API, Light Client and Wallet
 
-- [ ] Confirmation count in the wallet and explorer.
+- [x] Confirmation count in the wallet and explorer (10, a placeholder until measured).
 - [ ] TLS, authentication and a CORS policy for the public `gateway`.
 - [ ] Versioned API description (OpenAPI) and WebSocket subscriptions for new blocks and transaction status.
 - [ ] Light client: header sync in the browser so state proofs no longer trust the node's tip; proofs for past heights.
@@ -147,4 +144,4 @@ This phase starts only after consensus and economics are settled.
 
 ## Critical path
 
-Coin name and testnet genesis, then the public entry point, then a closed testnet to measure real parameters. Security testing (Phase 6) runs alongside the testnet work and must be finished before an open testnet invites the public. Tokens and applications (Phase 5) wait until consensus and economics are settled.
+The public entry point, then a closed testnet to measure real parameters. Security testing (Phase 6) runs alongside the testnet work and must be finished before an open testnet invites the public. Tokens and applications (Phase 5) wait until consensus and economics are settled.

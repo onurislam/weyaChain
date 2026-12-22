@@ -12,10 +12,10 @@ A proof-of-work blockchain written in Rust, with a wallet, an explorer and a min
 - **Transactions:** typed, versioned encoding with Ed25519 signatures (`verify_strict`), nonces, fees, and a coinbase with a maturity period. The chain ID is part of every signature.
 - **State root:** every block header commits to the post-block account state (a sparse Merkle tree). `GET /api/state-proof` returns inclusion and exclusion proofs, which the wallet checks in the browser.
 - **P2P:** Noise-encrypted TCP connections with Ed25519 peer identities, headers-first sync, block and transaction gossip, peer scoring, bans and rate limits.
-- **Storage:** an embedded [redb](https://github.com/cberner/redb) database with one atomic write per block, crash-safety tests, and `archive`, `full` and `pruned` history modes.
+- **Storage:** an embedded [redb](https://github.com/cberner/redb) database with one atomic write per block, crash-safety tests, and `archive`, `full` and `pruned` history modes. Only headers and recent blocks stay in memory.
 - **Networks:** separate genesis and chain ID for devnet, testnet and mainnet; the database is bound to its network.
 - **Process split:** `node` (chain, P2P, RPC), `gateway` (public whitelist API with rate limiting) and `miner` (RPC-only) can run as separate processes.
-- **Web client:** explorer, wallet (keys stay in the tab, encrypted backup) and a CPU miner, with no build step.
+- **Web client:** explorer, wallet (keys stay in the tab, encrypted backup) with confirmation counts, and a CPU miner, with no build step.
 
 ## Quick start (local devnet)
 
