@@ -913,12 +913,24 @@ impl Session {
         let mut blocks = Vec::new();
         {
             let guard = self.net.state.lock().unwrap();
-            for height in hashes.iter().filter_map(|h| guard.chain.height_of(h)) {
-                // A body this node no longer has is left out; the peer then asks someone else.
-                blocks.extend(
-                    crate::stored_block(&guard.chain, &self.net.chain_path, height)
-                        .map_err(|e| fault(0, e))?,
-                );
+            let mut room = MAX_BLOCKS_BYTES;
+            for hash in &hashes {
+                let Some(height) = guard.chain.height_of(hash) else {
+                    break;
+                };
+                // The answer ends at a body this node no longer has. If that leaves nothing, the
+                // peer asks someone else.
+                let Some(block) = crate::stored_block(&guard.chain, &self.net.chain_path, height)
+                    .map_err(|e| fault(0, e))?
+                else {
+                    break;
+                };
+                let left = room.checked_sub(block.encoded_len());
+                if left.is_none() && !blocks.is_empty() {
+                    break;
+                }
+                room = left.unwrap_or(0);
+                blocks.push(block);
             }
         }
         self.send(&Message::Blocks { blocks });
@@ -1107,7 +1119,7 @@ impl Session {
             return Err(fault(20, "unsolicited blocks"));
         };
         let expected = (headers.len() - *next).min(MAX_BLOCKS_PER_MESSAGE);
-        if blocks.len() < expected {
+        if blocks.is_empty() {
             // A pruned peer cannot serve old bodies: give up on this sync without blaming it.
             return Err(fault(
                 0,
@@ -1244,6 +1256,7 @@ mod tests {
         target_block_time: 30,
         retarget_interval: 0,
         max_block_transactions: 100,
+        max_block_bytes: 2 * 1024 * 1024,
         max_reorg_depth: 0,
     };
 
@@ -1426,8 +1439,14 @@ mod tests {
     }
 
     /// Connects a peer that announces `chain` but serves its blocks only up to `limit`.
-    /// Returns once it has been asked for a block above the limit.
-    fn serve_blocks_up_to(target: &Net, chain: &Chain, limit: u64) -> SecureConn {
+    /// Every answer holds at most `per_answer` blocks. Returns once it has been asked for a block
+    /// above the limit.
+    fn serve_blocks_up_to(
+        target: &Net,
+        chain: &Chain,
+        limit: u64,
+        per_answer: usize,
+    ) -> SecureConn {
         let conn = raw_peer_with_work(target, chain, chain.cumulative_work()).unwrap();
         conn.set_idle_timeout(Duration::from_secs(20));
         loop {
@@ -1439,8 +1458,9 @@ mod tests {
                     }
                 }
                 Message::GetBlocks { hashes } => {
-                    let heights: Vec<u64> =
+                    let mut heights: Vec<u64> =
                         hashes.iter().map(|h| chain.height_of(h).unwrap()).collect();
+                    heights.truncate(per_answer);
                     if heights.iter().any(|height| *height > limit) {
                         return conn;
                     }
@@ -1452,6 +1472,105 @@ mod tests {
             };
             conn.send(&reply.encode()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_relayed_transfer_needs_both_signatures() {
+        let funded = Keypair::from_seed([7; 32]);
+        let chain = base_chain("net-both", &funded);
+        let a = node(chain.clone(), &[], |_| {});
+        let conn = raw_peer(&a.net, &chain).unwrap();
+        wait_for("the connection", || a.net.peer_count() == 1);
+        let version = weyachain::PROTOCOL_VERSION;
+        let good = Transaction::transfer("net-both", version, &funded, [9; 32], 1, 0, 0);
+        let transfer = good.as_transfer().unwrap();
+        let (mut ed25519, mut mldsa) = (transfer.clone(), transfer.clone());
+        ed25519.signature[0] ^= 1;
+        Arc::make_mut(&mut mldsa.mldsa_signature)[0] ^= 1;
+        for tx in [ed25519, mldsa].map(Transaction::Transfer) {
+            conn.send(&Message::NewTx { tx }.encode()).unwrap();
+        }
+        conn.send(&Message::NewTx { tx: good.clone() }.encode())
+            .unwrap();
+        wait_for("the good transfer", || {
+            !a.state.lock().unwrap().pool.is_empty()
+        });
+        assert_eq!(a.state.lock().unwrap().pool, [good]);
+        assert_eq!(a.net.summaries()["peers"][0]["score"], -40);
+        a.net.stop();
+    }
+
+    #[test]
+    fn a_sync_continues_after_an_answer_with_fewer_blocks() {
+        let funded = Keypair::from_seed([7; 32]);
+        let base = base_chain("net-partial", &funded);
+        let mut long = base.clone();
+        extend(&mut long, 20, 1);
+        let a = node(base, &[], |_| {});
+        let served = long.clone();
+        let net = Arc::clone(&a.net);
+        std::thread::spawn(move || serve_blocks_up_to(&net, &served, 1000, 3));
+        wait_for("all blocks", || {
+            a.tip() == long.tip().unwrap().header.hash()
+        });
+        a.net.stop();
+    }
+
+    /// The largest blocks: mined, saved, read from disk, sent to a peer and served as JSON.
+    #[test]
+    fn full_blocks_travel_from_the_miner_to_a_peer() {
+        use crate::store::tests::temp_db;
+        let funded = Keypair::from_seed([7; 32]);
+        let genesis_params = ChainParams {
+            max_block_transactions: 1000,
+            max_reorg_depth: 1,
+            ..PARAMS
+        };
+        let funds = vec![(funded.address(), 1_000_000)];
+        let genesis = genesis_block(0, funds, &coin(), genesis_params).unwrap();
+        let version = weyachain::PROTOCOL_VERSION;
+        let start =
+            Chain::new_with_coin("net-full".into(), version, genesis, coin(), genesis_params)
+                .unwrap();
+        let mut chain = start.clone();
+        let mut nonce = 0;
+        // One more than an answer can hold.
+        for _ in 0..4 {
+            // More than fits. Signing takes most of the test's time.
+            let transfer =
+                |n| Transaction::transfer("net-full", version, &funded, [9; 32], 1, 0, n);
+            let txs = std::thread::scope(|scope| {
+                let parts: Vec<_> = (0..4)
+                    .map(|part| {
+                        let first = nonce + 135 * part;
+                        scope.spawn(move || (first..first + 135).map(transfer).collect::<Vec<_>>())
+                    })
+                    .collect();
+                parts
+                    .into_iter()
+                    .flat_map(|part| part.join().unwrap())
+                    .collect()
+            });
+            let block = crate::make_block(&chain, [1; 32], txs).unwrap();
+            let spare = genesis_params.max_block_bytes as usize - block.encoded_len();
+            assert!(spare < block.transactions[1].encoded_len(), "{spare} spare");
+            assert!(2 * block.encoded_len() > MAX_BLOCKS_BYTES / 2);
+            let json = serde_json::to_vec(&block).unwrap();
+            assert!(json.len() < crate::http::MAX_BLOCK_BODY_BYTES);
+            nonce += block.transactions.len() as u64 - 1;
+            chain.add_block(block).unwrap();
+        }
+        let path = temp_db("net-full");
+        crate::save_chain(&mut chain, &path).unwrap();
+        let reloaded = crate::load_chain(&path, crate::store::VerifyMode::Replay).unwrap();
+        let a = node_at(reloaded, &[], path, |_| {});
+        let b = node(start, &[&a], |_| {});
+        wait_for("the full blocks to arrive", || b.tip() == a.tip());
+        assert_eq!(b.height(), 4);
+        let sent = b.state.lock().unwrap().chain.balance(&[9; 32]);
+        assert_eq!(sent, nonce);
+        a.net.stop();
+        b.net.stop();
     }
 
     #[test]
@@ -1501,7 +1620,7 @@ mod tests {
         extend_past(&mut long, 600, 1);
         let path = temp_db("net-stages");
         let a = node_at(start, &[], path.clone(), |_| {});
-        let peer = serve_blocks_up_to(&a.net, &long, 520);
+        let peer = serve_blocks_up_to(&a.net, &long, 520, usize::MAX);
         assert_eq!(a.height(), 512, "two full stages of 256 blocks");
         assert!(a.state.lock().unwrap().chain.bodies_in_memory() <= 18);
         drop(peer);
@@ -1520,7 +1639,7 @@ mod tests {
         extend_past(&mut remote, 400, 2);
         let a = node(local, &[], |_| {});
         let before = a.tip();
-        let peer = serve_blocks_up_to(&a.net, &remote, 296);
+        let peer = serve_blocks_up_to(&a.net, &remote, 296, usize::MAX);
         assert_eq!(
             a.tip(),
             before,
@@ -1667,11 +1786,13 @@ mod tests {
         let conn = raw_peer(&a.net, &chain).unwrap();
         wait_for("the connection", || a.net.peer_count() == 1);
         let version = weyachain::PROTOCOL_VERSION;
-        for nonce in 0..100 {
-            let tx = Transaction::transfer("net-relay", version, &funded, [9; 32], 1, 0, nonce);
+        let transfer =
+            |nonce| Transaction::transfer("net-relay", version, &funded, [9; 32], 1, 0, nonce);
+        let signed: Vec<_> = (0..100).map(transfer).collect();
+        let started = Instant::now();
+        for tx in signed {
             a.net.broadcast(&Message::NewTx { tx }, None);
         }
-        let started = Instant::now();
         let mut nonces = Vec::new();
         while nonces.len() < 100 {
             if let Message::NewTx { tx } = Message::decode(&conn.recv().unwrap()).unwrap() {
@@ -1690,7 +1811,7 @@ mod tests {
         let mut long = base.clone();
         extend(&mut long, 3, 1);
         let a = node(base, &[], |_| {});
-        let conn = serve_blocks_up_to(&a.net, &long, 0);
+        let conn = serve_blocks_up_to(&a.net, &long, 0, usize::MAX);
         conn.send(&Message::Blocks { blocks: vec![] }.encode())
             .unwrap();
         let block = long.tip().unwrap();

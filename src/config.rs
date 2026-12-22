@@ -20,9 +20,9 @@ pub const MAINNET_GENESIS_JSON: &str = include_str!("../networks/mainnet.json");
 /// Pinned genesis block hashes of the embedded networks. A change to a genesis file (or to the
 /// consensus encoding it is built with) is a new chain and must be a conscious edit here.
 pub const TESTNET_GENESIS_HASH: &str =
-    "0000e80d5c7a2d03c6cb0540ef111047991a784990bb8946d9c42cd2144461bc";
+    "0000b848b5417f4c19cfe954b491522ea1f8113bc2de8fb8899dc8f350da1f57";
 pub const MAINNET_GENESIS_HASH: &str =
-    "000000f2dfdfcf57c3ad800f6e806ef6a8bf165bae2dc87b5e24ed796def1977";
+    "00000483cf25a1d016885df5199123ab47d261bcfd4da12f2b4c31c25b101a1c";
 
 pub const DEFAULT_KEEP_BLOCKS: u64 = 2880;
 

@@ -8,6 +8,7 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use fips204::ml_dsa_44::{self, KG, PK_LEN, SIG_LEN};
 use fips204::traits::{KeyGen, SerDes, Signer as _, Verifier as _};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 pub const MLDSA_PUBLIC_BYTES: usize = PK_LEN;
 pub const MLDSA_SIGNATURE_BYTES: usize = SIG_LEN;
@@ -31,14 +32,14 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PublicKeys {
     pub ed25519: [u8; 32],
-    pub mldsa: Box<[u8; MLDSA_PUBLIC_BYTES]>,
+    pub mldsa: Arc<[u8; MLDSA_PUBLIC_BYTES]>,
 }
 
 /// Both signatures over one message.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Signatures {
     pub ed25519: [u8; 64],
-    pub mldsa: Box<[u8; MLDSA_SIGNATURE_BYTES]>,
+    pub mldsa: Arc<[u8; MLDSA_SIGNATURE_BYTES]>,
 }
 
 /// The keys of a wallet, both derived from one 32-byte secret.
@@ -62,7 +63,7 @@ impl Keypair {
         let (mldsa_public, mldsa) = KG::keygen_from_seed(&seed(MLDSA_KEY_DOMAIN));
         let public = PublicKeys {
             ed25519: ed25519.verifying_key().to_bytes(),
-            mldsa: Box::new(mldsa_public.into_bytes()),
+            mldsa: Arc::new(mldsa_public.into_bytes()),
         };
         Self {
             ed25519,
@@ -87,7 +88,7 @@ impl Keypair {
             .expect("signing fails only for a context over 255 bytes");
         Signatures {
             ed25519: self.ed25519.sign(msg).to_bytes(),
-            mldsa: Box::new(mldsa),
+            mldsa: Arc::new(mldsa),
         }
     }
 }

@@ -14,6 +14,9 @@ pub const P2P_VERSION: u32 = 3;
 pub const MAX_HEADERS_PER_MESSAGE: usize = 500;
 /// Blocks requested per `GetBlocks` message.
 pub const MAX_BLOCKS_PER_MESSAGE: usize = 8;
+/// A `Blocks` message ends before the block that would take it past this size, but holds at
+/// least one. Whoever asked requests the rest again. Below the 8 MiB limit of a message.
+pub const MAX_BLOCKS_BYTES: usize = 6 * 1024 * 1024;
 /// Addresses returned per `Peers` message.
 pub const MAX_PEERS_PER_MESSAGE: usize = 50;
 /// Upper bound on a locator sent to us.

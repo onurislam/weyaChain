@@ -1,5 +1,6 @@
 use crate::block::{Block, BlockHeader, Hash, Target};
 use crate::crypto::Address;
+use crate::encoding::{HEADER_BYTES, encode_transactions};
 use crate::headers::{HeaderChain, HeaderEntry};
 use crate::state::{StateProof, StateTree, account_value, decode_value};
 use crate::transaction::Transaction;
@@ -73,9 +74,11 @@ pub enum ChainError {
     InvalidCoinbaseMaturity,
     #[error("retarget_interval must be 0 (off) or at least 2, with a non-zero target_block_time")]
     InvalidRetargetConfig,
-    #[error("block has too many transactions")]
+    #[error("block has too many transactions or bytes")]
     BlockTooLarge,
-    #[error("max_block_transactions must be at least 1")]
+    #[error(
+        "max_block_transactions must be at least 1 and max_block_bytes between 8 KiB and 3 MiB"
+    )]
     InvalidBlockLimit,
     #[error("block conflicts with a checkpoint")]
     CheckpointMismatch,
@@ -190,9 +193,15 @@ pub struct ChainParams {
     pub retarget_interval: u64,
     /// Maximum transactions per block including the coinbase. Also bounds signature checks per block.
     pub max_block_transactions: u64,
+    /// Maximum size of a block in the form of `encoding.rs`.
+    pub max_block_bytes: u64,
     /// A competing chain that forks deeper than this many blocks is refused (0 = unlimited).
     pub max_reorg_depth: u64,
 }
+
+/// Accepted values of `max_block_bytes`. Up to the upper bound a block fits a peer message and,
+/// as JSON (about twice the size), an API request, both of which are limited to 8 MiB.
+const BLOCK_BYTES_RANGE: std::ops::RangeInclusive<u64> = 8 * 1024..=3 * 1024 * 1024;
 
 impl ChainParams {
     /// How many of the newest block bodies a node needs to undo the deepest allowed reorg:
@@ -207,7 +216,7 @@ impl ChainParams {
     }
 
     fn validate(&self) -> Result<(), ChainError> {
-        if self.max_block_transactions == 0 {
+        if self.max_block_transactions == 0 || !BLOCK_BYTES_RANGE.contains(&self.max_block_bytes) {
             return Err(ChainError::InvalidBlockLimit);
         }
         if self.retarget_interval == 1
@@ -692,12 +701,13 @@ impl Chain {
         if !block.header.meets_difficulty() {
             return Err(ChainError::InsufficientDifficulty);
         }
+        if block.transactions.len() as u64 > self.params.max_block_transactions
+            || block.encoded_len() as u64 > self.params.max_block_bytes
+        {
+            return Err(ChainError::BlockTooLarge);
+        }
         if crate::block::merkle_root(&block.transactions) != block.header.merkle_root {
             return Err(ChainError::BadMerkleRoot);
-        }
-
-        if block.transactions.len() as u64 > self.params.max_block_transactions {
-            return Err(ChainError::BlockTooLarge);
         }
         if self
             .checkpoints
@@ -711,6 +721,13 @@ impl Chain {
             return Err(ChainError::BadStateRoot);
         }
         Ok(state)
+    }
+
+    /// How many bytes of transfers fit into a block, beside its header and coinbase.
+    pub fn room_for_transfers(&self) -> usize {
+        let coinbase = Transaction::coinbase(&*self.chain_id, 0, 0, [0; 32], 0);
+        let empty = HEADER_BYTES + encode_transactions(&[coinbase]).len();
+        (self.params.max_block_bytes as usize).saturating_sub(empty)
     }
 
     /// State root a block with these transactions would commit to, applied on top of the tip.
@@ -823,6 +840,7 @@ impl Chain {
             target_block_time: self.params.target_block_time,
             retarget_interval: self.params.retarget_interval,
             max_block_transactions: self.params.max_block_transactions,
+            max_block_bytes: self.params.max_block_bytes,
             max_reorg_depth: self.params.max_reorg_depth,
             blocks: &blocks,
             balances: self
@@ -845,6 +863,16 @@ impl Chain {
     }
 
     pub fn from_json(s: &str) -> Result<Self, ChainError> {
+        // Looked at first: a snapshot of another version need not have the same fields.
+        #[derive(Deserialize)]
+        struct Version {
+            protocol_version: u32,
+        }
+        let version: Version = serde_json::from_str(s)
+            .map_err(|error| ChainError::InvalidGenesisConfig(error.to_string()))?;
+        if version.protocol_version != crate::transaction::PROTOCOL_VERSION {
+            return Err(ChainError::UnsupportedProtocolVersion);
+        }
         let snapshot: OwnedChainSnapshot = serde_json::from_str(s)
             .map_err(|error| ChainError::InvalidGenesisConfig(error.to_string()))?;
         if snapshot.snapshot_version != 1 {
@@ -882,6 +910,7 @@ impl Chain {
                 target_block_time: snapshot.target_block_time,
                 retarget_interval: snapshot.retarget_interval,
                 max_block_transactions: snapshot.max_block_transactions,
+                max_block_bytes: snapshot.max_block_bytes,
                 max_reorg_depth: snapshot.max_reorg_depth,
             },
         )?;
@@ -915,6 +944,7 @@ struct ChainSnapshot<'a> {
     target_block_time: u64,
     retarget_interval: u64,
     max_block_transactions: u64,
+    max_block_bytes: u64,
     max_reorg_depth: u64,
     blocks: &'a [Block],
     balances: Vec<(Address, u64)>,
@@ -933,6 +963,7 @@ struct OwnedChainSnapshot {
     target_block_time: u64,
     retarget_interval: u64,
     max_block_transactions: u64,
+    max_block_bytes: u64,
     max_reorg_depth: u64,
     blocks: Vec<Block>,
     balances: Vec<(Address, u64)>,
@@ -994,6 +1025,7 @@ pub struct GenesisConfig {
     pub target_block_time: u64,
     pub retarget_interval: u64,
     pub max_block_transactions: u64,
+    pub max_block_bytes: u64,
     pub max_reorg_depth: u64,
 }
 
@@ -1005,7 +1037,7 @@ pub struct CoinMetadata {
 }
 
 fn coin_commitment(coin: &CoinMetadata, params: &ChainParams) -> Vec<u8> {
-    let mut bytes = b"WEYACHAIN-GENESIS-COIN\0\x05".to_vec();
+    let mut bytes = b"WEYACHAIN-GENESIS-COIN\0\x06".to_vec();
     for value in [&coin.name, &coin.symbol] {
         bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
         bytes.extend_from_slice(value.as_bytes());
@@ -1017,6 +1049,7 @@ fn coin_commitment(coin: &CoinMetadata, params: &ChainParams) -> Vec<u8> {
     bytes.extend_from_slice(&params.target_block_time.to_le_bytes());
     bytes.extend_from_slice(&params.retarget_interval.to_le_bytes());
     bytes.extend_from_slice(&params.max_block_transactions.to_le_bytes());
+    bytes.extend_from_slice(&params.max_block_bytes.to_le_bytes());
     bytes.extend_from_slice(&params.max_reorg_depth.to_le_bytes());
     bytes
 }
@@ -1114,6 +1147,7 @@ impl GenesisConfig {
             target_block_time: self.target_block_time,
             retarget_interval: self.retarget_interval,
             max_block_transactions: self.max_block_transactions,
+            max_block_bytes: self.max_block_bytes,
             max_reorg_depth: self.max_reorg_depth,
         }
     }
@@ -1135,6 +1169,7 @@ mod tests {
         target_block_time: 30,
         retarget_interval: 0,
         max_block_transactions: 100,
+        max_block_bytes: 2 * 1024 * 1024,
         max_reorg_depth: 0,
     };
     const TEST_MINER: Address = [0xEE; 32];
@@ -1851,6 +1886,7 @@ mod tests {
             target_block_time: 30,
             retarget_interval: 0,
             max_block_transactions: 100,
+            max_block_bytes: 2 * 1024 * 1024,
             max_reorg_depth: 0,
             coin: CoinMetadata {
                 name: "Test Coin".into(),
@@ -1888,6 +1924,7 @@ mod tests {
             target_block_time: 30,
             retarget_interval: 0,
             max_block_transactions: 100,
+            max_block_bytes: 2 * 1024 * 1024,
             max_reorg_depth: 0,
             coin: CoinMetadata {
                 name: "Test Coin".into(),
@@ -1920,6 +1957,7 @@ mod tests {
             target_block_time: 30,
             retarget_interval: 0,
             max_block_transactions: 100,
+            max_block_bytes: 2 * 1024 * 1024,
             max_reorg_depth: 0,
             coin: CoinMetadata {
                 name: "Test Coin".into(),
@@ -2390,6 +2428,7 @@ mod tests {
         target_block_time: 30,
         retarget_interval: 0,
         max_block_transactions: 100,
+        max_block_bytes: 2 * 1024 * 1024,
         max_reorg_depth: 0,
     };
 
@@ -2521,6 +2560,7 @@ mod tests {
             target_block_time: 30,
             retarget_interval: 0,
             max_block_transactions: 100,
+            max_block_bytes: 2 * 1024 * 1024,
             max_reorg_depth: 0,
             ..FEE_PARAMS
         };
@@ -2545,6 +2585,7 @@ mod tests {
         target_block_time: 10,
         retarget_interval: 4,
         max_block_transactions: 100,
+        max_block_bytes: 2 * 1024 * 1024,
         max_reorg_depth: 0,
     };
 
@@ -2689,6 +2730,7 @@ mod tests {
             ChainParams {
                 retarget_interval: 1,
                 max_block_transactions: 100,
+                max_block_bytes: 2 * 1024 * 1024,
                 max_reorg_depth: 0,
                 ..RETARGET_PARAMS
             },
@@ -2769,6 +2811,53 @@ mod tests {
             ),
             Err(ChainError::InvalidBlockLimit)
         ));
+    }
+
+    #[test]
+    fn a_block_needs_both_signatures_of_every_transfer() {
+        let alice = Keypair::from_seed([3; 32]);
+        let genesis = genesis_block(0, vec![(alice.address(), 100)]).unwrap();
+        let chain = new_chain("both".into(), crate::PROTOCOL_VERSION, genesis).unwrap();
+        let version = crate::PROTOCOL_VERSION;
+        let tx = Transaction::transfer("both", version, &alice, [9; 32], 30, 0, 0);
+        for bad in tx.with_one_bad_signature() {
+            assert!(matches!(
+                chain.validate_block(&next_block(&chain, vec![bad])),
+                Err(ChainError::InvalidSignature)
+            ));
+        }
+        chain.validate_block(&next_block(&chain, vec![tx])).unwrap();
+    }
+
+    #[test]
+    fn rejects_block_over_the_byte_limit() {
+        let alice = Keypair::from_seed([81; 32]);
+        let mk = |nonce| Transaction::transfer("b", 5, &alice, [9; 32], 1, 0, nonce);
+        let build = |max_block_bytes| {
+            let params = ChainParams {
+                max_block_bytes,
+                ..TEST_PARAMS
+            };
+            let funds = vec![(alice.address(), 100)];
+            let genesis = super::genesis_block(0, funds, &test_coin(), params).unwrap();
+            Chain::new_with_coin("b".into(), 5, genesis, test_coin(), params)
+        };
+        let probe = build(1024 * 1024).unwrap();
+        let block = next_block(&probe, vec![mk(0), mk(1), mk(2)]);
+        let size = block.encoded_len() as u64;
+        let exact = build(size).unwrap();
+        exact
+            .validate_block(&next_block(&exact, vec![mk(0), mk(1), mk(2)]))
+            .unwrap();
+        assert_eq!(exact.room_for_transfers(), 3 * mk(0).encoded_len());
+        let small = build(size - 1).unwrap();
+        assert!(matches!(
+            small.validate_block(&next_block(&small, vec![mk(0), mk(1), mk(2)])),
+            Err(ChainError::BlockTooLarge)
+        ));
+        for bytes in [0, 8 * 1024 - 1, 3 * 1024 * 1024 + 1] {
+            assert!(matches!(build(bytes), Err(ChainError::InvalidBlockLimit)));
+        }
     }
 
     #[test]

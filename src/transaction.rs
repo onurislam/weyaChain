@@ -3,6 +3,7 @@ use crate::crypto::{
     verify_ed25519, verify_mldsa,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Protocol version spoken by this build (transfers with two signatures).
 pub const PROTOCOL_VERSION: u32 = 5;
@@ -24,6 +25,7 @@ pub enum Transaction {
     Genesis(GenesisTx),
 }
 
+/// The two large fields are shared, because the pool is copied often.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TransferTx {
@@ -33,8 +35,8 @@ pub struct TransferTx {
     /// Ed25519 public key.
     #[serde(with = "hex_array")]
     pub pubkey: [u8; 32],
-    #[serde(with = "hex_box")]
-    pub mldsa_pubkey: Box<[u8; MLDSA_PUBLIC_BYTES]>,
+    #[serde(with = "hex_shared")]
+    pub mldsa_pubkey: Arc<[u8; MLDSA_PUBLIC_BYTES]>,
     pub to: Address,
     pub amount: u64,
     pub fee: u64,
@@ -42,8 +44,8 @@ pub struct TransferTx {
     /// Ed25519 signature.
     #[serde(with = "hex_array")]
     pub signature: [u8; 64],
-    #[serde(with = "hex_box")]
-    pub mldsa_signature: Box<[u8; MLDSA_SIGNATURE_BYTES]>,
+    #[serde(with = "hex_shared")]
+    pub mldsa_signature: Arc<[u8; MLDSA_SIGNATURE_BYTES]>,
 }
 
 /// Block reward. Unsigned (the block's proof of work protects it); `height` makes the
@@ -166,7 +168,7 @@ impl Transaction {
             fee,
             nonce,
             signature: [0u8; 64],
-            mldsa_signature: Box::new([0; MLDSA_SIGNATURE_BYTES]),
+            mldsa_signature: Arc::new([0; MLDSA_SIGNATURE_BYTES]),
         };
         let signatures = from.sign(&tx.signing_bytes());
         tx.signature = signatures.ed25519;
@@ -257,8 +259,9 @@ mod hex_array {
     }
 }
 
-mod hex_box {
+mod hex_shared {
     use serde::{Deserializer, Serializer};
+    use std::sync::Arc;
 
     pub fn serialize<S: Serializer, const N: usize>(v: &[u8; N], s: S) -> Result<S::Ok, S::Error> {
         super::hex_array::serialize(v, s)
@@ -266,8 +269,20 @@ mod hex_box {
 
     pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(
         d: D,
-    ) -> Result<Box<[u8; N]>, D::Error> {
-        super::hex_array::deserialize(d).map(Box::new)
+    ) -> Result<Arc<[u8; N]>, D::Error> {
+        super::hex_array::deserialize(d).map(Arc::new)
+    }
+}
+
+#[cfg(test)]
+impl Transaction {
+    /// The same transfer with one signature broken: [Ed25519, ML-DSA].
+    pub(crate) fn with_one_bad_signature(&self) -> [Transaction; 2] {
+        let tx = self.as_transfer().unwrap();
+        let (mut ed25519, mut mldsa) = (tx.clone(), tx.clone());
+        ed25519.signature[0] ^= 1;
+        Arc::make_mut(&mut mldsa.mldsa_signature)[0] ^= 1;
+        [ed25519, mldsa].map(Transaction::Transfer)
     }
 }
 
@@ -300,13 +315,13 @@ mod tests {
             protocol_version: v["protocol_version"].as_u64().unwrap() as u32,
             from: arr(&v["from"]),
             pubkey: arr(&v["pubkey"]),
-            mldsa_pubkey: Box::new(arr(&v["mldsa_pubkey"])),
+            mldsa_pubkey: Arc::new(arr(&v["mldsa_pubkey"])),
             to: arr(&v["to"]),
             amount: num(&v["amount"]),
             fee: num(&v["fee"]),
             nonce: num(&v["nonce"]),
             signature: arr(&v["signature"]),
-            mldsa_signature: Box::new(arr(&v["mldsa_signature"])),
+            mldsa_signature: Arc::new(arr(&v["mldsa_signature"])),
         })
     }
 
@@ -528,10 +543,12 @@ mod tests {
             assert!(!tx.verify_signature(), "{what}");
         };
         refused("no Ed25519 signature", &|tx| tx.signature = [0; 64]);
-        refused("no ML-DSA signature", &|tx| tx.mldsa_signature.fill(0));
+        refused("no ML-DSA signature", &|tx| {
+            Arc::make_mut(&mut tx.mldsa_signature).fill(0)
+        });
         refused("altered Ed25519 signature", &|tx| tx.signature[5] ^= 1);
         refused("altered ML-DSA signature", &|tx| {
-            tx.mldsa_signature[900] ^= 1
+            Arc::make_mut(&mut tx.mldsa_signature)[900] ^= 1
         });
         refused("Ed25519 signature of another transfer", &|tx| {
             tx.signature = other.signature

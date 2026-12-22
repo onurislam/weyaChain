@@ -11,6 +11,7 @@ use crate::crypto::{MLDSA_PUBLIC_BYTES, MLDSA_SIGNATURE_BYTES};
 use crate::transaction::{
     CoinbaseTx, GenesisTx, KIND_COINBASE, KIND_GENESIS, KIND_TRANSFER, Transaction, TransferTx,
 };
+use std::sync::Arc;
 
 pub const HEADER_BYTES: usize = 8 + 32 + 32 + 32 + 8 + 32 + 8;
 
@@ -100,13 +101,13 @@ impl<'a> Reader<'a> {
                 protocol_version: self.u32()?,
                 from: self.array()?,
                 pubkey: self.array()?,
-                mldsa_pubkey: Box::new(self.array::<MLDSA_PUBLIC_BYTES>()?),
+                mldsa_pubkey: Arc::new(self.array::<MLDSA_PUBLIC_BYTES>()?),
                 to: self.array()?,
                 amount: self.u64()?,
                 fee: self.u64()?,
                 nonce: self.u64()?,
                 signature: self.array()?,
-                mldsa_signature: Box::new(self.array::<MLDSA_SIGNATURE_BYTES>()?),
+                mldsa_signature: Arc::new(self.array::<MLDSA_SIGNATURE_BYTES>()?),
             })),
             KIND_COINBASE => Ok(Transaction::Coinbase(CoinbaseTx {
                 chain_id: self.text()?,
@@ -181,14 +182,19 @@ impl Transaction {
 
     pub fn encoded_len(&self) -> usize {
         match self {
-            Transaction::Transfer(tx) => {
-                let keys = 32 + MLDSA_PUBLIC_BYTES;
-                let signatures = 64 + MLDSA_SIGNATURE_BYTES;
-                1 + 8 + tx.chain_id.len() + 4 + 32 + keys + 32 + 3 * 8 + signatures
-            }
+            Transaction::Transfer(tx) => tx.encoded_len(),
             Transaction::Coinbase(tx) => 1 + 8 + tx.chain_id.len() + 4 + 8 + 32 + 8,
             Transaction::Genesis(_) => 1 + 32 + 8,
         }
+    }
+}
+
+impl TransferTx {
+    /// Size as a [`Transaction`]. Only the length of the chain id makes a difference.
+    pub fn encoded_len(&self) -> usize {
+        let keys = 32 + MLDSA_PUBLIC_BYTES;
+        let signatures = 64 + MLDSA_SIGNATURE_BYTES;
+        1 + 8 + self.chain_id.len() + 4 + 32 + keys + 32 + 3 * 8 + signatures
     }
 }
 

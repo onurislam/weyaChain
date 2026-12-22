@@ -18,11 +18,14 @@ type R<T> = Result<T, Box<dyn std::error::Error>>;
 
 pub struct PoolLimits {
     pub total: usize,
+    /// Together, in the form of `weyachain::encoding`.
+    pub bytes: usize,
     pub per_sender: usize,
 }
 
 pub const POOL_LIMITS: PoolLimits = PoolLimits {
     total: 10_000,
+    bytes: 32 * 1024 * 1024,
     per_sender: 100,
 };
 
@@ -56,7 +59,8 @@ pub fn admit(
     if queued().filter(|other| other.from == new.from).count() >= limits.per_sender {
         return Err(AdmitError::SenderLimit);
     }
-    if pool.len() < limits.total {
+    let used: usize = pool.iter().map(Transaction::encoded_len).sum();
+    if pool.len() < limits.total && used + tx.encoded_len() <= limits.bytes {
         pool.push(tx);
         return Ok(None);
     }
@@ -77,6 +81,7 @@ pub fn admit(
             min_fee: victim.lowest_fee.saturating_add(1),
         });
     }
+    // One is enough: all transfers of a chain have the same size.
     let evicted = pool.remove(victim.last_position);
     pool.push(tx);
     Ok(Some(evicted))
@@ -458,6 +463,7 @@ pub fn validate_pending(
 /// order), so a sender's transfers still go out in nonce order.
 pub fn valid_pool_prefix(chain: &Chain, pool: &[Transaction]) -> Vec<Transaction> {
     let limit = chain.params.max_block_transactions.saturating_sub(1) as usize;
+    let mut room = chain.room_for_transfers();
     let mut queues = by_sender(pool);
     for (sender, queue) in &mut queues {
         queue.reverse(); // the next one is at the end
@@ -477,6 +483,9 @@ pub fn valid_pool_prefix(chain: &Chain, pool: &[Transaction]) -> Vec<Transaction
     {
         let Some((_, tx)) = queues.get_mut(&sender).and_then(Vec::pop) else {
             continue;
+        };
+        let Some(left) = room.checked_sub(tx.encoded_len()) else {
+            break;
         };
         let mut balance_of = |address: Address| {
             *balances
@@ -502,6 +511,7 @@ pub fn valid_pool_prefix(chain: &Chain, pool: &[Transaction]) -> Vec<Transaction
         balances.insert(tx.from, after);
         *balances.entry(tx.to).or_insert(0) += tx.amount;
         transactions.push(Transaction::Transfer(tx.clone()));
+        room = left;
         let next = queues.get(&sender).and_then(|queue| queue.last());
         if let Some((position, next)) = next
             && next.nonce == tx.nonce.saturating_add(1)
@@ -521,6 +531,7 @@ mod tests {
     const VERSION: u32 = weyachain::PROTOCOL_VERSION;
     const THREE: PoolLimits = PoolLimits {
         total: 3,
+        bytes: usize::MAX,
         per_sender: 100,
     };
 
@@ -542,6 +553,7 @@ mod tests {
             target_block_time: 30,
             retarget_interval: 0,
             max_block_transactions: 100,
+            max_block_bytes: 2 * 1024 * 1024,
             max_reorg_depth: 0,
         };
         let funds = (1..=4).map(|seed| (key(seed).address(), 1000)).collect();
@@ -626,6 +638,7 @@ mod tests {
         let chain = chain();
         let limits = PoolLimits {
             total: 10,
+            bytes: usize::MAX,
             per_sender: 2,
         };
         let mut pool = filled(&chain, &limits, &[(1, 5, 0), (1, 5, 1)]);
@@ -675,6 +688,22 @@ mod tests {
         let unpayable = Transaction::transfer("pool", VERSION, &key(1), [9; 32], 5_000, 90, 0);
         let picked = valid_pool_prefix(&chain, &[unpayable, tx(2, 5, 0), tx(3, 7, 0)]);
         assert_eq!(picked, vec![tx(3, 7, 0), tx(2, 5, 0)]);
+    }
+
+    #[test]
+    fn pool_is_bounded_in_bytes() {
+        let chain = chain();
+        let limits = PoolLimits {
+            total: 100,
+            bytes: 2 * tx(1, 5, 0).encoded_len(),
+            per_sender: 100,
+        };
+        let mut pool = filled(&chain, &limits, &[(1, 5, 0), (2, 6, 0)]);
+        let refused = admit(&chain, &mut pool, tx(3, 5, 0), &limits);
+        assert!(matches!(refused, Err(AdmitError::Full { min_fee: 6 })));
+        let evicted = admit(&chain, &mut pool, tx(3, 7, 0), &limits).unwrap();
+        assert_eq!(evicted, Some(tx(1, 5, 0)));
+        assert_eq!(pool, [tx(2, 6, 0), tx(3, 7, 0)]);
     }
 
     #[test]

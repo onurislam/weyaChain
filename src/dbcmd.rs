@@ -144,6 +144,7 @@ mod tests {
         target_block_time: 30,
         retarget_interval: 0,
         max_block_transactions: 100,
+        max_block_bytes: 2 * 1024 * 1024,
         max_reorg_depth: 5,
     };
 
