@@ -194,6 +194,7 @@ mod tests {
             pool: Vec::new(),
             journal: None,
             events: Default::default(),
+            view: None,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();

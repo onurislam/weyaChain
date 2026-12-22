@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use transport::{PeerId, SecureConn};
@@ -38,6 +39,10 @@ const BYTES_WINDOW: Duration = Duration::from_secs(10);
 /// Pause between our own sync requests: below `RATE_PER_SECOND`, or the peer would count an
 /// honest long sync as a flood and drop requests.
 const REQUEST_INTERVAL: Duration = Duration::from_millis(12);
+/// Pause between transactions relayed to one peer, below `RATE_PER_SECOND` for the same reason.
+const RELAY_INTERVAL: Duration = Duration::from_millis(15);
+/// Transactions waiting to be relayed to one peer; more are dropped.
+const MAX_RELAY_QUEUE: usize = 10_000;
 
 #[derive(Clone, Debug)]
 pub struct NetConfig {
@@ -83,6 +88,8 @@ pub struct Peer {
     pub inbound: bool,
     dial_addr: Option<String>,
     conn: Arc<SecureConn>,
+    /// Encoded transactions for this peer, sent at a pace it accepts.
+    relay: SyncSender<Arc<Vec<u8>>>,
     info: Mutex<PeerInfo>,
     score: AtomicI32,
     connected: Instant,
@@ -500,12 +507,14 @@ impl Net {
             return;
         }
         conn.set_idle_timeout(IDLE_TIMEOUT);
+        let (relay, relayed) = sync_channel::<Arc<Vec<u8>>>(MAX_RELAY_QUEUE);
         let peer = Arc::new(Peer {
             id: conn.remote,
             addr: remote_addr,
             inbound,
             dial_addr: dial_addr.clone(),
             conn: Arc::clone(&conn),
+            relay,
             info: Mutex::new(PeerInfo {
                 height: their_hello.height,
                 tip: their_hello.tip_hash.clone(),
@@ -543,12 +552,24 @@ impl Net {
                 }
             });
         }
+        {
+            let conn = Arc::clone(&conn);
+            // Ends when the peer is gone and with it the sending side of the queue.
+            std::thread::spawn(move || {
+                for bytes in relayed {
+                    if conn.send(&bytes).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(RELAY_INTERVAL);
+                }
+            });
+        }
         let mut session = Session {
             net: Arc::clone(self),
             peer: Arc::clone(&peer),
             sync: Sync::Idle,
-            tokens: RATE_BURST,
-            refilled: Instant::now(),
+            messages: Bucket::new(),
+            transactions: Bucket::new(),
             window_start: Instant::now(),
             window_bytes: 0,
             last_request: Instant::now(),
@@ -605,8 +626,15 @@ impl Net {
     pub fn broadcast(&self, message: &Message, except: Option<PeerId>) {
         let bytes = message.encode();
         let peers: Vec<Arc<Peer>> = self.peers.lock().unwrap().values().cloned().collect();
+        let paced = matches!(message, Message::NewTx { .. });
+        let bytes = Arc::new(bytes);
         for peer in peers {
             if Some(peer.id) == except {
+                continue;
+            }
+            if paced {
+                // A peer that is this far behind misses the transaction, not a block.
+                let _ = peer.relay.try_send(Arc::clone(&bytes));
                 continue;
             }
             if peer.conn.send(&bytes).is_err() {
@@ -664,13 +692,18 @@ pub fn install_candidate(
     candidate
         .set_checkpoints(guard.chain.checkpoints.clone())
         .map_err(|e| format!("candidate contradicts a checkpoint: {e}"))?;
-    let ancestor = guard.chain.headers.len() - 1 - depth;
-    // Transactions of discarded blocks that the new chain does not contain go back to the pool.
-    let mut pending = guard.pool.clone();
-    for (_, body) in guard.chain.bodies.range(ancestor + 1..) {
-        pending.extend(body.iter().cloned());
+    if depth == 0 {
+        // Only new blocks on top: much cheaper than building the pool anew.
+        pool::remove_used(&candidate, &mut guard.pool);
+    } else {
+        let ancestor = guard.chain.headers.len() - 1 - depth;
+        // Transactions of discarded blocks that the new chain does not contain are pending again.
+        let mut pending = guard.pool.clone();
+        for (_, body) in guard.chain.bodies.range(ancestor + 1..) {
+            pending.extend(body.iter().cloned());
+        }
+        guard.pool = pool::readmit(&candidate, pending, &POOL_LIMITS);
     }
-    guard.pool = pool::readmit(&candidate, pending, &POOL_LIMITS);
     let change = crate::events::between(&guard.chain, &candidate);
     guard.chain = candidate;
     if let Some(event) = change {
@@ -710,12 +743,39 @@ enum Sync {
     },
 }
 
+/// A token bucket for received messages.
+struct Bucket {
+    tokens: f64,
+    refilled: Instant,
+}
+
+impl Bucket {
+    fn new() -> Bucket {
+        Bucket {
+            tokens: RATE_BURST,
+            refilled: Instant::now(),
+        }
+    }
+
+    fn take(&mut self) -> Result<(), Fault> {
+        let elapsed = self.refilled.elapsed().as_secs_f64();
+        self.refilled = Instant::now();
+        self.tokens = (self.tokens + elapsed * RATE_PER_SECOND).min(RATE_BURST);
+        if self.tokens < 1.0 {
+            return Err(fault(20, "message rate limit exceeded"));
+        }
+        self.tokens -= 1.0;
+        Ok(())
+    }
+}
+
 struct Session {
     net: Arc<Net>,
     peer: Arc<Peer>,
     sync: Sync,
-    tokens: f64,
-    refilled: Instant,
+    messages: Bucket,
+    /// Relayed transactions count separately, so that they never crowd out a sync.
+    transactions: Bucket,
     window_start: Instant,
     window_bytes: usize,
     last_request: Instant,
@@ -765,13 +825,9 @@ impl Session {
         }
     }
 
-    /// Token bucket on message count plus a byte budget per window.
+    /// The byte budget per window.
     fn admit(&mut self, size: usize) -> Result<(), Fault> {
         let now = Instant::now();
-        self.tokens = (self.tokens
-            + now.duration_since(self.refilled).as_secs_f64() * RATE_PER_SECOND)
-            .min(RATE_BURST);
-        self.refilled = now;
         if now.duration_since(self.window_start) > BYTES_WINDOW {
             self.window_start = now;
             self.window_bytes = 0;
@@ -780,14 +836,14 @@ impl Session {
         if self.window_bytes > BYTES_PER_WINDOW {
             return Err(fault(30, "bandwidth limit exceeded"));
         }
-        if self.tokens < 1.0 {
-            return Err(fault(20, "message rate limit exceeded"));
-        }
-        self.tokens -= 1.0;
         Ok(())
     }
 
     fn handle(&mut self, message: Message) -> Result<(), Fault> {
+        match &message {
+            Message::NewTx { .. } => self.transactions.take()?,
+            _ => self.messages.take()?,
+        }
         match message {
             Message::Hello(_) => Err(fault(10, "unexpected second hello")),
             Message::Ping { nonce } => {
@@ -798,7 +854,14 @@ impl Session {
             Message::GetHeaders { locator, max } => self.on_get_headers(locator, max),
             Message::GetBlocks { hashes } => self.on_get_blocks(hashes),
             Message::Headers { headers } => self.on_headers(headers),
-            Message::Blocks { blocks } => self.on_blocks(blocks),
+            Message::Blocks { blocks } => {
+                let result = self.on_blocks(blocks);
+                if result.is_err() {
+                    // Whatever went wrong, the next announcement must be able to sync again.
+                    self.sync = Sync::Idle;
+                }
+                result
+            }
             Message::NewBlock { block } => self.on_new_block(block),
             Message::NewTx { tx } => self.on_new_tx(tx),
             Message::GetPeers => {
@@ -1245,6 +1308,7 @@ mod tests {
             pool: Vec::new(),
             journal: None,
             events: Default::default(),
+            view: None,
         }));
         let mut cfg = NetConfig::new("127.0.0.1:0".parse().unwrap());
         cfg.dial_interval = Duration::from_millis(100);
@@ -1417,6 +1481,7 @@ mod tests {
             pool: vec![transfer(1)],
             journal: None,
             events: Default::default(),
+            view: None,
         });
         assert!(install_candidate(&state, Path::new(""), remote).unwrap());
         assert_eq!(state.lock().unwrap().pool, vec![transfer(0), transfer(1)]);
@@ -1602,5 +1667,48 @@ mod tests {
         assert!(b.net.summaries()["peers"][0]["score"].as_i64().unwrap() >= 0);
         a.net.stop();
         b.net.stop();
+    }
+
+    #[test]
+    fn relayed_transactions_are_paced_below_the_rate_limit() {
+        let funded = Keypair::from_seed([7; 32]);
+        let chain = base_chain("net-relay", &funded);
+        let a = node(chain.clone(), &[], |_| {});
+        let conn = raw_peer(&a.net, &chain).unwrap();
+        wait_for("the connection", || a.net.peer_count() == 1);
+        let version = weyachain::PROTOCOL_VERSION;
+        for nonce in 0..100 {
+            let tx = Transaction::transfer("net-relay", version, &funded, [9; 32], 1, 0, nonce);
+            a.net.broadcast(&Message::NewTx { tx }, None);
+        }
+        let started = Instant::now();
+        let mut nonces = Vec::new();
+        while nonces.len() < 100 {
+            if let Message::NewTx { tx } = Message::decode(&conn.recv().unwrap()).unwrap() {
+                nonces.push(tx.as_transfer().unwrap().nonce);
+            }
+        }
+        assert!(nonces.is_sorted(), "a sender's transfers arrive in order");
+        assert!(started.elapsed().as_secs_f64() > 100.0 / RATE_PER_SECOND);
+        a.net.stop();
+    }
+
+    #[test]
+    fn a_peer_that_failed_to_serve_blocks_is_asked_again_later() {
+        let funded = Keypair::from_seed([7; 32]);
+        let base = base_chain("net-retry", &funded);
+        let mut long = base.clone();
+        extend(&mut long, 3, 1);
+        let a = node(base, &[], |_| {});
+        let conn = serve_blocks_up_to(&a.net, &long, 0);
+        conn.send(&Message::Blocks { blocks: vec![] }.encode())
+            .unwrap();
+        let block = long.tip().unwrap();
+        conn.send(&Message::NewBlock { block }.encode()).unwrap();
+        conn.set_idle_timeout(Duration::from_secs(3));
+        let asked = std::iter::from_fn(|| conn.recv().ok())
+            .any(|bytes| matches!(Message::decode(&bytes), Ok(Message::GetHeaders { .. })));
+        assert!(asked, "a new announcement starts a new sync");
+        a.net.stop();
     }
 }

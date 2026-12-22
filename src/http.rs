@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,14 +18,12 @@ const MAX_TARGET_BYTES: usize = 2048;
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// Time a client has to take the whole response.
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(30);
-/// Bodies above `MAX_BODY_BYTES` that may be read at the same time, to bound memory.
-const MAX_LARGE_BODIES: usize = 8;
+/// Requests with bodies above `MAX_BODY_BYTES` in progress at the same time, to bound memory.
+pub const MAX_LARGE_BODIES: usize = 8;
 /// Connections waiting to be told that the server is busy.
 const MAX_REFUSALS: usize = 64;
 /// How long a client may keep sending after its request was refused.
 pub const REFUSAL_PATIENCE: Duration = Duration::from_millis(500);
-
-static LARGE_BODIES: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Request {
     pub method: String,
@@ -52,7 +49,7 @@ pub enum ReadError {
     TooLarge,
     Malformed,
     TimedOut,
-    /// Too many large bodies are being read already.
+    /// Too many large requests are in progress already.
     Busy,
     Closed,
 }
@@ -67,22 +64,6 @@ impl ReadError {
             ReadError::Busy => Some((503, "server busy")),
             ReadError::Closed => None,
         }
-    }
-}
-
-struct LargeBody;
-
-impl LargeBody {
-    fn enter() -> Option<LargeBody> {
-        let place = LargeBody;
-        // Counted first, so that dropping `place` always balances.
-        (LARGE_BODIES.fetch_add(1, Ordering::SeqCst) < MAX_LARGE_BODIES).then_some(place)
-    }
-}
-
-impl Drop for LargeBody {
-    fn drop(&mut self) {
-        LARGE_BODIES.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -113,13 +94,51 @@ fn read_some(
     }
 }
 
-/// Reads one request within `deadline`. Only `POST /blocks` may carry a large body, and only
-/// if `accept_blocks` is set.
-pub fn read_request(
-    stream: &mut TcpStream,
-    accept_blocks: bool,
-    deadline: Duration,
-) -> Result<Request, ReadError> {
+/// A request whose headers have arrived. Limits that depend on the client or the route are
+/// checked here, before anyone waits for the body.
+pub struct Head {
+    pub request: Request,
+    /// Announced size of the body.
+    pub length: usize,
+    /// The part of the body that came with the headers.
+    received: Vec<u8>,
+    until: Instant,
+}
+
+impl Head {
+    /// Whether the body is over the usual size; only a submitted block may be.
+    pub fn is_large(&self, accept_blocks: bool) -> Result<bool, ReadError> {
+        let is_block = accept_blocks
+            && self.request.method == "POST"
+            && matches!(self.request.target.as_str(), "/blocks" | "/v1/blocks");
+        match self.length {
+            0..=MAX_BODY_BYTES => Ok(false),
+            length if is_block && length <= MAX_BLOCK_BODY_BYTES => Ok(true),
+            _ => Err(ReadError::TooLarge),
+        }
+    }
+
+    pub fn read_body(mut self, stream: &mut TcpStream) -> Result<Request, ReadError> {
+        while self.received.len() < self.length {
+            if read_some(stream, &mut self.received, self.until)? == 0 {
+                return Err(ReadError::Malformed);
+            }
+        }
+        self.received.truncate(self.length);
+        self.request.body = self.received;
+        Ok(self.request)
+    }
+}
+
+/// Reads a whole request with a body of the usual size.
+pub fn read_request(stream: &mut TcpStream, deadline: Duration) -> Result<Request, ReadError> {
+    let head = read_head(stream, deadline)?;
+    head.is_large(false)?;
+    head.read_body(stream)
+}
+
+/// Reads up to the end of the headers. `deadline` covers the body as well.
+pub fn read_head(stream: &mut TcpStream, deadline: Duration) -> Result<Head, ReadError> {
     let until = Instant::now() + deadline;
     let mut raw = Vec::new();
     let header_end = loop {
@@ -151,7 +170,7 @@ pub fn read_request(
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.to_owned(), value.trim().to_owned()))
         .collect();
-    let mut request = Request {
+    let request = Request {
         method: method.to_owned(),
         target: target.to_owned(),
         headers,
@@ -161,23 +180,12 @@ pub fn read_request(
         Some(value) => value.parse().map_err(|_| ReadError::Malformed)?,
         None => 0,
     };
-    let is_block = accept_blocks && method == "POST" && matches!(target, "/blocks" | "/v1/blocks");
-    if length > MAX_BODY_BYTES && !(is_block && length <= MAX_BLOCK_BODY_BYTES) {
-        return Err(ReadError::TooLarge);
-    }
-    let _large = if length > MAX_BODY_BYTES {
-        Some(LargeBody::enter().ok_or(ReadError::Busy)?)
-    } else {
-        None
-    };
-    while raw.len() < header_end + length {
-        if read_some(stream, &mut raw, until)? == 0 {
-            return Err(ReadError::Malformed);
-        }
-    }
-    raw.truncate(header_end + length);
-    request.body = raw.split_off(header_end);
-    Ok(request)
+    Ok(Head {
+        request,
+        length,
+        received: raw.split_off(header_end),
+        until,
+    })
 }
 
 /// Writes everything within `deadline`, however slowly the client reads.
@@ -457,7 +465,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || send(TcpStream::connect(addr).unwrap()));
         let (mut stream, _) = listener.accept().unwrap();
-        read_request(&mut stream, false, deadline)
+        read_request(&mut stream, deadline)
     }
 
     #[test]

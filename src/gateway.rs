@@ -3,7 +3,7 @@
 //! sizes. It holds no chain data and no keys; operator routes (`/mine`, `/peers`) never pass.
 
 use crate::events::{self, Event, Hub};
-use crate::http::{self, Cors, SlotGuard, Slots, error_body, write_response};
+use crate::http::{self, Cors, ReadError, SlotGuard, Slots, error_body, write_response};
 use crate::httpc;
 use crate::metrics;
 use std::collections::HashMap;
@@ -146,6 +146,18 @@ fn unversioned(target: &str) -> &str {
     match target.strip_prefix("/v1") {
         Some(rest) if rest.starts_with('/') => rest,
         _ => target,
+    }
+}
+
+/// The address that limits count for. One IPv6 user usually has a whole /64 network.
+fn limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let mut segments = v6.segments();
+            segments[4..].fill(0);
+            IpAddr::from(segments)
+        }
+        v4 => v4,
     }
 }
 
@@ -311,18 +323,26 @@ fn handle(
     limiter: &Mutex<RateLimiter>,
     live: &Live,
     metrics: &metrics::Gateway,
+    large: &Slots,
 ) {
     let peer = stream
         .peer_addr()
         .map(|a| a.ip())
         .unwrap_or(IpAddr::from([0, 0, 0, 0]));
-    let read = http::read_request(&mut stream, config.allow_mining, http::REQUEST_DEADLINE);
-    let origin = read.as_ref().ok().and_then(|r| r.header("origin"));
+    // Without a proxy the client is known now, before it can keep us waiting.
+    let claimed = config.trust_proxy || slot.claim(limit_key(peer));
+    let read = if claimed {
+        http::read_head(&mut stream, http::REQUEST_DEADLINE)
+    } else {
+        Err(ReadError::Closed)
+    };
+    let origin = read.as_ref().ok().and_then(|h| h.request.header("origin"));
     let cors = config.cors.headers(origin);
-    let label = read.as_ref().map_or("other", |request| {
-        let target = unversioned(&request.target);
+    let label = read.as_ref().map_or("other", |head| {
+        let target = unversioned(&head.request.target);
         route_label(target.split('?').next().unwrap_or("/"))
     });
+    let unread = read.as_ref().map_or(true, |head| head.length > 0);
     let reply = |stream: &mut TcpStream, status: u16, body: &[u8], extra: &str| {
         metrics.count(label, status);
         let _ = write_response(
@@ -333,43 +353,75 @@ fn handle(
             &format!("{cors}{extra}"),
         );
     };
-    let request = match &read {
-        Ok(request) => request,
+    // For answers given before the body was read.
+    let refuse = |mut stream: TcpStream, status: u16, message: &str, extra: &str| {
+        reply(&mut stream, status, &error_body(message), extra);
+        if unread {
+            http::close_unread(stream, http::REFUSAL_PATIENCE);
+        }
+    };
+    let retry = "Retry-After: 1\r\n";
+    let head = match read {
+        Ok(head) => head,
+        Err(_) if !claimed => return refuse(stream, 429, "too many connections", retry),
         Err(error) => {
             if let Some((status, message)) = error.response() {
-                reply(&mut stream, status, &error_body(message), "");
-                http::close_unread(stream, http::REFUSAL_PATIENCE);
+                refuse(stream, status, message, "");
             }
             return;
         }
     };
-    let client = client_address(request, peer, config.trust_proxy);
-    if !slot.claim(client) {
-        let body = error_body("too many connections");
-        return reply(&mut stream, 429, &body, "Retry-After: 1\r\n");
+    let client = limit_key(client_address(&head.request, peer, config.trust_proxy));
+    if config.trust_proxy && !slot.claim(client) {
+        return refuse(stream, 429, "too many connections", retry);
     }
-    if request.method == "OPTIONS" {
+    if head.request.method == "OPTIONS" {
         return reply(&mut stream, 204, b"", "");
     }
     if !limiter.lock().unwrap().allow(client, Instant::now()) {
         metrics.count_rate_limited();
-        let body = error_body("rate limit exceeded");
-        return reply(&mut stream, 429, &body, "Retry-After: 1\r\n");
+        return refuse(stream, 429, "rate limit exceeded", retry);
     }
-    let target = unversioned(&request.target);
-    let route = target.split('?').next().unwrap_or("/");
-    if request.method == "GET" && request.target == "/v1/openapi.json" {
+    let is_get = head.request.method == "GET";
+    if is_get && head.request.target == "/v1/openapi.json" {
         return reply(&mut stream, 200, OPENAPI.as_bytes(), "");
     }
-    if !route_allowed(&request.method, route, config.allow_mining) {
-        let known = matches!(request.method.as_str(), "GET" | "POST");
-        let (status, message) = if known {
-            (404, "route not found")
+    let route = unversioned(&head.request.target)
+        .split('?')
+        .next()
+        .unwrap_or("/");
+    if !route_allowed(&head.request.method, route, config.allow_mining) {
+        return if is_get || head.request.method == "POST" {
+            refuse(stream, 404, "route not found", "")
         } else {
-            (405, "method not allowed")
+            refuse(stream, 405, "method not allowed", "")
         };
-        return reply(&mut stream, status, &error_body(message), "");
     }
+    // Held until the request is finished, because the body stays in memory that long.
+    let mut _large = None;
+    match head.is_large(config.allow_mining) {
+        Ok(false) => {}
+        Ok(true) => {
+            _large = large
+                .enter()
+                .and_then(|mut place| place.claim(client).then_some(place));
+            if _large.is_none() {
+                return refuse(stream, 503, "too many large uploads", retry);
+            }
+        }
+        Err(_) => return refuse(stream, 413, "request too large", ""),
+    }
+    let request = match head.read_body(&mut stream) {
+        Ok(request) => request,
+        Err(error) => {
+            if let Some((status, message)) = error.response() {
+                refuse(stream, status, message, "");
+            }
+            return;
+        }
+    };
+    let target = unversioned(&request.target);
+    let route = target.split('?').next().unwrap_or("/");
     if route == "/events" {
         let Ok(hash) = watched_transaction(target) else {
             let body = error_body("tx must be 64 hex characters");
@@ -418,12 +470,13 @@ pub fn serve(listener: TcpListener, metrics_listener: Option<TcpListener>, confi
     let limiter = Mutex::new(RateLimiter::new(config.rate_per_sec, config.burst));
     let slots = Slots::new(config.max_connections, config.max_per_client);
     let live = Live::new(config.upstream.clone());
+    let large = Slots::new(http::MAX_LARGE_BODIES, 1);
     let metrics = Arc::new(metrics::Gateway::default());
     if let Some(listener) = metrics_listener {
         let (metrics, slots, streams) = (Arc::clone(&metrics), slots.clone(), live.streams.clone());
         std::thread::spawn(move || {
             http::serve(listener, Slots::new(16, 16), move |mut stream, _slot| {
-                let read = http::read_request(&mut stream, false, http::REQUEST_DEADLINE);
+                let read = http::read_request(&mut stream, http::REQUEST_DEADLINE);
                 let Ok(request) = read else {
                     return;
                 };
@@ -439,7 +492,7 @@ pub fn serve(listener: TcpListener, metrics_listener: Option<TcpListener>, confi
         });
     }
     http::serve(listener, slots, move |stream, slot| {
-        handle(stream, slot, &config, &limiter, &live, &metrics)
+        handle(stream, slot, &config, &limiter, &live, &metrics, &large)
     });
 }
 
@@ -474,10 +527,12 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let mut buf = [0u8; 8192];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let line = text.lines().next().unwrap_or("").to_owned();
+                let Ok(request) = http::read_head(&mut stream, http::REQUEST_DEADLINE)
+                    .and_then(|head| head.read_body(&mut stream))
+                else {
+                    continue;
+                };
+                let line = format!("{} {} HTTP/1.1", request.method, request.target);
                 log.lock().unwrap().push(line.clone());
                 let body = serde_json::to_vec(&serde_json::json!({"upstream_saw": line})).unwrap();
                 let _ = write!(
@@ -732,7 +787,7 @@ mod tests {
         assert_eq!(call(&mining, "POST", "/transactions", &big).0, 413);
         assert_ne!(call(&mining, "POST", "/blocks", &big).0, 413);
         let closed = start(node, |_| {});
-        assert_eq!(call(&closed, "POST", "/blocks", &big).0, 413);
+        assert_eq!(call(&closed, "POST", "/blocks", &big).0, 404);
     }
 
     #[test]
@@ -812,8 +867,7 @@ mod tests {
             let (hub, transaction) = (node.hub.clone(), Arc::clone(&node.transaction));
             let open = Arc::clone(&node.open);
             let answer = move |mut stream: TcpStream, _slot: SlotGuard| {
-                let Ok(request) = http::read_request(&mut stream, false, http::REQUEST_DEADLINE)
-                else {
+                let Ok(request) = http::read_request(&mut stream, http::REQUEST_DEADLINE) else {
                     return;
                 };
                 if request.target == "/events" {
@@ -983,5 +1037,78 @@ mod tests {
         );
         assert!(text.contains("\nweya_gateway_rate_limited_total 0\n"));
         assert!(text.contains("\nweya_gateway_event_streams 0\n"));
+    }
+
+    /// Opens a request as `client` that announces a body but never sends it.
+    fn unfinished_post(gateway: &str, client: &str, route: &str, length: usize) -> TcpStream {
+        let mut stream = TcpStream::connect(gateway).unwrap();
+        write!(
+            stream,
+            "POST {route} HTTP/1.1\r\nX-Forwarded-For: {client}\r\nContent-Length: {length}\r\n\r\n"
+        )
+        .unwrap();
+        stream
+    }
+
+    /// Status of a complete request as `client`.
+    fn request_as(gateway: &str, client: &str, method: &str, route: &str, body: &[u8]) -> u16 {
+        let mut stream = TcpStream::connect(gateway).unwrap();
+        let mut message = format!(
+            "{method} {route} HTTP/1.1\r\nX-Forwarded-For: {client}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        message.extend_from_slice(body);
+        stream.write_all(&message).unwrap();
+        let mut text = String::new();
+        let _ = stream.read_to_string(&mut text);
+        text.split_whitespace()
+            .nth(1)
+            .map_or(0, |s| s.parse().unwrap())
+    }
+
+    #[test]
+    fn one_client_with_unfinished_requests_leaves_room_for_others() {
+        let (node, _) = fake_node();
+        let gateway = start(node, |c| {
+            c.trust_proxy = true;
+            c.max_connections = 8;
+            c.max_per_client = 2;
+        });
+        let _open: Vec<_> = (0..8)
+            .map(|_| unfinished_post(&gateway, "10.0.0.1", "/transactions", 100))
+            .collect();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(request_as(&gateway, "10.0.0.2", "GET", "/status", b""), 200);
+    }
+
+    #[test]
+    fn slow_large_uploads_of_one_client_do_not_block_other_miners() {
+        let (node, _) = fake_node();
+        let gateway = start(node, |c| {
+            c.trust_proxy = true;
+            c.allow_mining = true;
+        });
+        let _open: Vec<_> = (0..10)
+            .map(|_| unfinished_post(&gateway, "10.0.0.1", "/v1/blocks", 8_000_000))
+            .collect();
+        std::thread::sleep(Duration::from_millis(1000));
+        let block = vec![b'a'; 100_000];
+        let status = request_as(&gateway, "10.0.0.2", "POST", "/v1/blocks", &block);
+        assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn addresses_of_one_ipv6_network_count_as_one_client() {
+        let (node, _) = fake_node();
+        let gateway = start(node, |c| {
+            c.trust_proxy = true;
+            c.burst = 1.0;
+            c.rate_per_sec = 0.001;
+        });
+        let status = |ip: &str| request_as(&gateway, ip, "GET", "/status", b"");
+        assert_eq!(status("2001:db8:1:2::1"), 200);
+        assert_eq!(status("2001:db8:1:2:ffff::9"), 429);
+        assert_eq!(status("2001:db8:1:3::1"), 200);
     }
 }

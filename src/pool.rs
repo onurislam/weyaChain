@@ -211,24 +211,24 @@ impl Journal {
         Ok((journal, pool))
     }
 
-    /// Replays the records. The flag is false if a crash cut the last one short.
+    /// Replays the records. The flag is false if some were unreadable: cut short by a crash, or
+    /// damaged. Pending transactions are not worth keeping a node from starting, so damage only
+    /// costs the affected records; the file is copied aside for inspection.
     fn read(&mut self) -> R<(Vec<Transaction>, bool)> {
         let bytes = fs::read(&self.path)?;
         let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
         let mut live: Vec<Option<Transaction>> = Vec::new();
         let mut positions: HashMap<String, usize> = HashMap::new();
+        let mut damaged = 0;
         for line in bytes[..end]
             .split(|b| *b == b'\n')
             .filter(|l| !l.is_empty())
         {
             self.records += 1;
-            let record = serde_json::from_slice(line).map_err(|error| {
-                format!(
-                    "{} is damaged at record {}: {error}",
-                    self.path.display(),
-                    self.records
-                )
-            })?;
+            let Ok(record) = serde_json::from_slice(line) else {
+                damaged += 1;
+                continue;
+            };
             match record {
                 Record::Add(tx) => {
                     let tx: Transaction = tx;
@@ -242,7 +242,17 @@ impl Journal {
                 }
             }
         }
-        Ok((live.into_iter().flatten().collect(), end == bytes.len()))
+        if damaged > 0 {
+            let aside = self.path.with_extension("jsonl.damaged");
+            eprintln!(
+                "pool: skipped {damaged} damaged record(s) of {}, copy in {}",
+                self.path.display(),
+                aside.display()
+            );
+            fs::write(aside, &bytes)?;
+        }
+        let intact = damaged == 0 && end == bytes.len();
+        Ok((live.into_iter().flatten().collect(), intact))
     }
 
     /// Records an accepted transaction and the one it pushed out. `pool` is the pool after the
@@ -683,17 +693,22 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_middle_record_is_an_error() {
+    fn damaged_records_are_skipped_and_the_file_is_kept_aside() {
         let (chain, files) = (chain(), files("corrupt"));
         let (mut journal, _) = Journal::open(&files.0, &files.1, &chain).unwrap();
         let first = tx(1, 5, 0);
         journal
             .append(&first, None, std::slice::from_ref(&first))
             .unwrap();
-        let mut bytes = b"{broken}\n".to_vec();
+        // what a power loss can leave behind: zeros instead of a record
+        let mut bytes = vec![0; 50];
+        bytes.push(b'\n');
         bytes.extend(fs::read(&files.0).unwrap());
-        fs::write(&files.0, bytes).unwrap();
-        assert!(Journal::open(&files.0, &files.1, &chain).is_err());
+        fs::write(&files.0, &bytes).unwrap();
+        assert_eq!(reopened(&chain, &files), vec![first.clone()]);
+        let aside = files.0.with_extension("jsonl.damaged");
+        assert_eq!(fs::read(aside).unwrap(), bytes);
+        assert_eq!(reopened(&chain, &files), vec![first]);
     }
 
     #[test]

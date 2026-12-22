@@ -455,7 +455,7 @@
       "get": {
         "operationId": "streamEvents",
         "summary": "Live blocks, reorgs and transaction status",
-        "description": "Server-Sent Events. The stream opens with the current tip, also after a reconnect. A block event means that this block is now the tip; blocks in between may be skipped and can be fetched with /block. With tx, transaction events carry a TransactionStatus: once at the start and then on every change, until the transaction has enough confirmations. A comment line arrives every 15 seconds.",
+        "description": "Server-Sent Events. The stream opens with the current tip, also after a reconnect. A block event means that this block is now the tip; blocks in between may be skipped and can be fetched with /block. With tx, transaction events carry a TransactionStatus: once at the start and then on every change, until the transaction has enough confirmations. A comment line arrives every 15 seconds. A reorg that happens while a client is disconnected is not sent later, so after a reconnect clients compare the hashes of the blocks they rely on.",
         "parameters": [
           {
             "name": "tx",

@@ -126,7 +126,9 @@ impl Hub {
             inner.reorgs += 1;
             inner.last_reorg_depth = *depth;
         }
-        inner.latest = Some(event);
+        // Kept as a plain block: a later subscriber only needs to know where the tip is.
+        let (Event::Block { height, hash } | Event::Reorg { height, hash, .. }) = event;
+        inner.latest = Some(Event::Block { height, hash });
     }
 
     /// Number of reorgs published so far, and the depth of the last one.
@@ -317,5 +319,17 @@ mod tests {
         hub.publish(block(4));
         drop(hub);
         let _ = server;
+    }
+
+    #[test]
+    fn an_old_reorg_is_not_replayed_to_a_new_subscriber() {
+        let hub = Hub::new(1);
+        hub.publish(Event::Reorg {
+            fork_height: 3,
+            depth: 2,
+            height: 6,
+            hash: format!("{:064x}", 6),
+        });
+        assert_eq!(hub.subscribe().unwrap().1, Some(block(6)));
     }
 }

@@ -16,10 +16,10 @@ mod miner;
 mod p2p;
 mod pool;
 mod store;
+mod view;
 
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -60,13 +60,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Whether `POST /mine` is served (devnet tool; off by default on testnet and mainnet).
-static MINE_ENDPOINT: AtomicBool = AtomicBool::new(true);
 /// Coinbase address used by `/mine` and `/mining-job` when the request names none.
 static DEFAULT_MINER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn apply_config(cfg: &config::NodeConfig) {
-    MINE_ENDPOINT.store(cfg.enable_mine_endpoint, Ordering::SeqCst);
     if let Some(address) = &cfg.miner_address {
         let _ = DEFAULT_MINER.set(address.clone());
     }
@@ -103,7 +100,7 @@ static ALLOCATOR: counting::Counting = counting::Counting;
 
 #[cfg(test)]
 fn live_heap_bytes() -> i64 {
-    counting::LIVE.load(Ordering::Relaxed)
+    counting::LIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Clone)]
@@ -114,6 +111,8 @@ struct NodeState {
     journal: Option<pool::Journal>,
     /// Told about every change of `chain`.
     events: events::Hub,
+    /// The last snapshot for slow requests.
+    view: Option<Arc<view::View>>,
 }
 
 /// Confirmations after which clients show a transaction as final. A display hint, not a
@@ -126,6 +125,14 @@ const MAX_RPC_CONNECTIONS: usize = 512;
 struct RpcAccess {
     cors: http::Cors,
     operator: OperatorAccess,
+    /// Whether `POST /mine` is served (devnet tool; off by default on testnet and mainnet).
+    mine_endpoint: bool,
+    /// Bounds the memory for submitted blocks.
+    large: http::Slots,
+}
+
+fn large_requests() -> http::Slots {
+    http::Slots::new(http::MAX_LARGE_BODIES, http::MAX_LARGE_BODIES)
 }
 
 /// Access to the operator routes `/mine`, `/peers` and `/metrics`.
@@ -150,6 +157,8 @@ impl RpcAccess {
                 // Loopback is no exception: a proxy on the same machine may forward anything.
                 None => OperatorAccess::Closed,
             },
+            mine_endpoint: cfg.enable_mine_endpoint,
+            large: large_requests(),
         }
     }
 
@@ -196,6 +205,7 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         pool,
         journal: Some(journal),
         events: Default::default(),
+        view: None,
     }));
     let identity = load_or_create_node_key(&node_key_path(&path))?;
     let mut net_config = p2p::NetConfig::new(cfg.p2p_bind);
@@ -257,7 +267,14 @@ fn handle_http(
     path: &Path,
     access: &RpcAccess,
 ) -> std::io::Result<()> {
-    let read = http::read_request(&mut stream, true, http::REQUEST_DEADLINE);
+    // Held until the request is finished, because the body stays in memory that long.
+    let mut _large = None;
+    let read = http::read_head(&mut stream, http::REQUEST_DEADLINE).and_then(|head| {
+        if head.is_large(true)? {
+            _large = Some(access.large.enter().ok_or(http::ReadError::Busy)?);
+        }
+        head.read_body(&mut stream)
+    });
     let origin = read.as_ref().ok().and_then(|r| r.header("origin"));
     let cors = access.cors.headers(origin);
     let respond = |stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]| {
@@ -361,8 +378,8 @@ fn handle_http(
             }
         }
         ("GET", "/pending") => {
-            let guard = state.lock().unwrap();
-            json_response(200, &serde_json::to_value(&guard.pool).unwrap())
+            let view = view::View::of(&mut state.lock().unwrap());
+            return respond(&mut stream, 200, "application/json", view.json());
         }
         ("GET", "/pool-status") => {
             let guard = state.lock().unwrap();
@@ -380,12 +397,11 @@ fn handle_http(
                     &serde_json::to_vec(&serde_json::json!({"error":"address query parameter (32-byte hex miner address for the coinbase) is required"})).unwrap(),
                 );
             };
-            let guard = state.lock().unwrap();
-            let transactions = pool::valid_pool_prefix(&guard.chain, &guard.pool);
-            match make_block_template(&guard.chain, miner, transactions) {
+            let view = view::View::of(&mut state.lock().unwrap());
+            match make_block_template(&view.chain, miner, view.selected().to_vec()) {
                 Ok(block) => json_response(
                     200,
-                    &serde_json::json!({"header":block.header,"transactions":block.transactions,"chain_id":guard.chain.chain_id,"protocol_version":guard.chain.protocol_version}),
+                    &serde_json::json!({"header":block.header,"transactions":block.transactions,"chain_id":view.chain.chain_id,"protocol_version":view.chain.protocol_version}),
                 ),
                 Err(error) => json_response(500, &serde_json::json!({"error":error})),
             }
@@ -454,7 +470,7 @@ fn handle_http(
                                 guard.events.publish(event);
                             }
                             p2p::announce_block(&block);
-                            if let Err(error) = save_pool(&mut guard) {
+                            if let Err(error) = save_chain(&mut guard.chain, path) {
                                 return respond(
                                     &mut stream,
                                     500,
@@ -465,7 +481,7 @@ fn handle_http(
                                     .unwrap(),
                                 );
                             }
-                            match save_chain(&mut guard.chain, path) {
+                            match save_pool(&mut guard) {
                                 Ok(()) => json_response(
                                     200,
                                     &serde_json::json!({"accepted":true,"height":guard.chain.height().unwrap_or(0),"tip_hash":hex::encode(guard.chain.tip().unwrap().header.hash()),"fork_choice":true}),
@@ -489,7 +505,7 @@ fn handle_http(
                             Ok(()) => {
                                 p2p::announce_block(&block);
                                 publish_tip(&guard);
-                                if let Err(error) = drop_used(&mut guard) {
+                                if let Err(error) = save_chain(&mut guard.chain, path) {
                                     return respond(
                                         &mut stream,
                                         500,
@@ -500,7 +516,7 @@ fn handle_http(
                                         .unwrap(),
                                     );
                                 }
-                                match save_chain(&mut guard.chain, path) {
+                                match drop_used(&mut guard) {
                                     Ok(()) => json_response(
                                         200,
                                         &serde_json::json!({"accepted":true,"height":guard.chain.height().unwrap_or(0),"tip_hash":hex::encode(guard.chain.tip().unwrap().header.hash())}),
@@ -546,7 +562,7 @@ fn handle_http(
                 }
             }
         }
-        ("POST", "/mine") if !MINE_ENDPOINT.load(Ordering::SeqCst) => {
+        ("POST", "/mine") if !access.mine_endpoint => {
             json_response(404, &serde_json::json!({"error":"route not found"}))
         }
         ("POST", "/mine") => {
@@ -572,7 +588,7 @@ fn handle_http(
                         }
                         publish_tip(&guard);
                         let confirmed = pool.len();
-                        if let Err(error) = drop_used(&mut guard) {
+                        if let Err(error) = save_chain(&mut guard.chain, path) {
                             return respond(
                                 &mut stream,
                                 500,
@@ -583,7 +599,7 @@ fn handle_http(
                                 .unwrap(),
                             );
                         }
-                        match save_chain(&mut guard.chain, path) {
+                        match drop_used(&mut guard) {
                             Ok(()) => json_response(
                                 200,
                                 &serde_json::json!({"height":guard.chain.height().unwrap_or(0),"tip_hash":hex::encode(guard.chain.tip().unwrap().header.hash()),"confirmed_transactions":confirmed}),
@@ -612,15 +628,12 @@ fn handle_http(
         ("GET", "/transaction") => {
             let values = query_values(query);
             match values.get("hash").and_then(|s| parse_address(s).ok()) {
-                Some(hash) => {
-                    let guard = state.lock().unwrap();
-                    match transaction_status(&guard, path, &hash) {
-                        Ok((status, body)) => json_response(status, &body),
-                        Err(error) => {
-                            json_response(500, &serde_json::json!({"error":error.to_string()}))
-                        }
+                Some(hash) => match transaction_status(&state, path, &hash) {
+                    Ok((status, body)) => json_response(status, &body),
+                    Err(error) => {
+                        json_response(500, &serde_json::json!({"error":error.to_string()}))
                     }
-                }
+                },
                 None => json_response(
                     400,
                     &serde_json::json!({"error":"hash query parameter must be 64 hex characters"}),
@@ -645,11 +658,12 @@ fn handle_http(
 /// Where a transaction stands: confirmed on the local chain, pending, or unknown. A pruned node
 /// knows only the transactions of the blocks it keeps.
 fn transaction_status(
-    state: &NodeState,
+    state: &Mutex<NodeState>,
     path: &Path,
     hash: &[u8; 32],
 ) -> Result<(u16, serde_json::Value), Box<dyn std::error::Error>> {
     let id = hex::encode(hash);
+    let mut state = state.lock().unwrap();
     let found = if path.as_os_str().is_empty() {
         None
     } else {
@@ -664,7 +678,9 @@ fn transaction_status(
             serde_json::json!({"hash":id,"status":"confirmed","height":height,"block_hash":hex::encode(entry.hash),"confirmations":confirmations}),
         ));
     }
-    if state.pool.iter().any(|tx| tx.hash() == *hash) {
+    let view = view::View::of(&mut state);
+    drop(state);
+    if view.is_pending(hash) {
         return Ok((200, serde_json::json!({"hash":id,"status":"pending"})));
     }
     Ok((404, serde_json::json!({"hash":id,"status":"unknown"})))
@@ -1043,8 +1059,15 @@ fn save_chain(chain: &mut Chain, path: &Path) -> Result<(), Box<dyn std::error::
     if path.as_os_str().is_empty() {
         return Ok(());
     }
-    store::shared(path)?.save(chain)?;
+    let store = store::shared(path)?;
+    store.save(chain)?;
     chain.release_saved_bodies();
+    for height in chain.missing_window_bodies() {
+        let hash = chain.headers.get(height).ok_or("missing header")?.hash;
+        if let Some(body) = store.read_body(&hash)? {
+            chain.restore_body(height, body);
+        }
+    }
     Ok(())
 }
 
@@ -1168,6 +1191,8 @@ impl RpcAccess {
         RpcAccess {
             cors: http::Cors::Any,
             operator: OperatorAccess::Open,
+            mine_endpoint: true,
+            large: large_requests(),
         }
     }
 }
@@ -1242,6 +1267,7 @@ mod api_tests {
             pool: vec![first],
             journal: None,
             events: Default::default(),
+            view: None,
         };
         let next = Transaction::transfer(
             "pool-test",
@@ -1353,6 +1379,7 @@ mod api_tests {
             pool: vec![valid, invalid],
             journal: None,
             events: Default::default(),
+            view: None,
         };
         assert_eq!(pool::valid_pool_prefix(&state.chain, &state.pool).len(), 1);
     }
@@ -1375,6 +1402,7 @@ mod api_tests {
             pool: Vec::new(),
             journal: None,
             events: Default::default(),
+            view: None,
         }
     }
 
@@ -1509,6 +1537,7 @@ mod api_tests {
             pool: Vec::new(),
             journal: None,
             events: Default::default(),
+            view: None,
         });
         let error = p2p::install_candidate(&state, Path::new(""), remote.clone()).unwrap_err();
         assert!(error.contains("exceeds the limit"), "{error}");
@@ -1520,6 +1549,7 @@ mod api_tests {
             pool: Vec::new(),
             journal: None,
             events: Default::default(),
+            view: None,
         });
         assert!(p2p::install_candidate(&state, Path::new(""), remote).unwrap());
         assert_eq!(state.lock().unwrap().chain.height().unwrap(), 3);
@@ -1538,6 +1568,7 @@ mod api_tests {
             pool: Vec::new(),
             journal: None,
             events: Default::default(),
+            view: None,
         });
         let error = p2p::install_candidate(&state, Path::new(""), remote).unwrap_err();
         assert!(error.contains("checkpoint"), "{error}");
@@ -1609,6 +1640,7 @@ mod api_tests {
             pool: Vec::new(),
             journal: None,
             events: Default::default(),
+            view: None,
         }));
         let body = serde_json::to_vec(&block).unwrap();
         let path = Path::new("");
@@ -1667,6 +1699,7 @@ mod api_tests {
             pool: vec![tx.clone()],
             journal: None,
             events: Default::default(),
+            view: None,
         }));
         let get = |target: &str| call(&state, &path, "GET", target);
         let pending = serde_json::json!({"hash": hash, "status": "pending"});
@@ -1723,7 +1756,7 @@ mod api_tests {
             ("api-old-full", store::Pruning::Full, 200),
             (
                 "api-old-pruned",
-                store::Pruning::Pruned { keep_blocks: 17 },
+                store::Pruning::Pruned { keep_blocks: 22 },
                 410,
             ),
         ] {
@@ -1744,6 +1777,7 @@ mod api_tests {
                 pool: Vec::new(),
                 journal: None,
                 events: Default::default(),
+                view: None,
             }));
             let (status, body) = call(&state, &path, "GET", "/block?height=10");
             assert_eq!(status, expected, "{name}");
@@ -1759,7 +1793,8 @@ mod api_tests {
 
     #[test]
     fn the_mine_endpoint_follows_the_configuration() {
-        fn post_mine() -> u16 {
+        fn post_mine(cfg: &config::NodeConfig) -> u16 {
+            let access = RpcAccess::new(cfg);
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap().to_string();
             let (_, chain) = deep_fork_pair(0);
@@ -1768,10 +1803,11 @@ mod api_tests {
                 pool: Vec::new(),
                 journal: None,
                 events: Default::default(),
+                view: None,
             }));
             std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                let _ = handle_http(stream, state, Path::new(""), &RpcAccess::open());
+                let _ = handle_http(stream, state, Path::new(""), &access);
             });
             httpc::request(
                 &addr,
@@ -1786,12 +1822,8 @@ mod api_tests {
         let enabled = devnet_config(Path::new("."), &[]);
         let disabled = devnet_config(Path::new("."), &[("ENABLE_MINE_ENDPOINT", "0")]);
         assert!(enabled.enable_mine_endpoint && !disabled.enable_mine_endpoint);
-        apply_config(&disabled);
-        let off = post_mine();
-        apply_config(&enabled);
-        let on = post_mine();
-        assert_eq!(off, 404);
-        assert_eq!(on, 200);
+        assert_eq!(post_mine(&disabled), 404);
+        assert_eq!(post_mine(&enabled), 200);
     }
 
     #[test]
@@ -1849,6 +1881,7 @@ mod api_tests {
             pool: Vec::new(),
             journal: None,
             events: Default::default(),
+            view: None,
         });
         assert!(!p2p::install_candidate(&state, Path::new(""), local).unwrap());
         let mut other = remote;
@@ -1866,6 +1899,7 @@ mod api_tests {
             pool: Vec::new(),
             journal: None,
             events: Default::default(),
+            view: None,
         }));
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
@@ -1921,6 +1955,7 @@ mod api_tests {
             pool: Vec::new(),
             journal: None,
             events: Default::default(),
+            view: None,
         }));
         let path = store::tests::temp_db("big-block").with_extension("json");
         let (status, reply) = call_with_body(&state, &path, "POST", "/blocks", Some(&body));
@@ -1967,6 +2002,7 @@ mod api_tests {
             pool: Vec::new(),
             journal: None,
             events: Default::default(),
+            view: None,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2021,6 +2057,7 @@ mod api_tests {
             )],
             journal: None,
             events: Default::default(),
+            view: None,
         };
         let text = metrics::node(&state, 2, 5);
         let has = |line: &str| assert!(text.lines().any(|l| l == line), "{line}\n{text}");
@@ -2050,7 +2087,7 @@ mod api_tests {
             let addr = listener.local_addr().unwrap();
             std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let _ = http::read_request(&mut stream, false, http::REQUEST_DEADLINE);
+                let _ = http::read_request(&mut stream, http::REQUEST_DEADLINE);
                 let _ = http::write_response(&mut stream, status, "text/plain", b"", "");
             });
             command_healthcheck(&[format!("{addr}/health")])
@@ -2058,5 +2095,67 @@ mod api_tests {
         assert!(answer(200).is_ok());
         assert!(answer(502).unwrap_err().to_string().contains("502"));
         assert!(command_healthcheck(&["127.0.0.1:1".into()]).is_err());
+    }
+
+    #[test]
+    fn a_running_node_can_undo_as_much_as_a_restarted_one() {
+        let params = weyachain::chain::ChainParams {
+            max_reorg_depth: 10,
+            ..TEST_PARAMS
+        };
+        let genesis = make_genesis(0, vec![([1; 32], 10)], &test_coin(), params).unwrap();
+        let version = weyachain::PROTOCOL_VERSION;
+        let mut chain =
+            Chain::new_with_coin("window".into(), version, genesis, test_coin(), params).unwrap();
+        for _ in 0..50 {
+            let block = make_block(&chain, [1; 32], Vec::new()).unwrap();
+            chain.add_block(block).unwrap();
+        }
+        let path = store::tests::temp_db("window").with_extension("json");
+        save_chain(&mut chain, &path).unwrap();
+        // shorter chains with more work may lower the tip again and again
+        for height in [40, 30, 20] {
+            chain = chain.rewound(height).unwrap();
+            save_chain(&mut chain, &path).unwrap();
+        }
+        let restarted = load_chain_read_only(&path, store::VerifyMode::Normal).unwrap();
+        assert_eq!(chain.bodies_in_memory(), restarted.bodies_in_memory());
+        assert!(chain.rewound(10).is_ok());
+    }
+
+    #[test]
+    fn cached_answers_follow_the_pool_and_the_chain() {
+        let alice = Keypair::from_seed([53; 32]);
+        let version = weyachain::PROTOCOL_VERSION;
+        let genesis = genesis_block(0, vec![(alice.address(), 10)]).unwrap();
+        let state = Arc::new(Mutex::new(NodeState {
+            chain: new_chain("view".into(), version, genesis).unwrap(),
+            pool: Vec::new(),
+            journal: None,
+            events: Default::default(),
+            view: None,
+        }));
+        let path = Path::new("");
+        let job = format!("/mining-job?address={}", "ab".repeat(32));
+        let count = |target: &str, key: &str| {
+            let (status, body) = call(&state, path, "GET", target);
+            assert_eq!(status, 200);
+            let list = if key.is_empty() { &body } else { &body[key] };
+            list.as_array().unwrap().len()
+        };
+        assert_eq!((count(&job, "transactions"), count("/pending", "")), (1, 0));
+        let tx = Transaction::transfer("view", version, &alice, [9; 32], 5, 0, 0);
+        let status = format!("/transaction?hash={}", hex::encode(tx.hash()));
+        assert_eq!(call(&state, path, "GET", &status).0, 404);
+        let body = serde_json::to_vec(&tx).unwrap();
+        assert_eq!(
+            call_with_body(&state, path, "POST", "/transactions", Some(&body)).0,
+            202
+        );
+        assert_eq!((count(&job, "transactions"), count("/pending", "")), (2, 1));
+        assert_eq!(call(&state, path, "GET", &status).1["status"], "pending");
+        let mine = format!("/mine?address={}", "ab".repeat(32));
+        assert_eq!(call(&state, path, "POST", &mine).0, 200);
+        assert_eq!((count(&job, "transactions"), count("/pending", "")), (1, 0));
     }
 }

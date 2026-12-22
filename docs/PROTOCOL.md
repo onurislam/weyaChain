@@ -90,7 +90,7 @@ Startup does not replay the chain. It checks schema, network identity, block lin
 
 ### Networks, history modes, process roles (node-local)
 
-Each network has its own genesis and chain ID (`<prefix>-<network>-<generation>`; devnet is free-form). Testnet and mainnet genesis blocks are pinned by hash in the binary, and a database remembers its network. History modes: `archive` (all bodies and the address index), `full` (all bodies), `pruned` (last `keep_blocks` bodies, at least `max_reorg_depth + coinbase_maturity + 10`; older heights keep only headers, genesis body is always kept). A pruned node validates new blocks normally but cannot serve old bodies or replay from genesis; it answers with fewer blocks than asked, which is not penalised. The gateway and miner are RPC clients and hold no chain data.
+Each network has its own genesis and chain ID (`<prefix>-<network>-<generation>`; devnet is free-form). Testnet and mainnet genesis blocks are pinned by hash in the binary, and a database remembers its network. History modes: `archive` (all bodies and the address index), `full` (all bodies), `pruned` (last `keep_blocks` bodies, at least `2 * max_reorg_depth + coinbase_maturity + 10`; older heights keep only headers, genesis body is always kept). A pruned node validates new blocks normally but cannot serve old bodies or replay from genesis; it answers with fewer blocks than asked, which is not penalised. The gateway and miner are RPC clients and hold no chain data.
 
 ## State root (protocol v3)
 

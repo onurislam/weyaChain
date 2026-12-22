@@ -132,9 +132,12 @@ impl Pruning {
                         .into(),
                 );
             };
-            if *keep_blocks < window {
+            // A shorter chain with more work can lower the tip by a whole reorg, and the next
+            // reorg must still be possible from there.
+            let needed = window.saturating_add(params.max_reorg_depth);
+            if *keep_blocks < needed {
                 return Err(format!(
-                    "keep_blocks {keep_blocks} is too small: this chain needs at least {window}"
+                    "keep_blocks {keep_blocks} is too small: this chain needs at least {needed}"
                 )
                 .into());
             }
@@ -1411,7 +1414,7 @@ pub(crate) mod tests {
         let funded = Keypair::from_seed([31; 32]);
         let path = temp_db("pruned");
         let mut chain = prune_chain("store-pruned", &funded);
-        let keep = 17;
+        let keep = 22;
         let store =
             Store::open_with(&path, options(Pruning::Pruned { keep_blocks: keep })).unwrap();
         store.save(&chain).unwrap();
@@ -1477,12 +1480,12 @@ pub(crate) mod tests {
             ..PRUNE_PARAMS
         };
         assert!(
-            Pruning::Pruned { keep_blocks: 32 }
+            Pruning::Pruned { keep_blocks: 52 }
                 .validate(&params)
                 .is_err()
         );
         assert!(
-            Pruning::Pruned { keep_blocks: 33 }
+            Pruning::Pruned { keep_blocks: 53 }
                 .validate(&params)
                 .is_ok()
         );
@@ -1534,7 +1537,7 @@ pub(crate) mod tests {
             params,
         )
         .unwrap();
-        for _ in 0..60 {
+        for _ in 0..100 {
             grow(&mut chain, &funded, 1);
         }
         let store = Store::open_with(
@@ -1546,8 +1549,12 @@ pub(crate) mod tests {
         .unwrap();
         store.save(&chain).unwrap();
         let loaded = store.load(VerifyMode::Normal).unwrap();
-        assert!(loaded.rewound(40).is_ok(), "keep_blocks {smallest}");
-        assert_eq!(smallest, 50);
+        let lower = loaded.rewound(80).unwrap();
+        // a shorter chain with more work took over: the next deep reorg still works
+        store.save(&lower).unwrap();
+        let loaded = store.load(VerifyMode::Normal).unwrap();
+        assert!(loaded.rewound(60).is_ok(), "keep_blocks {smallest}");
+        assert_eq!(smallest, 70);
     }
 
     #[test]
@@ -1585,7 +1592,7 @@ pub(crate) mod tests {
             same_state(&chain, &store.load(VerifyMode::Replay).unwrap());
             // full → pruned
             store
-                .set_pruning(Pruning::Pruned { keep_blocks: 17 })
+                .set_pruning(Pruning::Pruned { keep_blocks: 22 })
                 .unwrap();
             assert!(
                 store.set_pruning(Pruning::Full).is_err(),
@@ -1593,7 +1600,7 @@ pub(crate) mod tests {
             );
             assert!(store.set_pruning(Pruning::Archive).is_err());
         }
-        let store = Store::open_with(&path, options(Pruning::Pruned { keep_blocks: 17 })).unwrap();
+        let store = Store::open_with(&path, options(Pruning::Pruned { keep_blocks: 22 })).unwrap();
         assert_eq!(
             store.load(VerifyMode::Normal).unwrap().state_root(),
             chain.state_root()

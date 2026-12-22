@@ -364,6 +364,22 @@ impl Chain {
         }
     }
 
+    /// Heights whose bodies a reorg may need but which are not in memory. That happens when the
+    /// tip moved down: they were released while it was higher.
+    pub fn missing_window_bodies(&self) -> Vec<u64> {
+        let (Some(window), Ok(tip)) = (self.params.body_window(), self.height()) else {
+            return Vec::new();
+        };
+        ((tip + 1).saturating_sub(window).max(1)..=tip)
+            .filter(|height| !self.bodies.contains_key(height))
+            .collect()
+    }
+
+    /// Puts the stored body of a block of this chain back into memory.
+    pub fn restore_body(&mut self, height: u64, body: Vec<Transaction>) {
+        self.bodies.insert(height, Arc::new(body));
+    }
+
     /// Block locator for headers-first sync: tip, then exponentially sparser ancestors, genesis last.
     pub fn locator(&self) -> Vec<Hash> {
         let mut out = Vec::new();
@@ -619,7 +635,7 @@ impl Chain {
             },
             transactions: probe,
         };
-        self.apply_body(&block).map(|_| ())
+        self.apply_body(&block, true).map(|_| ())
     }
 
     pub fn validate_block_pow_candidate(&self, block: &Block) -> Result<(), ChainError> {
@@ -690,7 +706,7 @@ impl Chain {
         {
             return Err(ChainError::CheckpointMismatch);
         }
-        let state = self.apply_body(block)?;
+        let state = self.apply_body(block, true)?;
         if state.root() != block.header.state_root {
             return Err(ChainError::BadStateRoot);
         }
@@ -698,14 +714,16 @@ impl Chain {
     }
 
     /// State root a block with these transactions would commit to, applied on top of the tip.
-    /// Used to build block templates; the header fields other than `index` are not looked at.
+    /// Used to build block templates from transactions whose signatures were checked when they
+    /// entered the pool, so they are not checked again here. The header fields other than `index`
+    /// are not looked at.
     pub fn state_root_after(&self, block: &Block) -> Result<Hash, ChainError> {
-        Ok(self.apply_body(block)?.root())
+        Ok(self.apply_body(block, false)?.root())
     }
 
     /// Everything about a block that depends on its transactions: coinbase, signatures, nonces,
     /// funds, fees, maturing rewards. Returns the resulting state.
-    fn apply_body(&self, block: &Block) -> Result<StateTree, ChainError> {
+    fn apply_body(&self, block: &Block, check_signatures: bool) -> Result<StateTree, ChainError> {
         let mut transactions = block.transactions.iter();
         let Some(Transaction::Coinbase(coinbase)) = transactions.next() else {
             return Err(ChainError::MissingCoinbase);
@@ -738,7 +756,7 @@ impl Chain {
             let Transaction::Transfer(tx) = tx else {
                 return Err(ChainError::UnexpectedTransactionKind);
             };
-            if !tx.verify_signature() {
+            if check_signatures && !tx.verify_signature() {
                 return Err(ChainError::InvalidSignature);
             }
             if tx.chain_id != self.chain_id {
