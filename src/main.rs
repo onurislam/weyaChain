@@ -1260,24 +1260,56 @@ mod api_tests {
         let bob = Keypair::from_seed([52; 32]);
         let chain = new_chain(
             "pool-test".into(),
-            3,
+            weyachain::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 20)]).unwrap(),
         )
         .unwrap();
-        let first = Transaction::transfer("pool-test", 3, &alice, bob.address(), 12, 0, 0);
+        let first = Transaction::transfer(
+            "pool-test",
+            weyachain::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            12,
+            0,
+            0,
+        );
         let state = NodeState {
             chain: chain.clone(),
             pool: vec![first],
             pool_path: None,
         };
-        let next = Transaction::transfer("pool-test", 3, &alice, bob.address(), 8, 0, 1);
+        let next = Transaction::transfer(
+            "pool-test",
+            weyachain::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            8,
+            0,
+            1,
+        );
         assert!(validate_pending(&state, &next).is_ok());
-        let overspend = Transaction::transfer("pool-test", 3, &alice, bob.address(), 9, 0, 1);
+        let overspend = Transaction::transfer(
+            "pool-test",
+            weyachain::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            9,
+            0,
+            1,
+        );
         assert!(matches!(
             validate_pending(&state, &overspend),
             Err(ChainError::InsufficientFunds)
         ));
-        let skipped_nonce = Transaction::transfer("pool-test", 3, &alice, bob.address(), 1, 0, 2);
+        let skipped_nonce = Transaction::transfer(
+            "pool-test",
+            weyachain::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            1,
+            0,
+            2,
+        );
         assert!(matches!(
             validate_pending(&state, &skipped_nonce),
             Err(ChainError::BadNonce)
@@ -1290,11 +1322,19 @@ mod api_tests {
         let bob = Keypair::from_seed([72; 32]);
         let chain = new_chain(
             "pool-persist".into(),
-            3,
+            weyachain::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 20)]).unwrap(),
         )
         .unwrap();
-        let tx = Transaction::transfer("pool-persist", 3, &alice, bob.address(), 5, 0, 0);
+        let tx = Transaction::transfer(
+            "pool-persist",
+            weyachain::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            5,
+            0,
+            0,
+        );
         let path = std::env::temp_dir().join(format!(
             "blockchain-pool-{}-{}.json",
             std::process::id(),
@@ -1304,7 +1344,7 @@ mod api_tests {
         assert_eq!(load_pending_pool(&path, &chain).unwrap(), vec![tx]);
         let empty_chain = new_chain(
             "pool-persist-empty".into(),
-            3,
+            weyachain::PROTOCOL_VERSION,
             genesis_block(0, vec![]).unwrap(),
         )
         .unwrap();
@@ -1318,12 +1358,28 @@ mod api_tests {
         let bob = Keypair::from_seed([54; 32]);
         let chain = new_chain(
             "template-test".into(),
-            3,
+            weyachain::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 10)]).unwrap(),
         )
         .unwrap();
-        let valid = Transaction::transfer("template-test", 3, &alice, bob.address(), 10, 0, 0);
-        let invalid = Transaction::transfer("template-test", 3, &alice, bob.address(), 1, 0, 2);
+        let valid = Transaction::transfer(
+            "template-test",
+            weyachain::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            10,
+            0,
+            0,
+        );
+        let invalid = Transaction::transfer(
+            "template-test",
+            weyachain::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            1,
+            0,
+            2,
+        );
         let state = NodeState {
             chain,
             pool: vec![valid, invalid],
@@ -1339,8 +1395,14 @@ mod api_tests {
         };
         let genesis = make_genesis(0, funds.to_vec(), &test_coin(), params).unwrap();
         NodeState {
-            chain: Chain::new_with_coin("fee-test".into(), 3, genesis, test_coin(), params)
-                .unwrap(),
+            chain: Chain::new_with_coin(
+                "fee-test".into(),
+                weyachain::PROTOCOL_VERSION,
+                genesis,
+                test_coin(),
+                params,
+            )
+            .unwrap(),
             pool: Vec::new(),
             pool_path: None,
         }
@@ -1352,9 +1414,9 @@ mod api_tests {
         let b = Keypair::from_seed([72; 32]);
         let dest = [9; 32];
         let mut state = fee_state(&[(a.address(), 100), (b.address(), 100)], 1);
-        let a0 = Transaction::transfer("fee-test", 3, &a, dest, 1, 2, 0);
-        let a1 = Transaction::transfer("fee-test", 3, &a, dest, 1, 50, 1); // rich fee, but nonce 1
-        let b0 = Transaction::transfer("fee-test", 3, &b, dest, 1, 10, 0);
+        let a0 = Transaction::transfer("fee-test", weyachain::PROTOCOL_VERSION, &a, dest, 1, 2, 0);
+        let a1 = Transaction::transfer("fee-test", weyachain::PROTOCOL_VERSION, &a, dest, 1, 50, 1); // rich fee, but nonce 1
+        let b0 = Transaction::transfer("fee-test", weyachain::PROTOCOL_VERSION, &b, dest, 1, 10, 0);
         state.pool = vec![a0.clone(), a1.clone(), b0.clone()];
         let order = valid_pool_prefix(&state);
         // b0 (fee 10) beats a0 (fee 2); a1 unlocks only after a0, then outbids nothing left.
@@ -1365,19 +1427,51 @@ mod api_tests {
     fn pending_validation_enforces_min_fee_and_reserves_fees() {
         let a = Keypair::from_seed([73; 32]);
         let state = fee_state(&[(a.address(), 25)], 5);
-        let low = Transaction::transfer("fee-test", 3, &a, [9; 32], 1, 4, 0);
+        let low = Transaction::transfer(
+            "fee-test",
+            weyachain::PROTOCOL_VERSION,
+            &a,
+            [9; 32],
+            1,
+            4,
+            0,
+        );
         assert!(matches!(
             validate_pending(&state, &low),
             Err(ChainError::FeeTooLow)
         ));
         let mut state = state;
-        let first = Transaction::transfer("fee-test", 3, &a, [9; 32], 10, 5, 0);
+        let first = Transaction::transfer(
+            "fee-test",
+            weyachain::PROTOCOL_VERSION,
+            &a,
+            [9; 32],
+            10,
+            5,
+            0,
+        );
         validate_pending(&state, &first).unwrap();
         state.pool.push(first);
         // 15 already reserved (10 + 5) of 25; 5 + 5 more fits exactly, 6 + 5 does not.
-        let fits = Transaction::transfer("fee-test", 3, &a, [9; 32], 5, 5, 1);
+        let fits = Transaction::transfer(
+            "fee-test",
+            weyachain::PROTOCOL_VERSION,
+            &a,
+            [9; 32],
+            5,
+            5,
+            1,
+        );
         validate_pending(&state, &fits).unwrap();
-        let too_much = Transaction::transfer("fee-test", 3, &a, [9; 32], 6, 5, 1);
+        let too_much = Transaction::transfer(
+            "fee-test",
+            weyachain::PROTOCOL_VERSION,
+            &a,
+            [9; 32],
+            6,
+            5,
+            1,
+        );
         assert!(matches!(
             validate_pending(&state, &too_much),
             Err(ChainError::InsufficientFunds)
@@ -1388,7 +1482,15 @@ mod api_tests {
     fn mining_template_coinbase_includes_fees() {
         let a = Keypair::from_seed([74; 32]);
         let mut state = fee_state(&[(a.address(), 100)], 1);
-        state.pool = vec![Transaction::transfer("fee-test", 3, &a, [9; 32], 1, 3, 0)];
+        state.pool = vec![Transaction::transfer(
+            "fee-test",
+            weyachain::PROTOCOL_VERSION,
+            &a,
+            [9; 32],
+            1,
+            3,
+            0,
+        )];
         let pool = valid_pool_prefix(&state);
         let block = make_block_template(&state.chain, [8; 32], pool).unwrap();
         let Transaction::Coinbase(cb) = &block.transactions[0] else {
@@ -1407,8 +1509,14 @@ mod api_tests {
             ..TEST_PARAMS
         };
         let genesis = make_genesis(0, vec![([1; 32], 10)], &test_coin(), params).unwrap();
-        let mut local =
-            Chain::new_with_coin("deep".into(), 3, genesis, test_coin(), params).unwrap();
+        let mut local = Chain::new_with_coin(
+            "deep".into(),
+            weyachain::PROTOCOL_VERSION,
+            genesis,
+            test_coin(),
+            params,
+        )
+        .unwrap();
         let mut remote = local.clone();
         for _ in 0..2 {
             local
@@ -1508,7 +1616,7 @@ mod api_tests {
         std::fs::remove_dir_all(&dir).ok();
         let cfg = devnet_config(&dir, &[]);
         let created = load_or_initialize_chain(&cfg).unwrap();
-        assert_eq!(created.chain_id, "browser-first-local-devnet-v2");
+        assert_eq!(created.chain_id, "weya-devnet-1");
         let again = load_or_initialize_chain(&cfg).unwrap();
         assert_eq!(again.state_root(), created.state_root());
         // a history mode that cannot work with the chain parameters is refused at startup

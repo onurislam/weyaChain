@@ -181,7 +181,14 @@ mod tests {
             decimals: 2,
         };
         let genesis = genesis_block(difficulty, vec![], &coin, params).unwrap();
-        let chain = Chain::new_with_coin("miner-test".into(), 3, genesis, coin, params).unwrap();
+        let chain = Chain::new_with_coin(
+            "miner-test".into(),
+            weyachain::PROTOCOL_VERSION,
+            genesis,
+            coin,
+            params,
+        )
+        .unwrap();
         let state = Arc::new(Mutex::new(NodeState {
             chain,
             pool: Vec::new(),

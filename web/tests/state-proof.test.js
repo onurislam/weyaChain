@@ -27,7 +27,7 @@ for (const bad of vectors.invalid_proofs) {
 }
 
 // Hash building blocks use the documented domains.
-assert.equal(Buffer.from(vectors.domains.leaf, 'hex').toString('latin1'), 'BLOCKCHAIN-CORE-STATE-LEAF\x00\x01');
+assert.equal(Buffer.from(vectors.domains.leaf, 'hex').toString('latin1'), 'WEYACHAIN-STATE-LEAF\x00\x01');
 assert.equal(hex(await nodeHash(new Uint8Array(32), new Uint8Array(32))).length, 64);
 assert.equal(hex(await leafHash(new Uint8Array(32), new Uint8Array(16))).length, 64);
 

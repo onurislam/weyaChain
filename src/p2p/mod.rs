@@ -1156,7 +1156,14 @@ mod tests {
 
     fn base_chain(chain_id: &str, funded: &Keypair) -> Chain {
         let genesis = genesis_block(0, vec![(funded.address(), 1000)], &coin(), PARAMS).unwrap();
-        Chain::new_with_coin(chain_id.into(), 3, genesis, coin(), PARAMS).unwrap()
+        Chain::new_with_coin(
+            chain_id.into(),
+            weyachain::PROTOCOL_VERSION,
+            genesis,
+            coin(),
+            PARAMS,
+        )
+        .unwrap()
     }
 
     fn extend(chain: &mut Chain, blocks: usize, miner: u8) {
@@ -1234,7 +1241,15 @@ mod tests {
         wait_for("B to receive the gossiped block", || b.height() == 21);
 
         // a transaction submitted on B reaches A's pool
-        let tx = Transaction::transfer("net-sync", 3, &funded, [9; 32], 5, 0, 0);
+        let tx = Transaction::transfer(
+            "net-sync",
+            weyachain::PROTOCOL_VERSION,
+            &funded,
+            [9; 32],
+            5,
+            0,
+            0,
+        );
         {
             let mut guard = b.state.lock().unwrap();
             crate::validate_pending(&guard, &tx).unwrap();

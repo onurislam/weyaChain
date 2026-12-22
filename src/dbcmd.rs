@@ -155,12 +155,18 @@ mod tests {
         };
         let funded = Keypair::from_seed([81; 32]);
         let genesis = genesis_block(0, vec![(funded.address(), 100_000)], &coin, PARAMS).unwrap();
-        let mut chain =
-            Chain::new_with_coin("migration-test".into(), 3, genesis, coin, PARAMS).unwrap();
+        let mut chain = Chain::new_with_coin(
+            "migration-test".into(),
+            weyachain::PROTOCOL_VERSION,
+            genesis,
+            coin,
+            PARAMS,
+        )
+        .unwrap();
         for i in 0..blocks {
             let tx = Transaction::transfer(
                 "migration-test",
-                3,
+                weyachain::PROTOCOL_VERSION,
                 &funded,
                 [(i % 200) as u8 + 5; 32],
                 3,

@@ -20,9 +20,9 @@ pub const MAINNET_GENESIS_JSON: &str = include_str!("../networks/mainnet.json");
 /// Pinned genesis block hashes of the embedded networks. A change to a genesis file (or to the
 /// consensus encoding it is built with) is a new chain and must be a conscious edit here.
 pub const TESTNET_GENESIS_HASH: &str =
-    "00006f10ba63b73c4b52b00bd97df14c0ab0303802d6d7d425999f8f8d7e7d1c";
+    "0000e80d5c7a2d03c6cb0540ef111047991a784990bb8946d9c42cd2144461bc";
 pub const MAINNET_GENESIS_HASH: &str =
-    "0000055f4f97d90f3d5f7363638c78a5b8d7fc069ef440b788b1bdb73f2978fb";
+    "000000f2dfdfcf57c3ad800f6e806ef6a8bf165bae2dc87b5e24ed796def1977";
 
 pub const DEFAULT_KEEP_BLOCKS: u64 = 2880;
 
@@ -74,7 +74,7 @@ impl Network {
     }
 }
 
-/// `<prefix>-<network>-<generation>` for testnet and mainnet, e.g. `brc-testnet-1`. The
+/// `<prefix>-<network>-<generation>` for testnet and mainnet, e.g. `weya-testnet-1`. The
 /// generation goes up when a network is reset, which invalidates every old signed transaction.
 pub fn valid_chain_id(network: Network, chain_id: &str) -> bool {
     if network == Network::Devnet {
@@ -582,17 +582,14 @@ mod tests {
 
     #[test]
     fn chain_id_format_distinguishes_networks_and_generations() {
-        assert!(valid_chain_id(Network::Testnet, "brc-testnet-1"));
+        assert!(valid_chain_id(Network::Testnet, "weya-testnet-1"));
         assert!(valid_chain_id(Network::Testnet, "my-proj-testnet-12"));
-        assert!(valid_chain_id(Network::Mainnet, "brc-mainnet-1"));
-        assert!(!valid_chain_id(Network::Mainnet, "brc-testnet-1"));
-        assert!(!valid_chain_id(Network::Testnet, "brc-testnet"));
-        assert!(!valid_chain_id(Network::Testnet, "brc-testnet-x"));
-        assert!(!valid_chain_id(Network::Testnet, "BRC-testnet-1"));
-        assert!(valid_chain_id(
-            Network::Devnet,
-            "browser-first-local-devnet-v2"
-        ));
+        assert!(valid_chain_id(Network::Mainnet, "weya-mainnet-1"));
+        assert!(!valid_chain_id(Network::Mainnet, "weya-testnet-1"));
+        assert!(!valid_chain_id(Network::Testnet, "weya-testnet"));
+        assert!(!valid_chain_id(Network::Testnet, "weya-testnet-x"));
+        assert!(!valid_chain_id(Network::Testnet, "WEYA-testnet-1"));
+        assert!(valid_chain_id(Network::Devnet, "weya-devnet-1"));
         assert!(!valid_chain_id(Network::Devnet, " "));
     }
 
@@ -602,11 +599,20 @@ mod tests {
         let mainnet = resolve(None, &env_of(&[("NETWORK", "mainnet")]), &[]).unwrap();
         let t = build_genesis_chain(&testnet).unwrap();
         let m = build_genesis_chain(&mainnet).unwrap();
-        assert_eq!(t.chain_id, "brc-testnet-1");
-        assert_eq!(m.chain_id, "brc-mainnet-1");
+        assert_eq!(t.chain_id, "weya-testnet-1");
+        assert_eq!(m.chain_id, "weya-mainnet-1");
         assert_ne!(t.blocks[0].header.hash(), m.blocks[0].header.hash());
         assert_eq!(hex::encode(t.blocks[0].header.hash()), TESTNET_GENESIS_HASH);
         assert_eq!(hex::encode(m.blocks[0].header.hash()), MAINNET_GENESIS_HASH);
+        for chain in [&t, &m] {
+            assert_eq!(chain.coin.name, "Weya");
+            assert_eq!(chain.coin.symbol, "WEYA");
+            assert_eq!(chain.coin.decimals, 6);
+            assert!(
+                chain.blocks[0].transactions.is_empty(),
+                "public networks start without allocations"
+            );
+        }
         // a chain from the other network is refused by the pin
         assert!(check_pinned_genesis(Network::Testnet, &m).is_err());
         assert!(check_pinned_genesis(Network::Mainnet, &t).is_err());
@@ -622,7 +628,7 @@ mod tests {
         };
         assert_eq!(
             build_genesis_chain(&devnet).unwrap().chain_id,
-            "browser-first-local-devnet-v2"
+            "weya-devnet-1"
         );
     }
 }

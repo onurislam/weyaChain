@@ -29,7 +29,7 @@ async function waitForApi() {
 }
 function signTransaction(from, to, amount, nonce) {
   const message = Buffer.concat([
-    Buffer.from('BLOCKCHAIN-CORE-TX\0'), TX_KIND_TRANSFER, le(Buffer.byteLength(chainId), 8), Buffer.from(chainId), le(protocolVersion, 4),
+    Buffer.from('WEYACHAIN-TX\0'), TX_KIND_TRANSFER, le(Buffer.byteLength(chainId), 8), Buffer.from(chainId), le(protocolVersion, 4),
     from.address, from.pubkey, to.address, le(amount, 8), le(FEE, 8), le(nonce, 8),
   ]);
   return { type: 'transfer', chain_id: chainId, protocol_version: protocolVersion, from: [...from.address], pubkey: [...from.pubkey], to: [...to.address], amount, fee: FEE, nonce, signature: crypto.sign(null, message, from.privateKey).toString('hex') };
@@ -37,32 +37,32 @@ function signTransaction(from, to, amount, nonce) {
 // Coinbase (kind 0x02): hash = SHA256(HASH_DOMAIN || 0x02 || len(chain_id) u64 || chain_id || pv u32 || height u64 || to || amount u64)
 function coinbaseHash(tx) {
   return sha(Buffer.concat([
-    Buffer.from('BLOCKCHAIN-CORE-TX-HASH\0\x01'), Buffer.from([0x02]), le(Buffer.byteLength(tx.chain_id), 8), Buffer.from(tx.chain_id),
+    Buffer.from('WEYACHAIN-TX-HASH\0\x01'), Buffer.from([0x02]), le(Buffer.byteLength(tx.chain_id), 8), Buffer.from(tx.chain_id),
     le(tx.protocol_version, 4), le(tx.height, 8), Buffer.from(tx.to), le(tx.amount, 8),
   ]));
 }
 function txHash(tx) {
   if (tx.type === 'coinbase') return coinbaseHash(tx);
   const body = Buffer.concat([
-    Buffer.from('BLOCKCHAIN-CORE-TX\0'), TX_KIND_TRANSFER, le(Buffer.byteLength(tx.chain_id), 8), Buffer.from(tx.chain_id), le(tx.protocol_version, 4),
+    Buffer.from('WEYACHAIN-TX\0'), TX_KIND_TRANSFER, le(Buffer.byteLength(tx.chain_id), 8), Buffer.from(tx.chain_id), le(tx.protocol_version, 4),
     Buffer.from(tx.from), Buffer.from(tx.pubkey), Buffer.from(tx.to), le(tx.amount, 8), le(tx.fee, 8), le(tx.nonce, 8),
-    Buffer.from('BLOCKCHAIN-CORE-TX-HASH\0\x01'), Buffer.from(tx.signature, 'hex'),
+    Buffer.from('WEYACHAIN-TX-HASH\0\x01'), Buffer.from(tx.signature, 'hex'),
   ]);
   return sha(body);
 }
 function merkleRoot(txs) {
   if (!txs.length) return Buffer.alloc(32);
-  let layer = txs.map((tx) => sha(Buffer.concat([Buffer.from('BLOCKCHAIN-CORE-MERKLE-LEAF\0\x01'), txHash(tx)])));
+  let layer = txs.map((tx) => sha(Buffer.concat([Buffer.from('WEYACHAIN-MERKLE-LEAF\0\x01'), txHash(tx)])));
   while (layer.length > 1) {
     const next = [];
-    for (let i = 0; i < layer.length; i += 2) next.push(sha(Buffer.concat([Buffer.from('BLOCKCHAIN-CORE-MERKLE-NODE\0\x01'), layer[i], layer[i + 1] || layer[i]])));
+    for (let i = 0; i < layer.length; i += 2) next.push(sha(Buffer.concat([Buffer.from('WEYACHAIN-MERKLE-NODE\0\x01'), layer[i], layer[i + 1] || layer[i]])));
     layer = next;
   }
   return layer[0];
 }
 function headerHash(header) {
   return sha(Buffer.concat([
-    Buffer.from('BLOCKCHAIN-CORE-BLOCK\0\x03'), le(header.index, 8), Buffer.from(header.prev_hash), Buffer.from(header.merkle_root), Buffer.from(header.state_root),
+    Buffer.from('WEYACHAIN-BLOCK\0\x03'), le(header.index, 8), Buffer.from(header.prev_hash), Buffer.from(header.merkle_root), Buffer.from(header.state_root),
     le(header.timestamp, 8), Buffer.from(header.target, 'hex'), le(header.nonce, 8),
   ]));
 }

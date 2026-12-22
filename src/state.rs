@@ -22,8 +22,8 @@ pub type Key = [u8; 32];
 pub type Value = [u8; 16];
 
 pub const EMPTY: Hash = [0u8; 32];
-pub const LEAF_DOMAIN: &[u8] = b"BLOCKCHAIN-CORE-STATE-LEAF\0\x01";
-pub const NODE_DOMAIN: &[u8] = b"BLOCKCHAIN-CORE-STATE-NODE\0\x01";
+pub const LEAF_DOMAIN: &[u8] = b"WEYACHAIN-STATE-LEAF\0\x01";
+pub const NODE_DOMAIN: &[u8] = b"WEYACHAIN-STATE-NODE\0\x01";
 
 /// Encodes an account; `None` for the empty account (0, 0), which is not stored.
 pub fn account_value(balance: u64, nonce: u64) -> Option<Value> {

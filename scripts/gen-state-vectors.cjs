@@ -8,8 +8,8 @@ const path = require('node:path');
 
 const sha = (b) => crypto.createHash('sha256').update(b).digest();
 const text = (s) => Buffer.from(s, 'utf8');
-const LEAF = Buffer.concat([text('BLOCKCHAIN-CORE-STATE-LEAF'), Buffer.from([0x00, 0x01])]);
-const NODE = Buffer.concat([text('BLOCKCHAIN-CORE-STATE-NODE'), Buffer.from([0x00, 0x01])]);
+const LEAF = Buffer.concat([text('WEYACHAIN-STATE-LEAF'), Buffer.from([0x00, 0x01])]);
+const NODE = Buffer.concat([text('WEYACHAIN-STATE-NODE'), Buffer.from([0x00, 0x01])]);
 const EMPTY = Buffer.alloc(32);
 const hex = (b) => b.toString('hex');
 const le64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };

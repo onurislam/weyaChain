@@ -21,7 +21,7 @@ for (let i = 0; i < transfers.length; i++) {
   const before = await (await fetch(new URL(`balance?address=${recipient.toString('hex')}`, api))).json();
   const tx = { type: 'transfer', chain_id: status.chain_id, protocol_version: status.protocol_version, from: [...from], pubkey: [...publicKey], to: [...recipient], amount, fee: status.min_fee, nonce: account.nonce + i, signature: '' };
   const chain = Buffer.from(tx.chain_id);
-  const message = Buffer.concat([Buffer.from('BLOCKCHAIN-CORE-TX\0'), Buffer.from([0x01]), le(chain.length, 8), chain, le(tx.protocol_version, 4), from, publicKey, recipient, le(tx.amount, 8), le(tx.fee, 8), le(tx.nonce, 8)]);
+  const message = Buffer.concat([Buffer.from('WEYACHAIN-TX\0'), Buffer.from([0x01]), le(chain.length, 8), chain, le(tx.protocol_version, 4), from, publicKey, recipient, le(tx.amount, 8), le(tx.fee, 8), le(tx.nonce, 8)]);
   tx.signature = sign(null, message, privateKey).toString('hex');
   const accepted = await fetch(new URL('transactions', api), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(tx) });
   assert.equal(accepted.status, 202, await accepted.text());

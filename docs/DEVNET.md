@@ -1,7 +1,7 @@
 # Local multi-node devnet
 
 The local Compose environment runs one primary node and two peer nodes on the
-`browser-first-local-devnet-v2` chain. The devnet starts at an 8-bit PoW target (retargets every 10 blocks toward 30 s blocks, never easier than the start)
+`weya-devnet-1` chain. The devnet starts at an 8-bit PoW target (retargets every 10 blocks toward 30 s blocks, never easier than the start)
 and pays a placeholder test-coin block reward plus transaction fees (genesis `block_reward`/`min_fee`/`coinbase_maturity`, no real value; rewards are spendable after `coinbase_maturity` blocks); it is intended for local integration testing only.
 Coin metadata and chain parameters are committed into the genesis hash. After changing the genesis file, reset the devnet volumes; data created under the previous genesis is refused with `genesis mismatch`.
 

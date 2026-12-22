@@ -47,7 +47,7 @@ const ACCOUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("accounts")
 const TX_INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tx_index");
 const ADDR_INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("addr_index");
 
-const DIGEST_DOMAIN: &[u8] = b"BLOCKCHAIN-CORE-STORE-ACCOUNT\0\x01";
+const DIGEST_DOMAIN: &[u8] = b"WEYACHAIN-STORE-ACCOUNT\0\x01";
 
 /// How thoroughly a stored chain is checked when it is loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1032,7 +1032,14 @@ mod tests {
 
     fn fresh_chain(id: &str, funded: &Keypair) -> Chain {
         let genesis = genesis_block(0, vec![(funded.address(), 100_000)], &coin(), PARAMS).unwrap();
-        Chain::new_with_coin(id.into(), 3, genesis, coin(), PARAMS).unwrap()
+        Chain::new_with_coin(
+            id.into(),
+            weyachain::PROTOCOL_VERSION,
+            genesis,
+            coin(),
+            PARAMS,
+        )
+        .unwrap()
     }
 
     /// Appends one block carrying a transfer from `from` to a new address.
@@ -1040,7 +1047,7 @@ mod tests {
         let nonce = chain.nonce(&from.address());
         let tx = Transaction::transfer(
             &chain.chain_id,
-            3,
+            weyachain::PROTOCOL_VERSION,
             from,
             [(chain.blocks.len() % 250) as u8 + 3; 32],
             7 + miner as u64,
@@ -1331,7 +1338,14 @@ mod tests {
     fn prune_chain(id: &str, funded: &Keypair) -> Chain {
         let genesis =
             genesis_block(0, vec![(funded.address(), 100_000)], &coin(), PRUNE_PARAMS).unwrap();
-        Chain::new_with_coin(id.into(), 3, genesis, coin(), PRUNE_PARAMS).unwrap()
+        Chain::new_with_coin(
+            id.into(),
+            weyachain::PROTOCOL_VERSION,
+            genesis,
+            coin(),
+            PRUNE_PARAMS,
+        )
+        .unwrap()
     }
 
     fn options(pruning: Pruning) -> StoreOptions {
@@ -1463,8 +1477,14 @@ mod tests {
             .unwrap();
         let funded = Keypair::from_seed([33; 32]);
         let genesis = genesis_block(0, vec![(funded.address(), 100_000)], &coin(), params).unwrap();
-        let mut chain =
-            Chain::new_with_coin("store-deep-reorg".into(), 3, genesis, coin(), params).unwrap();
+        let mut chain = Chain::new_with_coin(
+            "store-deep-reorg".into(),
+            weyachain::PROTOCOL_VERSION,
+            genesis,
+            coin(),
+            params,
+        )
+        .unwrap();
         for _ in 0..60 {
             grow(&mut chain, &funded, 1);
         }

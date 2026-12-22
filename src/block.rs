@@ -105,7 +105,7 @@ pub struct Block {
 impl BlockHeader {
     pub fn hash(&self) -> Hash {
         let mut bytes = Vec::with_capacity(21 + 8 + 32 + 32 + 32 + 8 + 32 + 8);
-        bytes.extend_from_slice(b"BLOCKCHAIN-CORE-BLOCK\0\x03");
+        bytes.extend_from_slice(b"WEYACHAIN-BLOCK\0\x03");
         bytes.extend_from_slice(&self.index.to_le_bytes());
         bytes.extend_from_slice(&self.prev_hash);
         bytes.extend_from_slice(&self.merkle_root);
@@ -141,7 +141,7 @@ pub fn merkle_root(txs: &[Transaction]) -> Hash {
     let mut layer: Vec<Hash> = txs
         .iter()
         .map(|t| {
-            let mut leaf = b"BLOCKCHAIN-CORE-MERKLE-LEAF\0\x01".to_vec();
+            let mut leaf = b"WEYACHAIN-MERKLE-LEAF\0\x01".to_vec();
             leaf.extend_from_slice(&t.hash());
             sha256(&leaf)
         })
@@ -157,7 +157,7 @@ pub fn merkle_root(txs: &[Transaction]) -> Hash {
                 layer[i]
             };
             let mut buf = Vec::with_capacity(64);
-            buf.extend_from_slice(b"BLOCKCHAIN-CORE-MERKLE-NODE\0\x01");
+            buf.extend_from_slice(b"WEYACHAIN-MERKLE-NODE\0\x01");
             buf.extend_from_slice(&left);
             buf.extend_from_slice(&right);
             next.push(sha256(&buf));
