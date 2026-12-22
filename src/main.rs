@@ -5,6 +5,7 @@ use std::fs;
 use std::fs::File;
 use weyachain::block::{BlockHeader, current_timestamp, mine_block};
 use weyachain::{Address, Chain, Keypair, NodeKey, Transaction};
+mod api;
 mod config;
 mod dbcmd;
 mod events;
@@ -14,6 +15,7 @@ mod httpc;
 mod metrics;
 mod miner;
 mod p2p;
+mod places;
 mod pool;
 mod store;
 mod view;
@@ -129,6 +131,7 @@ struct RpcAccess {
     mine_endpoint: bool,
     /// Bounds the memory for submitted blocks.
     large: http::Slots,
+    sizes: api::Sizes,
 }
 
 fn large_requests() -> http::Slots {
@@ -159,6 +162,7 @@ impl RpcAccess {
             },
             mine_endpoint: cfg.enable_mine_endpoint,
             large: large_requests(),
+            sizes: Default::default(),
         }
     }
 
@@ -211,6 +215,7 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     net_config.max_outbound = cfg.max_outbound.unwrap_or(net_config.max_outbound);
     net_config.max_per_subnet = cfg.max_per_subnet.unwrap_or(net_config.max_per_subnet);
     net_config.addrbook_path = Some(peers_path(&path));
+    net_config.places = cfg.places_db.clone();
     let net = p2p::Net::start(net_config, identity, Arc::clone(&state), path.clone())?;
     println!(
         "P2P listening on {} (node id {})",
@@ -324,32 +329,10 @@ fn handle_http(
                 &serde_json::json!({"chain_id": guard.chain.chain_id, "protocol_version": guard.chain.protocol_version, "height": guard.chain.height().unwrap_or(0), "tip_hash": hex::encode(guard.chain.tip().map(|b| b.header.hash()).unwrap_or([0;32])), "state_root": hex::encode(guard.chain.state_root()), "pending_transactions": guard.pool.len(), "coin": guard.chain.coin, "block_reward": guard.chain.params.block_reward, "min_fee": guard.chain.params.min_fee, "target_block_time": guard.chain.params.target_block_time, "coinbase_maturity": guard.chain.params.coinbase_maturity, "confirmations_required": CONFIRMATIONS_REQUIRED}),
             )
         }
-        ("GET", "/block") => {
-            let values = query_values(query);
-            match values.get("height").and_then(|s| s.parse::<u64>().ok()) {
-                Some(height) => {
-                    let guard = state.lock().unwrap();
-                    if guard.chain.header(height).is_none() {
-                        json_response(404, &serde_json::json!({"error":"block not found"}))
-                    } else {
-                        match stored_block(&guard.chain, path, height) {
-                            Ok(Some(block)) => {
-                                json_response(200, &serde_json::to_value(&block).unwrap())
-                            }
-                            Ok(None) => json_response(
-                                410,
-                                &serde_json::json!({"error":"block body was pruned on this node"}),
-                            ),
-                            Err(error) => json_response(500, &serde_json::json!({"error":error})),
-                        }
-                    }
-                }
-                None => json_response(
-                    400,
-                    &serde_json::json!({"error":"height query parameter is required"}),
-                ),
-            }
-        }
+        ("GET", "/block") => json_answer(api::block(&state, path, query)),
+        ("GET", "/blocks") => json_answer(api::blocks(&state, path, &access.sizes, query)),
+        ("GET", "/address") => json_answer(api::address(&state, path, query)),
+        ("GET", "/network") => json_answer(api::network(&state)),
         ("GET", "/balance") | ("GET", "/nonce") => {
             let values = query_values(query);
             match values.get("address").and_then(|s| parse_address(s).ok()) {
@@ -390,7 +373,7 @@ fn handle_http(
             match view.page(after.as_ref()) {
                 Some((page, next)) => json_response(
                     200,
-                    &serde_json::json!({"transactions": page, "next": next.map(hex::encode)}),
+                    &serde_json::json!({"transactions": api::transactions_json(page, api::wants_signatures(query, true)), "next": next.map(hex::encode)}),
                 ),
                 None => json_response(
                     410,
@@ -642,21 +625,7 @@ fn handle_http(
                 ),
             }
         }
-        ("GET", "/transaction") => {
-            let values = query_values(query);
-            match values.get("hash").and_then(|s| parse_address(s).ok()) {
-                Some(hash) => match transaction_status(&state, path, &hash) {
-                    Ok((status, body)) => json_response(status, &body),
-                    Err(error) => {
-                        json_response(500, &serde_json::json!({"error":error.to_string()}))
-                    }
-                },
-                None => json_response(
-                    400,
-                    &serde_json::json!({"error":"hash query parameter must be 64 hex characters"}),
-                ),
-            }
-        }
+        ("GET", "/transaction") => json_answer(api::transaction(&state, path, query)),
         ("GET", "/peers") => json_response(200, &p2p::peer_summaries()),
         ("GET", "/metrics") => {
             let (inbound, outbound) = p2p::peer_counts();
@@ -670,37 +639,6 @@ fn handle_http(
         _ => json_response(405, &serde_json::json!({"error":"method not allowed"})),
     };
     respond(&mut stream, response.0, &response.1, &response.2)
-}
-
-/// Where a transaction stands: confirmed on the local chain, pending, or unknown. A pruned node
-/// knows only the transactions of the blocks it keeps.
-fn transaction_status(
-    state: &Mutex<NodeState>,
-    path: &Path,
-    hash: &[u8; 32],
-) -> Result<(u16, serde_json::Value), Box<dyn std::error::Error>> {
-    let id = hex::encode(hash);
-    let mut state = state.lock().unwrap();
-    let found = if path.as_os_str().is_empty() {
-        None
-    } else {
-        store::shared(path)?.find_tx(hash)?
-    };
-    if let Some((height, _)) = found
-        && let Some(entry) = state.chain.headers.get(height)
-    {
-        let confirmations = state.chain.height()? - height + 1;
-        return Ok((
-            200,
-            serde_json::json!({"hash":id,"status":"confirmed","height":height,"block_hash":hex::encode(entry.hash),"confirmations":confirmations}),
-        ));
-    }
-    let view = view::View::of(&mut state);
-    drop(state);
-    if view.is_pending(hash) {
-        return Ok((200, serde_json::json!({"hash":id,"status":"pending"})));
-    }
-    Ok((404, serde_json::json!({"hash":id,"status":"unknown"})))
 }
 
 fn admit_error_response(error: &pool::AdmitError) -> (u16, String, Vec<u8>) {
@@ -888,6 +826,10 @@ fn query_values(query: &str) -> HashMap<String, String> {
         .filter_map(|pair| pair.split_once('='))
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect()
+}
+
+fn json_answer((status, value): api::Answer) -> (u16, String, Vec<u8>) {
+    json_response(status, &value)
 }
 
 fn json_response(status: u16, value: &serde_json::Value) -> (u16, String, Vec<u8>) {
@@ -1219,6 +1161,7 @@ impl RpcAccess {
             operator: OperatorAccess::Open,
             mine_endpoint: true,
             large: large_requests(),
+            sizes: Default::default(),
         }
     }
 }
@@ -1728,12 +1671,15 @@ mod api_tests {
             view: None,
         }));
         let get = |target: &str| call(&state, &path, "GET", target);
-        let pending = serde_json::json!({"hash": hash, "status": "pending"});
+        let content = serde_json::json!(tx);
+        let pending =
+            serde_json::json!({"hash": hash, "status": "pending", "transaction": content});
         assert_eq!(get(&target), (200, pending.clone()));
 
         let mut chain = start.clone();
         let block = make_block(&chain, [1; 32], vec![tx]).unwrap();
         let block_hash = hex::encode(block.header.hash());
+        let timestamp = block.header.timestamp;
         chain.add_block(block).unwrap();
         for confirmations in 1..=3 {
             if confirmations > 1 {
@@ -1748,6 +1694,7 @@ mod api_tests {
             let expected = serde_json::json!({
                 "hash": hash, "status": "confirmed", "height": 1,
                 "block_hash": block_hash, "confirmations": confirmations,
+                "timestamp": timestamp, "transaction": content,
             });
             assert_eq!(get(&target), (200, expected));
         }

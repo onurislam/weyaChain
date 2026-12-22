@@ -35,16 +35,21 @@ pub struct Hello {
     pub cumulative_work: String,
     /// Address other peers may dial to reach this node, if it accepts inbound connections.
     pub listen_addr: Option<String>,
+    /// Software version, for display only.
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Message {
     Hello(Hello),
+    /// `height` is that of the sender's chain, also in `Pong`.
     Ping {
         nonce: u64,
+        height: u64,
     },
     Pong {
         nonce: u64,
+        height: u64,
     },
     /// Headers following the best locator entry we share.
     GetHeaders {
@@ -92,13 +97,15 @@ impl Message {
         let mut out = Vec::new();
         match self {
             Message::Hello(hello) => return serde_json::to_vec(hello).unwrap_or_default(),
-            Message::Ping { nonce } => {
+            Message::Ping { nonce, height } => {
                 out.push(PING);
                 out.extend_from_slice(&nonce.to_le_bytes());
+                out.extend_from_slice(&height.to_le_bytes());
             }
-            Message::Pong { nonce } => {
+            Message::Pong { nonce, height } => {
                 out.push(PONG);
                 out.extend_from_slice(&nonce.to_le_bytes());
+                out.extend_from_slice(&height.to_le_bytes());
             }
             Message::GetHeaders { locator, max } => {
                 out.push(GET_HEADERS);
@@ -148,8 +155,18 @@ impl Message {
                     .map(Message::Hello)
                     .map_err(|error| malformed(&error));
             }
-            PING => decode(fields, |r| Ok(Message::Ping { nonce: r.u64()? })),
-            PONG => decode(fields, |r| Ok(Message::Pong { nonce: r.u64()? })),
+            PING => decode(fields, |r| {
+                Ok(Message::Ping {
+                    nonce: r.u64()?,
+                    height: r.u64()?,
+                })
+            }),
+            PONG => decode(fields, |r| {
+                Ok(Message::Pong {
+                    nonce: r.u64()?,
+                    height: r.u64()?,
+                })
+            }),
             GET_HEADERS => decode(fields, |r| {
                 Ok(Message::GetHeaders {
                     max: r.u32()?,
@@ -220,9 +237,16 @@ mod tests {
                 tip_hash: "11".into(),
                 cumulative_work: "2".into(),
                 listen_addr: Some("host:1".into()),
+                version: Some("0.1.0".into()),
             }),
-            Message::Ping { nonce: 1 },
-            Message::Pong { nonce: 2 },
+            Message::Ping {
+                nonce: 1,
+                height: 7,
+            },
+            Message::Pong {
+                nonce: 2,
+                height: 8,
+            },
             Message::GetHeaders {
                 locator: vec![[1; 32], [2; 32]],
                 max: 500,
@@ -273,7 +297,7 @@ mod tests {
         let Ok(Message::Hello(hello)) = Message::decode(old) else {
             panic!("not a hello")
         };
-        assert_eq!(hello.p2p_version, 2);
+        assert_eq!((hello.p2p_version, hello.version), (2, None));
         let ours = String::from_utf8(every_message()[0].encode()).unwrap();
         assert!(
             ours.starts_with(r#"{"type":"hello","p2p_version":3"#),

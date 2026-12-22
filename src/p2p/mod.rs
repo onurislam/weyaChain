@@ -7,6 +7,7 @@ pub mod message;
 pub mod transport;
 
 use crate::NodeState;
+use crate::places::{Place, Places};
 use crate::pool::{self, AdmitError, POOL_LIMITS};
 use message::*;
 use std::collections::{HashMap, HashSet};
@@ -22,6 +23,8 @@ use weyachain::{Block, Chain, NodeKey, Transaction};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const OWN_PLACE_LIFETIME: Duration = Duration::from_secs(600);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A peer whose score drops to this value is disconnected and its address banned.
@@ -58,6 +61,8 @@ pub struct NetConfig {
     pub ban_secs: u64,
     pub dial_interval: Duration,
     pub addrbook_path: Option<PathBuf>,
+    /// MMDB file with the places of IP addresses.
+    pub places: Option<PathBuf>,
 }
 
 impl NetConfig {
@@ -72,12 +77,14 @@ impl NetConfig {
             ban_secs: 600,
             dial_interval: Duration::from_secs(5),
             addrbook_path: None,
+            places: None,
         }
     }
 }
 
 #[derive(Default)]
 struct PeerInfo {
+    version: String,
     height: u64,
     tip: String,
 }
@@ -110,6 +117,11 @@ pub struct Net {
     bans: Mutex<HashMap<IpAddr, Instant>>,
     addrbook: Mutex<Vec<String>>,
     shutdown: AtomicBool,
+    places: Places,
+    /// Where this node is, and when that was looked up.
+    own_place: Mutex<Option<(Instant, Option<Place>)>>,
+    /// The newest block that arrived alone, and where it came from.
+    newest: Mutex<Option<(Hash, Option<Place>)>>,
 }
 
 static NET: OnceLock<Arc<Net>> = OnceLock::new();
@@ -124,7 +136,10 @@ pub fn announce_block(block: &Block) {
     if let Some(net) = NET.get() {
         let net = Arc::clone(net);
         let block = block.clone();
-        std::thread::spawn(move || net.broadcast(&Message::NewBlock { block }, None));
+        std::thread::spawn(move || {
+            *net.newest.lock().unwrap() = Some((block.header.hash(), net.own_place()));
+            net.broadcast(&Message::NewBlock { block }, None)
+        });
     }
 }
 
@@ -141,6 +156,28 @@ pub fn peer_summaries() -> serde_json::Value {
         Some(net) => net.summaries(),
         None => serde_json::json!({"node_id": null, "peers": []}),
     }
+}
+
+/// The connected nodes for the public: no address, no port, no node identifier.
+pub fn public_view(tip: &Hash, height: u64) -> serde_json::Value {
+    match NET.get() {
+        Some(net) => net.public_view(tip, height),
+        None => serde_json::json!({
+            "self": {"place": null, "height": height, "version": VERSION},
+            "nodes": [],
+            "last_block": null,
+        }),
+    }
+}
+
+/// The version a peer claims, cut to what a version needs.
+fn plain_version(claimed: Option<&str>) -> String {
+    claimed
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'))
+        .take(32)
+        .collect()
 }
 
 /// Connected peers: (inbound, outbound).
@@ -205,6 +242,7 @@ impl Net {
                     .collect()
             })
             .unwrap_or_default();
+        let places = Places::new(cfg.places.clone());
         let net = Arc::new(Net {
             id: identity.public(),
             cfg,
@@ -219,6 +257,9 @@ impl Net {
             bans: Mutex::new(HashMap::new()),
             addrbook: Mutex::new(addrbook),
             shutdown: AtomicBool::new(false),
+            places,
+            own_place: Mutex::new(None),
+            newest: Mutex::new(None),
         });
         {
             let net = Arc::clone(&net);
@@ -266,6 +307,53 @@ impl Net {
             })
             .collect();
         serde_json::json!({"node_id": hex::encode(self.id), "peers": peers})
+    }
+
+    pub fn public_view(&self, tip: &Hash, height: u64) -> serde_json::Value {
+        let mut peers: Vec<Arc<Peer>> = self.peers.lock().unwrap().values().cloned().collect();
+        peers.sort_by_key(|peer| peer.connected);
+        let nodes: Vec<_> = peers
+            .iter()
+            .map(|peer| {
+                let place = self.places.lookup(peer.addr.ip());
+                let info = peer.info.lock().unwrap();
+                serde_json::json!({
+                    "place": place,
+                    "height": info.height,
+                    "version": (!info.version.is_empty()).then_some(&info.version),
+                    "inbound": peer.inbound,
+                    "connected_secs": peer.connected.elapsed().as_secs(),
+                })
+            })
+            .collect();
+        let newest = self.newest.lock().unwrap().clone();
+        let last_block = newest.filter(|(hash, _)| hash == tip).map(
+            |(hash, place)| serde_json::json!({"hash": hex::encode(hash), "height": height, "place": place}),
+        );
+        serde_json::json!({
+            "self": {"place": self.own_place(), "height": height, "version": VERSION},
+            "nodes": nodes,
+            "last_block": last_block,
+        })
+    }
+
+    /// The place of the address this node advertises.
+    fn own_place(&self) -> Option<Place> {
+        let mut known = self.own_place.lock().unwrap();
+        if let Some((at, place)) = known.as_ref()
+            && at.elapsed() < OWN_PLACE_LIFETIME
+        {
+            return place.clone();
+        }
+        let address = self.cfg.advertise.as_ref();
+        let resolved = address.and_then(|addr| addr.to_socket_addrs().ok()?.next());
+        let place = resolved.and_then(|addr| self.places.lookup(addr.ip()));
+        *known = Some((Instant::now(), place.clone()));
+        place
+    }
+
+    fn height(&self) -> u64 {
+        self.state.lock().unwrap().chain.height().unwrap_or(0)
     }
 
     // ---- connection admission --------------------------------------------------------------
@@ -447,6 +535,7 @@ impl Net {
             tip_hash: hex::encode(chain.tip().map(|b| b.header.hash()).unwrap_or([0; 32])),
             cumulative_work: chain.cumulative_work().to_string(),
             listen_addr: self.cfg.advertise.clone(),
+            version: Some(VERSION.to_owned()),
         }
     }
 
@@ -516,6 +605,7 @@ impl Net {
             conn: Arc::clone(&conn),
             relay,
             info: Mutex::new(PeerInfo {
+                version: plain_version(their_hello.version.as_deref()),
                 height: their_hello.height,
                 tip: their_hello.tip_hash.clone(),
             }),
@@ -545,7 +635,15 @@ impl Net {
                     std::thread::sleep(KEEPALIVE_INTERVAL);
                     nonce += 1;
                     if net.shutdown.load(Ordering::SeqCst)
-                        || conn.send(&Message::Ping { nonce }.encode()).is_err()
+                        || conn
+                            .send(
+                                &Message::Ping {
+                                    nonce,
+                                    height: net.height(),
+                                }
+                                .encode(),
+                            )
+                            .is_err()
                     {
                         break;
                     }
@@ -846,11 +944,16 @@ impl Session {
         }
         match message {
             Message::Hello(_) => Err(fault(10, "unexpected second hello")),
-            Message::Ping { nonce } => {
-                self.send(&Message::Pong { nonce });
+            Message::Ping { nonce, height } => {
+                self.peer.info.lock().unwrap().height = height;
+                let height = self.net.height();
+                self.send(&Message::Pong { nonce, height });
                 Ok(())
             }
-            Message::Pong { .. } => Ok(()),
+            Message::Pong { height, .. } => {
+                self.peer.info.lock().unwrap().height = height;
+                Ok(())
+            }
             Message::GetHeaders { locator, max } => self.on_get_headers(locator, max),
             Message::GetBlocks { hashes } => self.on_get_blocks(hashes),
             Message::Headers { headers } => self.on_headers(headers),
@@ -1191,6 +1294,11 @@ impl Session {
         let hash = block.header.hash();
         let mut guard = self.net.state.lock().unwrap();
         if guard.chain.height_of(&hash).is_some() {
+            drop(guard);
+            // Not news, but it tells how far the peer is.
+            if block.header.index > self.peer.info.lock().unwrap().height {
+                self.update_peer_tip(&block);
+            }
             return Ok(());
         }
         let tip = guard
@@ -1207,6 +1315,11 @@ impl Session {
             crate::drop_used(&mut guard).ok();
             drop(guard);
             self.update_peer_tip(&block);
+            let place = self.net.places.lookup(self.peer.addr.ip());
+            *self.net.newest.lock().unwrap() = Some((hash, place));
+            // The sender would otherwise not learn that this node has the block too.
+            let height = block.header.index;
+            self.send(&Message::Pong { nonce: 0, height });
             self.net
                 .broadcast(&Message::NewBlock { block }, Some(self.peer.id));
             return Ok(());
@@ -1669,6 +1782,7 @@ mod tests {
             tip_hash: hex::encode(chain.header(0).unwrap().hash()),
             cumulative_work: work.to_string(),
             listen_addr: None,
+            version: Some("9.9<script>\"ü".to_owned() + &"x".repeat(100)),
         };
         conn.send(&Message::Hello(hello).encode()).ok()?;
         conn.recv().ok()?; // the node's hello
@@ -1703,7 +1817,11 @@ mod tests {
         let chain = base_chain("net-flood", &funded);
         let a = node(chain.clone(), &[], |_| {});
         let conn = raw_peer(&a.net, &chain).expect("connection is accepted");
-        let ping = Message::Ping { nonce: 1 }.encode();
+        let ping = Message::Ping {
+            nonce: 1,
+            height: 0,
+        }
+        .encode();
         for _ in 0..2000 {
             if conn.send(&ping).is_err() {
                 break;
@@ -1716,6 +1834,73 @@ mod tests {
             a.net.peer_count() == 0
         });
         assert!(raw_peer(&a.net, &chain).is_none());
+        a.net.stop();
+    }
+
+    #[test]
+    fn the_public_view_names_no_address_and_no_node() {
+        let funded = Keypair::from_seed([7; 32]);
+        let chain = base_chain("net-view", &funded);
+        let with_places = |cfg: &mut NetConfig| {
+            cfg.places = Some(crate::places::tests::test_file());
+            cfg.advertise = Some("127.0.0.1:9999".into());
+        };
+        let a = node(chain.clone(), &[], with_places);
+        let b = node(chain.clone(), &[&a], |_| {});
+        wait_for("the connection", || a.net.peer_count() == 1);
+        let mut longer = chain.clone();
+        extend(&mut longer, 1, 1);
+        let block = longer.tip().unwrap();
+        let hash = block.header.hash();
+        b.state.lock().unwrap().chain = longer;
+        b.net.broadcast(&Message::NewBlock { block }, None);
+        wait_for("the block", || a.height() == 1);
+        wait_for("the height to be confirmed", || {
+            b.net.summaries()["peers"][0]["height"] == 1
+        });
+        let view = a.net.public_view(&hash, 1);
+        assert_eq!(view["self"]["place"]["city"], "Reykjavik");
+        assert_eq!(view["nodes"][0]["place"]["code"], "IS");
+        assert_eq!(view["nodes"][0]["height"], 1);
+        assert_eq!(view["nodes"][0]["inbound"], true);
+        assert_eq!(view["nodes"][0]["version"], VERSION);
+        assert_eq!(view["last_block"]["place"]["city"], "Reykjavik");
+        assert_eq!(
+            a.net.public_view(&[1; 32], 2)["last_block"],
+            serde_json::Value::Null
+        );
+        let text = view.to_string();
+        let port = b.net.local_addr.port().to_string();
+        for secret in [
+            "127.0.0",
+            &port,
+            &hex::encode(b.net.id),
+            &hex::encode(a.net.id),
+        ] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        assert_eq!(
+            b.net.public_view(&hash, 1)["nodes"][0]["place"],
+            serde_json::Value::Null
+        );
+        a.net.stop();
+        b.net.stop();
+    }
+
+    #[test]
+    fn peers_tell_their_height_in_pings_and_versions_are_cut() {
+        let chain = base_chain("net-ping", &Keypair::from_seed([7; 32]));
+        let a = node(chain.clone(), &[], |_| {});
+        let conn = raw_peer(&a.net, &chain).expect("connection is accepted");
+        wait_for("the peer", || a.net.peer_count() == 1);
+        let ping = |height| Message::Ping { nonce: 1, height }.encode();
+        let height = || a.net.public_view(&[0; 32], 0)["nodes"][0]["height"].clone();
+        for expected in [41, 17] {
+            conn.send(&ping(expected)).unwrap();
+            wait_for("the height", || height() == expected);
+        }
+        let version = a.net.public_view(&[0; 32], 0)["nodes"][0]["version"].clone();
+        assert_eq!(version, format!("9.9script{}", "x".repeat(23)));
         a.net.stop();
     }
 
