@@ -1,18 +1,18 @@
 use std::collections::HashMap;
 use std::env;
+use std::fs;
 #[cfg(unix)]
 use std::fs::File;
-use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use weyachain::block::{BlockHeader, current_timestamp, mine_block};
-use weyachain::chain::ChainError;
-use weyachain::{Address, Chain, Keypair, Transaction, TransferTx};
+use weyachain::{Address, Chain, Keypair, Transaction};
 mod config;
 mod dbcmd;
 mod gateway;
 mod httpc;
 mod miner;
 mod p2p;
+mod pool;
 mod store;
 
 use std::net::{TcpListener, TcpStream};
@@ -111,8 +111,10 @@ struct NodeState {
     pool_path: Option<PathBuf>,
 }
 
+/// Confirmations after which clients show a transaction as final. A display hint, not a
+/// consensus rule, and a placeholder until the testnet gives measurements (ADR-0009).
+const CONFIRMATIONS_REQUIRED: u64 = 10;
 const MAX_HTTP_REQUEST_BYTES: usize = 64 * 1024;
-const MAX_PENDING_TRANSACTIONS: usize = 10_000;
 
 fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::load(args)?;
@@ -137,7 +139,7 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         );
         chain.set_checkpoints(checkpoints)?;
     }
-    let pool = load_pending_pool(&pool_path, &chain)?;
+    let pool = pool::load_pending_pool(&pool_path, &chain)?;
     let state = Arc::new(Mutex::new(NodeState {
         chain,
         pool,
@@ -286,7 +288,7 @@ fn handle_http(
             let guard = state.lock().unwrap();
             json_response(
                 200,
-                &serde_json::json!({"chain_id": guard.chain.chain_id, "protocol_version": guard.chain.protocol_version, "height": guard.chain.height().unwrap_or(0), "tip_hash": hex::encode(guard.chain.tip().map(|b| b.header.hash()).unwrap_or([0;32])), "state_root": hex::encode(guard.chain.state_root()), "pending_transactions": guard.pool.len(), "coin": guard.chain.coin, "block_reward": guard.chain.params.block_reward, "min_fee": guard.chain.params.min_fee, "target_block_time": guard.chain.params.target_block_time, "coinbase_maturity": guard.chain.params.coinbase_maturity}),
+                &serde_json::json!({"chain_id": guard.chain.chain_id, "protocol_version": guard.chain.protocol_version, "height": guard.chain.height().unwrap_or(0), "tip_hash": hex::encode(guard.chain.tip().map(|b| b.header.hash()).unwrap_or([0;32])), "state_root": hex::encode(guard.chain.state_root()), "pending_transactions": guard.pool.len(), "coin": guard.chain.coin, "block_reward": guard.chain.params.block_reward, "min_fee": guard.chain.params.min_fee, "target_block_time": guard.chain.params.target_block_time, "coinbase_maturity": guard.chain.params.coinbase_maturity, "confirmations_required": CONFIRMATIONS_REQUIRED}),
             )
         }
         ("GET", "/block") => {
@@ -359,7 +361,7 @@ fn handle_http(
                 );
             };
             let guard = state.lock().unwrap();
-            let transactions = valid_pool_prefix(&guard);
+            let transactions = pool::valid_pool_prefix(&guard.chain, &guard.pool);
             match make_block_template(&guard.chain, miner, transactions) {
                 Ok(block) => json_response(
                     200,
@@ -420,9 +422,12 @@ fn handle_http(
                         if let Err(error) = candidate.add_block(block.clone()) {
                             json_response(400, &serde_json::json!({"error":error.to_string()}))
                         } else if candidate.is_better_than(&guard.chain).unwrap_or(false) {
-                            let included: Vec<_> =
-                                block.transactions.iter().map(|tx| tx.hash()).collect();
-                            guard.pool.retain(|tx| !included.contains(&tx.hash()));
+                            // What only the replaced block contained is pending again.
+                            let mut pending = guard.pool.clone();
+                            if let Some(replaced) = guard.chain.body(height) {
+                                pending.extend(replaced.iter().cloned());
+                            }
+                            guard.pool = pool::readmit(&candidate, pending, &pool::POOL_LIMITS);
                             guard.chain = candidate;
                             p2p::announce_block(&block);
                             if let Err(error) = persist_pool_if_enabled(&guard) {
@@ -453,8 +458,6 @@ fn handle_http(
                             )
                         }
                     } else {
-                        let included: Vec<_> =
-                            block.transactions.iter().map(|tx| tx.hash()).collect();
                         match guard.chain.validate_block_pow_candidate(&block) {
                             Err(error) => {
                                 json_response(400, &serde_json::json!({"error":error.to_string()}))
@@ -465,7 +468,8 @@ fn handle_http(
                                     .add_block(block.clone())
                                     .expect("candidate validated immediately before commit");
                                 p2p::announce_block(&block);
-                                guard.pool.retain(|tx| !included.contains(&tx.hash()));
+                                let NodeState { chain, pool, .. } = &mut *guard;
+                                pool::remove_used(chain, pool);
                                 if let Err(error) = persist_pool_if_enabled(&guard) {
                                     return respond(
                                         &mut stream,
@@ -502,49 +506,23 @@ fn handle_http(
                 ),
                 Ok(tx) => {
                     let mut guard = state.lock().unwrap();
-                    if guard.pool.len() >= MAX_PENDING_TRANSACTIONS {
-                        json_response(
-                            429,
-                            &serde_json::json!({"error":"pending transaction pool is full"}),
-                        )
-                    } else if guard
-                        .pool
-                        .iter()
-                        .any(|existing| existing.hash() == tx.hash())
-                    {
-                        json_response(
-                            409,
-                            &serde_json::json!({"error":"transaction already pending"}),
-                        )
-                    } else {
-                        match validate_pending(&guard, &tx) {
-                            Ok(()) => {
-                                let hash = hex::encode(tx.hash());
-                                let tx_for_gossip = tx.clone();
-                                guard.pool.push(tx);
-                                if let Err(error) = persist_pool_if_enabled(&guard) {
-                                    guard.pool.pop();
-                                    return respond(
-                                        &mut stream,
-                                        500,
-                                        "application/json",
-                                        &serde_json::to_vec(
-                                            &serde_json::json!({"error":error.to_string()}),
-                                        )
-                                        .unwrap(),
-                                    );
-                                }
+                    let before = guard.pool.clone();
+                    let NodeState { chain, pool, .. } = &mut *guard;
+                    match pool::admit(chain, pool, tx.clone(), &pool::POOL_LIMITS) {
+                        Ok(_) => {
+                            if let Err(error) = persist_pool_if_enabled(&guard) {
+                                guard.pool = before;
+                                json_response(500, &serde_json::json!({"error":error.to_string()}))
+                            } else {
                                 drop(guard);
-                                p2p::announce_tx(&tx_for_gossip);
+                                p2p::announce_tx(&tx);
                                 json_response(
                                     202,
-                                    &serde_json::json!({"accepted":true,"hash":hash}),
+                                    &serde_json::json!({"accepted":true,"hash":hex::encode(tx.hash())}),
                                 )
                             }
-                            Err(error) => {
-                                json_response(400, &serde_json::json!({"error":error.to_string()}))
-                            }
                         }
+                        Err(error) => admit_error_response(&error),
                     }
                 }
             }
@@ -562,7 +540,7 @@ fn handle_http(
                 );
             };
             let mut guard = state.lock().unwrap();
-            let pool = valid_pool_prefix(&guard);
+            let pool = pool::valid_pool_prefix(&guard.chain, &guard.pool);
             match make_block(&guard.chain, miner, pool.clone()) {
                 Err(error) => json_response(400, &serde_json::json!({"error":error})),
                 Ok(block) => match guard.chain.add_block(block) {
@@ -573,8 +551,9 @@ fn handle_http(
                         if let Ok(tip) = guard.chain.tip() {
                             p2p::announce_block(&tip);
                         }
-                        let confirmed: Vec<_> = pool.iter().map(Transaction::hash).collect();
-                        guard.pool.retain(|tx| !confirmed.contains(&tx.hash()));
+                        let confirmed = pool.len();
+                        let NodeState { chain, pool, .. } = &mut *guard;
+                        pool::remove_used(chain, pool);
                         if let Err(error) = persist_pool_if_enabled(&guard) {
                             return respond(
                                 &mut stream,
@@ -589,7 +568,7 @@ fn handle_http(
                         match save_chain(&mut guard.chain, path) {
                             Ok(()) => json_response(
                                 200,
-                                &serde_json::json!({"height":guard.chain.height().unwrap_or(0),"tip_hash":hex::encode(guard.chain.tip().unwrap().header.hash()),"confirmed_transactions":pool.len()}),
+                                &serde_json::json!({"height":guard.chain.height().unwrap_or(0),"tip_hash":hex::encode(guard.chain.tip().unwrap().header.hash()),"confirmed_transactions":confirmed}),
                             ),
                             Err(error) => {
                                 json_response(500, &serde_json::json!({"error":error.to_string()}))
@@ -612,6 +591,24 @@ fn handle_http(
                 ),
             }
         }
+        ("GET", "/transaction") => {
+            let values = query_values(query);
+            match values.get("hash").and_then(|s| parse_address(s).ok()) {
+                Some(hash) => {
+                    let guard = state.lock().unwrap();
+                    match transaction_status(&guard, path, &hash) {
+                        Ok((status, body)) => json_response(status, &body),
+                        Err(error) => {
+                            json_response(500, &serde_json::json!({"error":error.to_string()}))
+                        }
+                    }
+                }
+                None => json_response(
+                    400,
+                    &serde_json::json!({"error":"hash query parameter must be 64 hex characters"}),
+                ),
+            }
+        }
         ("GET", "/peers") => json_response(200, &p2p::peer_summaries()),
         ("OPTIONS", _) => (204, "application/json".to_owned(), Vec::new()),
         ("GET", _) | ("POST", _) => {
@@ -622,197 +619,66 @@ fn handle_http(
     respond(&mut stream, response.0, &response.1, &response.2)
 }
 
+/// Where a transaction stands: confirmed on the local chain, pending, or unknown. A pruned node
+/// knows only the transactions of the blocks it keeps.
+fn transaction_status(
+    state: &NodeState,
+    path: &Path,
+    hash: &[u8; 32],
+) -> Result<(u16, serde_json::Value), Box<dyn std::error::Error>> {
+    let id = hex::encode(hash);
+    let found = if path.as_os_str().is_empty() {
+        None
+    } else {
+        store::shared(path)?.find_tx(hash)?
+    };
+    if let Some((height, _)) = found
+        && let Some(entry) = state.chain.headers.get(height)
+    {
+        let confirmations = state.chain.height()? - height + 1;
+        return Ok((
+            200,
+            serde_json::json!({"hash":id,"status":"confirmed","height":height,"block_hash":hex::encode(entry.hash),"confirmations":confirmations}),
+        ));
+    }
+    if state.pool.iter().any(|tx| tx.hash() == *hash) {
+        return Ok((200, serde_json::json!({"hash":id,"status":"pending"})));
+    }
+    Ok((404, serde_json::json!({"hash":id,"status":"unknown"})))
+}
+
+fn admit_error_response(error: &pool::AdmitError) -> (u16, String, Vec<u8>) {
+    use pool::AdmitError;
+    match error {
+        AdmitError::Duplicate => json_response(
+            409,
+            &serde_json::json!({"error":"transaction already pending"}),
+        ),
+        AdmitError::SenderLimit => json_response(
+            429,
+            &serde_json::json!({"error":"too many pending transactions from this sender"}),
+        ),
+        AdmitError::Full { min_fee } => json_response(
+            429,
+            &serde_json::json!({"error":format!("pending transaction pool is full; a fee of at least {min_fee} is needed"),"min_fee":min_fee}),
+        ),
+        AdmitError::Invalid(error) => {
+            json_response(400, &serde_json::json!({"error":error.to_string()}))
+        }
+    }
+}
+
 fn pending_path(chain_path: &Path) -> PathBuf {
     let mut name = chain_path.as_os_str().to_owned();
     name.push(".pending.json");
     PathBuf::from(name)
 }
 
-fn load_pending_pool(
-    path: &Path,
-    chain: &Chain,
-) -> Result<Vec<Transaction>, Box<dyn std::error::Error>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let transactions: Vec<Transaction> = serde_json::from_slice(&fs::read(path)?)?;
-    let mut state = NodeState {
-        chain: chain.clone(),
-        pool: Vec::new(),
-        pool_path: None,
-    };
-    for tx in transactions.into_iter().take(MAX_PENDING_TRANSACTIONS) {
-        if !state.pool.iter().any(|current| current.hash() == tx.hash())
-            && validate_pending(&state, &tx).is_ok()
-        {
-            state.pool.push(tx);
-        }
-    }
-    if state.pool.len() < serde_json::from_slice::<Vec<Transaction>>(&fs::read(path)?)?.len() {
-        save_pending_pool(&state.pool, path)?;
-    }
-    Ok(state.pool)
-}
-
-fn save_pending_pool(pool: &[Transaction], path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temp_path = temporary_path(path);
-    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        file.write_all(&serde_json::to_vec(pool)?)?;
-        file.sync_all()?;
-        drop(file);
-        replace_file(&temp_path, path)?;
-        sync_parent_directory(path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    result
-}
-
 fn persist_pool_if_enabled(state: &NodeState) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = &state.pool_path {
-        save_pending_pool(&state.pool, path)?;
+        pool::save_pending_pool(&state.pool, path)?;
     }
     Ok(())
-}
-
-fn validate_pending(state: &NodeState, tx: &Transaction) -> Result<(), ChainError> {
-    let Some(tx) = tx.as_transfer() else {
-        return Err(ChainError::UnexpectedTransactionKind);
-    };
-    if !tx.verify_signature() {
-        return Err(ChainError::InvalidSignature);
-    }
-    if tx.chain_id != state.chain.chain_id {
-        return Err(ChainError::WrongChainId);
-    }
-    if tx.protocol_version != state.chain.protocol_version {
-        return Err(ChainError::UnsupportedProtocolVersion);
-    }
-    if tx.fee < state.chain.params.min_fee {
-        return Err(ChainError::FeeTooLow);
-    }
-    if tx.amount == 0 {
-        return Err(ChainError::ZeroAmount);
-    }
-    let sender = tx.from;
-    let pending_sender: Vec<_> = state
-        .pool
-        .iter()
-        .filter_map(Transaction::as_transfer)
-        .filter(|pending| pending.from == sender)
-        .collect();
-    let sender_transactions: Vec<&TransferTx> = pending_sender
-        .iter()
-        .copied()
-        .chain(std::iter::once(tx))
-        .collect();
-    let base_nonce = state.chain.nonce(&sender);
-    let mut ordered = sender_transactions;
-    ordered.sort_by_key(|pending| pending.nonce);
-    for (offset, pending) in ordered.iter().enumerate() {
-        if pending.nonce
-            != base_nonce
-                .checked_add(offset as u64)
-                .ok_or(ChainError::ArithmeticOverflow)?
-        {
-            return Err(ChainError::BadNonce);
-        }
-    }
-    // Pending spending reserves amount + fee of every queued transfer of the sender.
-    let already_pending = pending_sender.iter().try_fold(0u64, |sum, pending| {
-        sum.checked_add(pending.amount)
-            .and_then(|value| value.checked_add(pending.fee))
-            .ok_or(ChainError::ArithmeticOverflow)
-    })?;
-    let committed = state.chain.balance(&sender);
-    if already_pending
-        .checked_add(tx.amount)
-        .and_then(|value| value.checked_add(tx.fee))
-        .ok_or(ChainError::ArithmeticOverflow)?
-        > committed
-    {
-        return Err(ChainError::InsufficientFunds);
-    }
-    let recipient = state.chain.balance(&tx.to);
-    let pending_received = state
-        .pool
-        .iter()
-        .filter_map(Transaction::as_transfer)
-        .filter(|pending| pending.to == tx.to)
-        .try_fold(0u64, |sum, pending| {
-            sum.checked_add(pending.amount)
-                .ok_or(ChainError::ArithmeticOverflow)
-        })?;
-    recipient
-        .checked_add(pending_received)
-        .and_then(|value| value.checked_add(tx.amount))
-        .ok_or(ChainError::ArithmeticOverflow)?;
-    Ok(())
-}
-
-fn valid_pool_prefix(state: &NodeState) -> Vec<Transaction> {
-    let mut transactions = Vec::new();
-    let mut remaining: Vec<TransferTx> = state
-        .pool
-        .iter()
-        .filter_map(|tx| tx.as_transfer().cloned())
-        .collect();
-    let mut balances: HashMap<Address, u64> = HashMap::new();
-    let mut nonces: HashMap<Address, u64> = HashMap::new();
-    loop {
-        // Among transfers whose nonce is next for their sender, take the highest fee first
-        // (ties keep pool order), so a sender's transfers still go out in nonce order.
-        let position = remaining
-            .iter()
-            .enumerate()
-            .filter(|(_, tx)| {
-                tx.nonce == *nonces.get(&tx.from).unwrap_or(&state.chain.nonce(&tx.from))
-            })
-            .max_by_key(|(index, tx)| (tx.fee, std::cmp::Reverse(*index)))
-            .map(|(index, _)| index);
-        let Some(position) = position else {
-            break;
-        };
-        let tx = remaining.remove(position);
-        if !tx.verify_signature()
-            || tx.chain_id != state.chain.chain_id
-            || tx.protocol_version != state.chain.protocol_version
-            || tx.fee < state.chain.params.min_fee
-            || tx.amount == 0
-        {
-            break;
-        }
-        let sender_balance = *balances
-            .entry(tx.from)
-            .or_insert_with(|| state.chain.balance(&tx.from));
-        let recipient_balance = *balances
-            .entry(tx.to)
-            .or_insert_with(|| state.chain.balance(&tx.to));
-        let Some(sender_after) = tx
-            .amount
-            .checked_add(tx.fee)
-            .and_then(|total| sender_balance.checked_sub(total))
-        else {
-            break;
-        };
-        let Some(recipient_after) = recipient_balance.checked_add(tx.amount) else {
-            break;
-        };
-        balances.insert(tx.from, sender_after);
-        balances.insert(tx.to, recipient_after);
-        nonces.insert(tx.from, tx.nonce.saturating_add(1));
-        transactions.push(Transaction::Transfer(tx));
-    }
-    transactions
 }
 
 /// Miner address for the coinbase: `?address=` query parameter, else the `MINER_ADDRESS` env var.
@@ -1281,7 +1147,7 @@ Settings may also come from environment variables or a JSON config file; see doc
 #[cfg(test)]
 mod api_tests {
     use super::*;
-    use weyachain::chain::{CoinMetadata, genesis_block as make_genesis};
+    use weyachain::chain::{ChainError, CoinMetadata, genesis_block as make_genesis};
 
     fn new_chain(
         chain_id: String,
@@ -1355,7 +1221,7 @@ mod api_tests {
             0,
             1,
         );
-        assert!(validate_pending(&state, &next).is_ok());
+        assert!(pool::validate_pending(&state.chain, &state.pool, &next).is_ok());
         let overspend = Transaction::transfer(
             "pool-test",
             weyachain::PROTOCOL_VERSION,
@@ -1366,7 +1232,7 @@ mod api_tests {
             1,
         );
         assert!(matches!(
-            validate_pending(&state, &overspend),
+            pool::validate_pending(&state.chain, &state.pool, &overspend),
             Err(ChainError::InsufficientFunds)
         ));
         let skipped_nonce = Transaction::transfer(
@@ -1379,7 +1245,7 @@ mod api_tests {
             2,
         );
         assert!(matches!(
-            validate_pending(&state, &skipped_nonce),
+            pool::validate_pending(&state.chain, &state.pool, &skipped_nonce),
             Err(ChainError::BadNonce)
         ));
     }
@@ -1408,15 +1274,19 @@ mod api_tests {
             std::process::id(),
             hex::encode(tx.hash())
         ));
-        save_pending_pool(std::slice::from_ref(&tx), &path).unwrap();
-        assert_eq!(load_pending_pool(&path, &chain).unwrap(), vec![tx]);
+        pool::save_pending_pool(std::slice::from_ref(&tx), &path).unwrap();
+        assert_eq!(pool::load_pending_pool(&path, &chain).unwrap(), vec![tx]);
         let empty_chain = new_chain(
             "pool-persist-empty".into(),
             weyachain::PROTOCOL_VERSION,
             genesis_block(0, vec![]).unwrap(),
         )
         .unwrap();
-        assert!(load_pending_pool(&path, &empty_chain).unwrap().is_empty());
+        assert!(
+            pool::load_pending_pool(&path, &empty_chain)
+                .unwrap()
+                .is_empty()
+        );
         let _ = fs::remove_file(path);
     }
 
@@ -1453,7 +1323,7 @@ mod api_tests {
             pool: vec![valid, invalid],
             pool_path: None,
         };
-        assert_eq!(valid_pool_prefix(&state).len(), 1);
+        assert_eq!(pool::valid_pool_prefix(&state.chain, &state.pool).len(), 1);
     }
 
     fn fee_state(funds: &[(Address, u64)], min_fee: u64) -> NodeState {
@@ -1486,7 +1356,7 @@ mod api_tests {
         let a1 = Transaction::transfer("fee-test", weyachain::PROTOCOL_VERSION, &a, dest, 1, 50, 1); // rich fee, but nonce 1
         let b0 = Transaction::transfer("fee-test", weyachain::PROTOCOL_VERSION, &b, dest, 1, 10, 0);
         state.pool = vec![a0.clone(), a1.clone(), b0.clone()];
-        let order = valid_pool_prefix(&state);
+        let order = pool::valid_pool_prefix(&state.chain, &state.pool);
         // b0 (fee 10) beats a0 (fee 2); a1 unlocks only after a0, then outbids nothing left.
         assert_eq!(order, vec![b0, a0, a1]);
     }
@@ -1505,7 +1375,7 @@ mod api_tests {
             0,
         );
         assert!(matches!(
-            validate_pending(&state, &low),
+            pool::validate_pending(&state.chain, &state.pool, &low),
             Err(ChainError::FeeTooLow)
         ));
         let mut state = state;
@@ -1518,7 +1388,7 @@ mod api_tests {
             5,
             0,
         );
-        validate_pending(&state, &first).unwrap();
+        pool::validate_pending(&state.chain, &state.pool, &first).unwrap();
         state.pool.push(first);
         // 15 already reserved (10 + 5) of 25; 5 + 5 more fits exactly, 6 + 5 does not.
         let fits = Transaction::transfer(
@@ -1530,7 +1400,7 @@ mod api_tests {
             5,
             1,
         );
-        validate_pending(&state, &fits).unwrap();
+        pool::validate_pending(&state.chain, &state.pool, &fits).unwrap();
         let too_much = Transaction::transfer(
             "fee-test",
             weyachain::PROTOCOL_VERSION,
@@ -1541,7 +1411,7 @@ mod api_tests {
             1,
         );
         assert!(matches!(
-            validate_pending(&state, &too_much),
+            pool::validate_pending(&state.chain, &state.pool, &too_much),
             Err(ChainError::InsufficientFunds)
         ));
     }
@@ -1559,7 +1429,7 @@ mod api_tests {
             3,
             0,
         )];
-        let pool = valid_pool_prefix(&state);
+        let pool = pool::valid_pool_prefix(&state.chain, &state.pool);
         let block = make_block_template(&state.chain, [8; 32], pool).unwrap();
         let Transaction::Coinbase(cb) = &block.transactions[0] else {
             panic!()
@@ -1713,6 +1583,70 @@ mod api_tests {
             response.status,
             serde_json::from_slice(&response.body).unwrap_or_default(),
         )
+    }
+
+    #[test]
+    fn a_transaction_reports_its_confirmations() {
+        use store::tests::{grow, prune_chain, temp_db};
+        let funded = Keypair::from_seed([43; 32]);
+        let mut chain = prune_chain("api-confirm", &funded);
+        let start = chain.clone();
+        let version = weyachain::PROTOCOL_VERSION;
+        let tx = Transaction::transfer("api-confirm", version, &funded, [9; 32], 5, 0, 0);
+        let hash = hex::encode(tx.hash());
+        let target = format!("/transaction?hash={hash}");
+        let path = temp_db("api-confirm").with_extension("json");
+        save_chain(&mut chain, &path).unwrap();
+        let state = Arc::new(Mutex::new(NodeState {
+            chain,
+            pool: vec![tx.clone()],
+            pool_path: None,
+        }));
+        let get = |target: &str| call(&state, &path, "GET", target);
+        let pending = serde_json::json!({"hash": hash, "status": "pending"});
+        assert_eq!(get(&target), (200, pending.clone()));
+
+        let mut chain = start.clone();
+        let block = make_block(&chain, [1; 32], vec![tx]).unwrap();
+        let block_hash = hex::encode(block.header.hash());
+        chain.add_block(block).unwrap();
+        for confirmations in 1..=3 {
+            if confirmations > 1 {
+                grow(&mut chain, &funded, 1);
+            }
+            save_chain(&mut chain, &path).unwrap();
+            {
+                let mut guard = state.lock().unwrap();
+                guard.chain = chain.clone();
+                guard.pool.clear();
+            }
+            let expected = serde_json::json!({
+                "hash": hash, "status": "confirmed", "height": 1,
+                "block_hash": block_hash, "confirmations": confirmations,
+            });
+            assert_eq!(get(&target), (200, expected));
+        }
+
+        // a heavier branch without the transfer makes it pending again
+        let mut other = start;
+        for _ in 0..4 {
+            let block = make_block(&other, [2; 32], Vec::new()).unwrap();
+            other.add_block(block).unwrap();
+        }
+        assert!(p2p::install_candidate(&state, &path, other).unwrap());
+        assert_eq!(get(&target), (200, pending));
+
+        let unknown = "ab".repeat(32);
+        assert_eq!(
+            get(&format!("/transaction?hash={unknown}")),
+            (
+                404,
+                serde_json::json!({"hash": unknown, "status": "unknown"})
+            )
+        );
+        assert_eq!(get("/transaction?hash=12").0, 400);
+        assert_eq!(get("/transaction").0, 400);
+        assert_eq!(get("/status").1["confirmations_required"], 10);
     }
 
     #[test]

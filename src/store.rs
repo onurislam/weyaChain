@@ -396,7 +396,6 @@ impl Store {
                 addr_index.retain(|_, _| false)?;
             }
             if let Pruning::Pruned { keep_blocks } = target {
-                tx_index.retain(|_, _| false)?;
                 let tip = meta_u64(&meta, "tip_height")?.ok_or("meta tip_height missing")?;
                 let from = meta_u64(&meta, "pruned_below")?.unwrap_or(0);
                 let below = prune_bodies(
@@ -430,7 +429,6 @@ impl Store {
     }
 
     /// Where a transaction was confirmed: (height, position in block).
-    #[allow(dead_code)] // read API for the explorer indexer (Phase 4); covered by tests
     pub fn find_tx(&self, hash: &[u8; 32]) -> R<Option<(u64, u32)>> {
         let rtx = self.db.begin_read()?;
         let table = rtx.open_table(TX_INDEX)?;
@@ -571,15 +569,12 @@ impl Store {
                     .body(height)
                     .ok_or_else(|| format!("transactions of unsaved block {height} are gone"))?;
                 bodies.insert(&hash[..], serde_json::to_vec(&**transactions)?.as_slice())?;
-                let pruned_node = matches!(self.options.pruning, Pruning::Pruned { .. });
                 for (position, tx) in transactions.iter().enumerate() {
                     let mut value = [0u8; 12];
                     value[..8].copy_from_slice(&height.to_le_bytes());
                     value[8..].copy_from_slice(&(position as u32).to_le_bytes());
                     let tx_hash = tx.hash();
-                    if !pruned_node {
-                        tx_index.insert(&tx_hash[..], &value[..])?;
-                    }
+                    tx_index.insert(&tx_hash[..], &value[..])?;
                     for address in tx_addresses(tx) {
                         if self.options.pruning == Pruning::Archive {
                             addr_index.insert(
@@ -1432,8 +1427,9 @@ pub(crate) mod tests {
             "genesis + the newest keep_blocks + the tip"
         );
         assert_eq!(
-            info.tx_index_rows, 0,
-            "pruned nodes keep no transaction index"
+            info.tx_index_rows,
+            1 + (keep + 1) * 2,
+            "exactly the transactions of the kept blocks are indexed"
         );
         let store =
             Store::open_with(&path, options(Pruning::Pruned { keep_blocks: keep })).unwrap();

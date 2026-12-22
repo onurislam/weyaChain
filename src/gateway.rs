@@ -83,7 +83,7 @@ pub fn route_allowed(method: &str, route: &str, allow_mining: bool) -> bool {
         (
             "GET",
             "/health" | "/status" | "/block" | "/balance" | "/nonce" | "/pending" | "/pool-status"
-            | "/chain-params" | "/state-proof",
+            | "/chain-params" | "/state-proof" | "/transaction",
         ) => true,
         ("POST", "/transactions") => true,
         ("GET", "/mining-job") | ("POST", "/blocks") => allow_mining,
@@ -393,6 +393,7 @@ mod tests {
             "/pending",
             "/chain-params",
             "/state-proof",
+            "/transaction",
             "/health",
             "/pool-status",
         ] {

@@ -6,7 +6,8 @@
 pub mod message;
 pub mod transport;
 
-use crate::{MAX_PENDING_TRANSACTIONS, NodeState};
+use crate::NodeState;
+use crate::pool::{self, AdmitError, POOL_LIMITS};
 use message::*;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -651,26 +652,12 @@ pub fn install_candidate(
         .map_err(|e| format!("candidate contradicts a checkpoint: {e}"))?;
     let ancestor = guard.chain.headers.len() - 1 - depth;
     // Transactions of discarded blocks that the new chain does not contain go back to the pool.
-    let mut reinstate = guard.pool.clone();
-    let confirmed: HashSet<[u8; 32]> = candidate
-        .bodies
-        .range(ancestor + 1..)
-        .flat_map(|(_, body)| body.iter().map(Transaction::hash))
-        .collect();
+    let mut pending = guard.pool.clone();
     for (_, body) in guard.chain.bodies.range(ancestor + 1..) {
-        for tx in body.iter() {
-            if !confirmed.contains(&tx.hash()) && !reinstate.iter().any(|p| p.hash() == tx.hash()) {
-                reinstate.push(tx.clone());
-            }
-        }
+        pending.extend(body.iter().cloned());
     }
+    guard.pool = pool::readmit(&candidate, pending, &POOL_LIMITS);
     guard.chain = candidate;
-    guard.pool.clear();
-    for tx in reinstate {
-        if crate::validate_pending(&guard, &tx).is_ok() {
-            guard.pool.push(tx);
-        }
-    }
     persist_chain(&mut guard, chain_path);
     if let Err(error) = crate::persist_pool_if_enabled(&guard) {
         eprintln!("p2p: failed to save pool: {error}");
@@ -1122,8 +1109,8 @@ impl Session {
             if let Err(error) = guard.chain.add_block(block.clone()) {
                 return Err(fault(50, format!("invalid new block: {error}")));
             }
-            let included: Vec<_> = block.transactions.iter().map(|t| t.hash()).collect();
-            guard.pool.retain(|tx| !included.contains(&tx.hash()));
+            let NodeState { chain, pool, .. } = &mut *guard;
+            pool::remove_used(chain, pool);
             persist_chain(&mut guard, &self.net.chain_path);
             crate::persist_pool_if_enabled(&guard).ok();
             drop(guard);
@@ -1144,26 +1131,21 @@ impl Session {
 
     fn on_new_tx(&mut self, tx: Transaction) -> Result<(), Fault> {
         let mut guard = self.net.state.lock().unwrap();
-        if guard.pool.iter().any(|known| known.hash() == tx.hash())
-            || guard.pool.len() >= MAX_PENDING_TRANSACTIONS
-        {
-            return Ok(());
-        }
-        match crate::validate_pending(&guard, &tx) {
-            Ok(()) => {
-                guard.pool.push(tx.clone());
+        let NodeState { chain, pool, .. } = &mut *guard;
+        match pool::admit(chain, pool, tx.clone(), &POOL_LIMITS) {
+            Ok(_) => {
                 crate::persist_pool_if_enabled(&guard).ok();
                 drop(guard);
                 self.net
                     .broadcast(&Message::NewTx { tx }, Some(self.peer.id));
                 Ok(())
             }
-            Err(weyachain::ChainError::InvalidSignature)
-            | Err(weyachain::ChainError::WrongChainId)
-            | Err(weyachain::ChainError::UnexpectedTransactionKind) => {
-                Err(fault(20, "invalid transaction relayed"))
-            }
-            // stale nonce, funds or fee races are normal between honest nodes
+            Err(AdmitError::Invalid(
+                weyachain::ChainError::InvalidSignature
+                | weyachain::ChainError::WrongChainId
+                | weyachain::ChainError::UnexpectedTransactionKind,
+            )) => Err(fault(20, "invalid transaction relayed")),
+            // stale nonces, funds, fees and full pools are normal between honest nodes
             Err(_) => Ok(()),
         }
     }
@@ -1300,7 +1282,7 @@ mod tests {
         );
         {
             let mut guard = b.state.lock().unwrap();
-            crate::validate_pending(&guard, &tx).unwrap();
+            pool::validate_pending(&guard.chain, &guard.pool, &tx).unwrap();
             guard.pool.push(tx.clone());
         }
         b.net.broadcast(&Message::NewTx { tx: tx.clone() }, None);
@@ -1384,6 +1366,27 @@ mod tests {
             };
             conn.send(&reply.encode()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_reorg_keeps_later_transactions_of_the_same_sender() {
+        let funded = Keypair::from_seed([42; 32]);
+        let mut local = base_chain("net-requeue", &funded);
+        let mut remote = local.clone();
+        let transfer = |nonce| {
+            let version = weyachain::PROTOCOL_VERSION;
+            Transaction::transfer("net-requeue", version, &funded, [9; 32], 1, 0, nonce)
+        };
+        let block = crate::make_block(&local, [1; 32], vec![transfer(0)]).unwrap();
+        local.add_block(block).unwrap();
+        extend(&mut remote, 2, 2);
+        let state = Mutex::new(NodeState {
+            chain: local,
+            pool: vec![transfer(1)],
+            pool_path: None,
+        });
+        assert!(install_candidate(&state, Path::new(""), remote).unwrap());
+        assert_eq!(state.lock().unwrap().pool, vec![transfer(0), transfer(1)]);
     }
 
     #[test]
