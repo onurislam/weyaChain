@@ -2,18 +2,15 @@
 //! whitelist of routes to the node over RPC, rate-limits per client address and bounds request
 //! sizes. It holds no chain data and no keys; operator routes (`/mine`, `/peers`) never pass.
 
+use crate::http::{self, Cors, SlotGuard, Slots, error_body, write_response};
 use crate::httpc;
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 
-const MAX_BODY_BYTES: usize = 64 * 1024;
-const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAX_TARGET_BYTES: usize = 2048;
 const MAX_TRACKED_CLIENTS: usize = 10_000;
 
 #[derive(Clone, Debug)]
@@ -29,6 +26,10 @@ pub struct GatewayConfig {
     /// Take the client address from the last `X-Forwarded-For` entry (set only behind a proxy
     /// you control; otherwise clients could pick their own address).
     pub trust_proxy: bool,
+    /// Web origins that may use the API from a browser.
+    pub cors: Cors,
+    pub max_connections: usize,
+    pub max_per_client: usize,
 }
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -64,6 +65,13 @@ pub fn config_from(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> R<G
             None => Ok(default),
         }
     };
+    let count = |flag: &str, name: &str, default: usize| -> R<usize> {
+        match pick(flag, name).map(|v| v.parse::<usize>()) {
+            Some(Ok(n)) if n > 0 => Ok(n),
+            Some(_) => Err(format!("{flag} must be a positive whole number").into()),
+            None => Ok(default),
+        }
+    };
     let flag_on = |flag: &str, name: &str| {
         has(args, flag) || matches!(env(name).as_deref(), Some("1" | "true" | "yes" | "on"))
     };
@@ -74,6 +82,11 @@ pub fn config_from(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> R<G
         rate_per_sec: number("rate", "GATEWAY_RATE", 20.0)?,
         burst: number("burst", "GATEWAY_BURST", 60.0)?,
         trust_proxy: flag_on("trust-proxy", "GATEWAY_TRUST_PROXY"),
+        cors: Cors::parse(
+            &pick("cors-origins", "GATEWAY_CORS_ORIGINS").unwrap_or_else(|| "*".to_owned()),
+        )?,
+        max_connections: count("max-connections", "GATEWAY_MAX_CONNECTIONS", 512)?,
+        max_per_client: count("max-per-client", "GATEWAY_MAX_PER_CLIENT", 32)?,
     })
 }
 
@@ -131,108 +144,9 @@ impl RateLimiter {
     }
 }
 
-struct Request {
-    method: String,
-    target: String,
-    forwarded_for: Option<String>,
-    body: Vec<u8>,
-}
-
-enum ReadError {
-    TooLarge,
-    Malformed,
-    Closed,
-}
-
-fn read_request(stream: &mut TcpStream) -> Result<Request, ReadError> {
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let (header_end, content_length) = loop {
-        let count = stream.read(&mut chunk).map_err(|_| ReadError::Closed)?;
-        if count == 0 {
-            return Err(ReadError::Closed);
-        }
-        raw.extend_from_slice(&chunk[..count]);
-        if let Some(position) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head = String::from_utf8_lossy(&raw[..position]);
-            let length = head
-                .lines()
-                .skip(1)
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().ok())
-                        .flatten()
-                })
-                .unwrap_or(0);
-            break (position + 4, length);
-        }
-        if raw.len() > MAX_HEADER_BYTES {
-            return Err(ReadError::TooLarge);
-        }
-    };
-    if content_length > MAX_BODY_BYTES {
-        return Err(ReadError::TooLarge);
-    }
-    while raw.len() < header_end + content_length {
-        let count = stream.read(&mut chunk).map_err(|_| ReadError::Closed)?;
-        if count == 0 {
-            return Err(ReadError::Malformed);
-        }
-        raw.extend_from_slice(&chunk[..count]);
-    }
-    let head = String::from_utf8_lossy(&raw[..header_end - 4]).into_owned();
-    let mut first = head.lines().next().unwrap_or("").split_whitespace();
-    let (Some(method), Some(target), Some(version)) = (first.next(), first.next(), first.next())
-    else {
-        return Err(ReadError::Malformed);
-    };
-    if !version.starts_with("HTTP/1.") || target.len() > MAX_TARGET_BYTES {
-        return Err(ReadError::Malformed);
-    }
-    let forwarded_for = head.lines().skip(1).find_map(|line| {
-        let (name, value) = line.split_once(':')?;
-        name.eq_ignore_ascii_case("x-forwarded-for")
-            .then(|| value.trim().to_owned())
-    });
-    Ok(Request {
-        method: method.to_owned(),
-        target: target.to_owned(),
-        forwarded_for,
-        body: raw[header_end..header_end + content_length].to_vec(),
-    })
-}
-
-fn reply(stream: &mut TcpStream, status: u16, body: &[u8], extra: &str) {
-    let reason = match status {
-        200 => "OK",
-        202 => "Accepted",
-        204 => "No Content",
-        400 => "Bad Request",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        410 => "Gone",
-        413 => "Payload Too Large",
-        429 => "Too Many Requests",
-        502 => "Bad Gateway",
-        _ => "Status",
-    };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n{extra}\r\n",
-        body.len()
-    );
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body);
-    let _ = stream.flush();
-}
-
-fn error_body(message: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({ "error": message })).unwrap_or_default()
-}
-
-fn client_address(request: &Request, peer: IpAddr, trust_proxy: bool) -> IpAddr {
+fn client_address(request: &http::Request, peer: IpAddr, trust_proxy: bool) -> IpAddr {
     if trust_proxy
-        && let Some(list) = &request.forwarded_for
+        && let Some(list) = request.header("x-forwarded-for")
         && let Some(last) = list.rsplit(',').next()
         && let Ok(ip) = last.trim().parse::<IpAddr>()
     {
@@ -241,34 +155,49 @@ fn client_address(request: &Request, peer: IpAddr, trust_proxy: bool) -> IpAddr 
     peer
 }
 
-fn handle(mut stream: TcpStream, config: &GatewayConfig, limiter: &Mutex<RateLimiter>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+fn handle(
+    mut stream: TcpStream,
+    mut slot: SlotGuard,
+    config: &GatewayConfig,
+    limiter: &Mutex<RateLimiter>,
+) {
     let peer = stream
         .peer_addr()
         .map(|a| a.ip())
         .unwrap_or(IpAddr::from([0, 0, 0, 0]));
-    let request = match read_request(&mut stream) {
-        Ok(request) => request,
-        Err(ReadError::TooLarge) => {
-            return reply(&mut stream, 413, &error_body("request too large"), "");
-        }
-        Err(ReadError::Malformed) => {
-            return reply(&mut stream, 400, &error_body("malformed request"), "");
-        }
-        Err(ReadError::Closed) => return,
+    let read = http::read_request(&mut stream, config.allow_mining, http::REQUEST_DEADLINE);
+    let origin = read.as_ref().ok().and_then(|r| r.header("origin"));
+    let cors = config.cors.headers(origin);
+    let reply = |stream: &mut TcpStream, status: u16, body: &[u8], extra: &str| {
+        let _ = write_response(
+            stream,
+            status,
+            "application/json",
+            body,
+            &format!("{cors}{extra}"),
+        );
     };
+    let request = match &read {
+        Ok(request) => request,
+        Err(error) => {
+            if let Some((status, message)) = error.response() {
+                reply(&mut stream, status, &error_body(message), "");
+                http::close_unread(stream, http::REFUSAL_PATIENCE);
+            }
+            return;
+        }
+    };
+    let client = client_address(request, peer, config.trust_proxy);
+    if !slot.claim(client) {
+        let body = error_body("too many connections");
+        return reply(&mut stream, 429, &body, "Retry-After: 1\r\n");
+    }
     if request.method == "OPTIONS" {
         return reply(&mut stream, 204, b"", "");
     }
-    let client = client_address(&request, peer, config.trust_proxy);
     if !limiter.lock().unwrap().allow(client, Instant::now()) {
-        return reply(
-            &mut stream,
-            429,
-            &error_body("rate limit exceeded"),
-            "Retry-After: 1\r\n",
-        );
+        let body = error_body("rate limit exceeded");
+        return reply(&mut stream, 429, &body, "Retry-After: 1\r\n");
     }
     let route = request.target.split('?').next().unwrap_or("/");
     if !route_allowed(&request.method, route, config.allow_mining) {
@@ -279,9 +208,6 @@ fn handle(mut stream: TcpStream, config: &GatewayConfig, limiter: &Mutex<RateLim
             (405, "method not allowed")
         };
         return reply(&mut stream, status, &error_body(message), "");
-    }
-    if request.target.bytes().any(|b| b <= b' ' || b == 0x7f) {
-        return reply(&mut stream, 400, &error_body("malformed request"), "");
     }
     let body = (request.method == "POST").then_some(request.body.as_slice());
     match httpc::request(
@@ -301,20 +227,11 @@ fn handle(mut stream: TcpStream, config: &GatewayConfig, limiter: &Mutex<RateLim
 
 /// Accepts connections forever on `listener`.
 pub fn serve(listener: TcpListener, config: GatewayConfig) {
-    let config = Arc::new(config);
-    let limiter = Arc::new(Mutex::new(RateLimiter::new(
-        config.rate_per_sec,
-        config.burst,
-    )));
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                let (config, limiter) = (Arc::clone(&config), Arc::clone(&limiter));
-                std::thread::spawn(move || handle(stream, &config, &limiter));
-            }
-            Err(error) => eprintln!("gateway: accept failed: {error}"),
-        }
-    }
+    let limiter = Mutex::new(RateLimiter::new(config.rate_per_sec, config.burst));
+    let slots = Slots::new(config.max_connections, config.max_per_client);
+    http::serve(listener, slots, move |stream, slot| {
+        handle(stream, slot, &config, &limiter)
+    });
 }
 
 pub fn run(args: &[String]) -> R<()> {
@@ -335,6 +252,9 @@ pub fn run(args: &[String]) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::MAX_BODY_BYTES;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
 
     /// A stand-in node: answers every request with a JSON echo of the request line and body.
     fn fake_node() -> (String, Arc<Mutex<Vec<String>>>) {
@@ -372,6 +292,9 @@ mod tests {
             rate_per_sec: 1000.0,
             burst: 1000.0,
             trust_proxy: false,
+            cors: Cors::Any,
+            max_connections: 100,
+            max_per_client: 100,
         };
         tweak(&mut config);
         std::thread::spawn(move || serve(listener, config));
@@ -551,5 +474,54 @@ mod tests {
         assert!(c.trust_proxy);
         assert!(config_from(&["--rate".into(), "0".into()], &env).is_err());
         assert!(config_from(&["--listen".into(), "nope".into()], &env).is_err());
+    }
+
+    #[test]
+    fn a_foreign_origin_gets_no_cors_header() {
+        let (node, _) = fake_node();
+        let gateway = start(node, |c| {
+            c.cors = Cors::parse("https://wallet.example").unwrap();
+        });
+        let with_origin = |origin: &str| {
+            let mut stream = TcpStream::connect(&gateway).unwrap();
+            write!(
+                stream,
+                "GET /status HTTP/1.1\r\nHost: x\r\nOrigin: {origin}\r\n\r\n"
+            )
+            .unwrap();
+            let mut text = String::new();
+            stream.read_to_string(&mut text).unwrap();
+            text
+        };
+        assert!(
+            with_origin("https://wallet.example")
+                .contains("Access-Control-Allow-Origin: https://wallet.example\r\n")
+        );
+        assert!(!with_origin("https://evil.example").contains("Access-Control-Allow-Origin"));
+    }
+
+    #[test]
+    fn idle_connections_cannot_take_every_slot() {
+        let (node, _) = fake_node();
+        let gateway = start(node, |c| c.max_connections = 2);
+        let idle: Vec<_> = (0..2)
+            .map(|_| TcpStream::connect(&gateway).unwrap())
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(call(&gateway, "GET", "/status", b"").0, 503);
+        drop(idle);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(call(&gateway, "GET", "/status", b"").0, 200);
+    }
+
+    #[test]
+    fn only_blocks_may_be_large_and_only_with_mining() {
+        let (node, _) = fake_node();
+        let big = vec![b'a'; MAX_BODY_BYTES + 1];
+        let mining = start(node.clone(), |c| c.allow_mining = true);
+        assert_eq!(call(&mining, "POST", "/transactions", &big).0, 413);
+        assert_ne!(call(&mining, "POST", "/blocks", &big).0, 413);
+        let closed = start(node, |_| {});
+        assert_eq!(call(&closed, "POST", "/blocks", &big).0, 413);
     }
 }

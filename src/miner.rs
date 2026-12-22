@@ -159,7 +159,7 @@ pub fn run(args: &[String]) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NodeState, handle_http};
+    use crate::{NodeState, RpcAccess, handle_http};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use weyachain::Chain;
@@ -201,7 +201,8 @@ mod tests {
             for stream in listener.incoming() {
                 let (stream, state) = (stream.unwrap(), Arc::clone(&shared));
                 std::thread::spawn(move || {
-                    let _ = handle_http(stream, state, std::path::Path::new(""));
+                    let _ =
+                        handle_http(stream, state, std::path::Path::new(""), &RpcAccess::open());
                 });
             }
         });

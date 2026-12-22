@@ -162,6 +162,8 @@ pub struct NodeConfig {
     pub pruning: Pruning,
     pub startup_verify: VerifyMode,
     pub miner_address: Option<String>,
+    /// Bearer token for the operator routes, from the environment only.
+    pub operator_token: Option<String>,
 }
 
 pub fn read_file_config(path: &Path) -> R<FileConfig> {
@@ -306,6 +308,13 @@ pub fn resolve(
         )
         .as_deref(),
     )?;
+    let operator_token = env("OPERATOR_TOKEN").filter(|v| !v.is_empty());
+    if operator_token
+        .as_ref()
+        .is_some_and(|token| token.len() < 32)
+    {
+        return Err("OPERATOR_TOKEN must have at least 32 characters".into());
+    }
     Ok(NodeConfig {
         network,
         chain_data,
@@ -328,6 +337,7 @@ pub fn resolve(
             &["MINER_ADDRESS"],
             file.mining.address.clone(),
         ),
+        operator_token,
     })
 }
 
@@ -636,5 +646,14 @@ mod tests {
             build_genesis_chain(&devnet).unwrap().chain_id,
             "weya-devnet-1"
         );
+    }
+
+    #[test]
+    fn short_operator_token_is_a_config_error() {
+        let with = |token: &str| resolve(None, &env_of(&[("OPERATOR_TOKEN", token)]), &[]);
+        assert!(with("too-short").is_err());
+        assert_eq!(with("").unwrap().operator_token, None);
+        let token = "t".repeat(32);
+        assert_eq!(with(&token).unwrap().operator_token, Some(token));
     }
 }

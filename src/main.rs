@@ -3,12 +3,12 @@ use std::env;
 use std::fs;
 #[cfg(unix)]
 use std::fs::File;
-use std::io::{Read, Write};
 use weyachain::block::{BlockHeader, current_timestamp, mine_block};
 use weyachain::{Address, Chain, Keypair, Transaction};
 mod config;
 mod dbcmd;
 mod gateway;
+mod http;
 mod httpc;
 mod miner;
 mod p2p;
@@ -19,7 +19,6 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
@@ -115,7 +114,50 @@ struct NodeState {
 /// Confirmations after which clients show a transaction as final. A display hint, not a
 /// consensus rule, and a placeholder until the testnet gives measurements (ADR-0009).
 const CONFIRMATIONS_REQUIRED: u64 = 10;
-const MAX_HTTP_REQUEST_BYTES: usize = 64 * 1024;
+/// The node RPC is internal; this only keeps a runaway client from exhausting threads.
+const MAX_RPC_CONNECTIONS: usize = 512;
+
+/// Who may use the RPC, and from which web pages.
+struct RpcAccess {
+    cors: http::Cors,
+    operator: OperatorAccess,
+}
+
+/// Access to the operator routes `/mine`, `/peers` and `/metrics`.
+enum OperatorAccess {
+    Open,
+    Token(String),
+    Closed,
+}
+
+impl RpcAccess {
+    fn new(cfg: &config::NodeConfig) -> RpcAccess {
+        let devnet = cfg.network == config::Network::Devnet;
+        RpcAccess {
+            cors: if devnet {
+                http::Cors::Any
+            } else {
+                http::Cors::Off
+            },
+            operator: match &cfg.operator_token {
+                Some(token) => OperatorAccess::Token(token.clone()),
+                None if devnet => OperatorAccess::Open,
+                // Loopback is no exception: a proxy on the same machine may forward anything.
+                None => OperatorAccess::Closed,
+            },
+        }
+    }
+
+    /// Why a request for an operator route is refused, if it is.
+    fn refusal(&self, authorization: Option<&str>) -> Option<(u16, &'static str)> {
+        match &self.operator {
+            OperatorAccess::Open => None,
+            OperatorAccess::Token(token) if http::token_matches(authorization, token) => None,
+            OperatorAccess::Token(_) => Some((401, "operator token required")),
+            OperatorAccess::Closed => Some((403, "set OPERATOR_TOKEN to use operator routes")),
+        }
+    }
+}
 
 fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::load(args)?;
@@ -172,18 +214,11 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let listener = TcpListener::bind(address)?;
     println!("HTTP API listening on http://{address}");
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                let state = Arc::clone(&state);
-                let path = path.clone();
-                std::thread::spawn(move || {
-                    let _ = handle_http(stream, state, &path);
-                });
-            }
-            Err(error) => eprintln!("accept failed: {error}"),
-        }
-    }
+    let access = RpcAccess::new(&cfg);
+    let slots = http::Slots::new(MAX_RPC_CONNECTIONS, MAX_RPC_CONNECTIONS);
+    http::serve(listener, slots, move |stream, _slot| {
+        let _ = handle_http(stream, Arc::clone(&state), &path, &access);
+    });
     Ok(())
 }
 
@@ -214,78 +249,42 @@ fn handle_http(
     mut stream: TcpStream,
     state: Arc<Mutex<NodeState>>,
     path: &Path,
+    access: &RpcAccess,
 ) -> std::io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut request = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let mut expected_length = None;
-    let mut headers_parsed = false;
-    loop {
-        let count = match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(_) => break,
-        };
-        request.extend_from_slice(&chunk[..count]);
-        if request.len() > MAX_HTTP_REQUEST_BYTES {
-            return respond(
-                &mut stream,
-                413,
-                "application/json",
-                br#"{"error":"request too large"}"#,
-            );
-        }
-        if !headers_parsed && request.windows(4).any(|window| window == b"\r\n\r\n") {
-            headers_parsed = true;
-            let header_end = request
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .unwrap()
-                + 4;
-            let headers = String::from_utf8_lossy(&request[..header_end]);
-            let content_length = headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().ok())
-                        .flatten()
-                })
-                .unwrap_or(0);
-            expected_length = Some(header_end + content_length);
-            if header_end + content_length > MAX_HTTP_REQUEST_BYTES {
-                return respond(
-                    &mut stream,
-                    413,
-                    "application/json",
-                    br#"{"error":"request too large"}"#,
-                );
+    let read = http::read_request(&mut stream, true, http::REQUEST_DEADLINE);
+    let origin = read.as_ref().ok().and_then(|r| r.header("origin"));
+    let cors = access.cors.headers(origin);
+    let respond = |stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]| {
+        http::write_response(stream, status, content_type, body, &cors)
+    };
+    let request = match &read {
+        Ok(request) => request,
+        Err(error) => {
+            if let Some((status, message)) = error.response() {
+                let body = http::error_body(message);
+                respond(&mut stream, status, "application/json", &body)?;
+                http::close_unread(stream, http::REFUSAL_PATIENCE);
             }
-            if request.len() >= header_end + content_length {
-                break;
-            }
-        }
-    }
-    let separator = match request.windows(4).position(|window| window == b"\r\n\r\n") {
-        Some(pos) => pos,
-        None => {
-            return respond(
-                &mut stream,
-                400,
-                "application/json",
-                br#"{"error":"malformed HTTP request"}"#,
-            );
+            return Ok(());
         }
     };
-    let header_text = String::from_utf8_lossy(&request[..separator]);
-    let mut first = header_text.lines().next().unwrap_or("").split_whitespace();
-    let method = first.next().unwrap_or("");
-    let target = first.next().unwrap_or("/");
-    let (route, query) = target.split_once('?').unwrap_or((target, ""));
-    let body_start = separator + 4;
-    let body_end = expected_length.unwrap_or(request.len()).min(request.len());
-    let body = &request[body_start..body_end];
+    let method = request.method.as_str();
+    let (route, query) = request
+        .target
+        .split_once('?')
+        .unwrap_or((&request.target, ""));
+    let body = request.body.as_slice();
+    if method != "OPTIONS"
+        && matches!(route, "/mine" | "/peers" | "/metrics")
+        && let Some((status, message)) = access.refusal(request.header("authorization"))
+    {
+        return respond(
+            &mut stream,
+            status,
+            "application/json",
+            &http::error_body(message),
+        );
+    }
     let response = match (method, route) {
         ("GET", "/health") => json_response(200, &serde_json::json!({"ok": true})),
         ("GET", "/status") => {
@@ -822,33 +821,6 @@ fn json_response(status: u16, value: &serde_json::Value) -> (u16, String, Vec<u8
     )
 }
 
-fn respond(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let reason = match status {
-        200 => "OK",
-        202 => "Accepted",
-        204 => "No Content",
-        400 => "Bad Request",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        413 => "Payload Too Large",
-        429 => "Too Many Requests",
-        _ => "Internal Server Error",
-    };
-    write!(
-        stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n\r\n",
-        body.len()
-    )?;
-    stream.write_all(body)?;
-    stream.flush()
-}
-
 fn command_init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::load(args)?;
     let path = cfg.chain_data.clone();
@@ -1142,8 +1114,20 @@ Settings may also come from environment variables or a JSON config file; see doc
 }
 
 #[cfg(test)]
+impl RpcAccess {
+    fn open() -> RpcAccess {
+        RpcAccess {
+            cors: http::Cors::Any,
+            operator: OperatorAccess::Open,
+        }
+    }
+}
+
+#[cfg(test)]
 mod api_tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::time::Duration;
     use weyachain::chain::{ChainError, CoinMetadata, genesis_block as make_genesis};
 
     fn new_chain(
@@ -1599,7 +1583,7 @@ mod api_tests {
         let (state, path) = (Arc::clone(state), path.to_owned());
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            let _ = handle_http(stream, state, &path);
+            let _ = handle_http(stream, state, &path, &RpcAccess::open());
         });
         let response = httpc::request(&addr, method, target, body, Duration::from_secs(20));
         server.join().unwrap();
@@ -1728,7 +1712,7 @@ mod api_tests {
             }));
             std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
-                let _ = handle_http(stream, state, Path::new(""));
+                let _ = handle_http(stream, state, Path::new(""), &RpcAccess::open());
             });
             httpc::request(
                 &addr,
@@ -1810,5 +1794,75 @@ mod api_tests {
         let mut other = remote;
         other.chain_id = "someone-else".into();
         assert!(p2p::install_candidate(&state, Path::new(""), other).is_err());
+    }
+
+    /// Status of one operator request to a node with this configuration.
+    fn peers_status(cfg: &config::NodeConfig, authorization: &str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let access = RpcAccess::new(cfg);
+        let state = Arc::new(Mutex::new(NodeState {
+            chain: deep_fork_pair(0).1,
+            pool: Vec::new(),
+            journal: None,
+        }));
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = handle_http(stream, state, Path::new(""), &access);
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        write!(stream, "GET /peers HTTP/1.1\r\n{authorization}\r\n").unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        server.join().unwrap();
+        text.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn operator_routes_need_the_token() {
+        let token = "k".repeat(32);
+        let cfg = devnet_config(Path::new("."), &[("OPERATOR_TOKEN", &token)]);
+        assert_eq!(peers_status(&cfg, ""), 401);
+        assert_eq!(peers_status(&cfg, "Authorization: Bearer nope\r\n"), 401);
+        let right = format!("Authorization: Bearer {token}\r\n");
+        assert_eq!(peers_status(&cfg, &right), 200);
+        assert_eq!(peers_status(&devnet_config(Path::new("."), &[]), ""), 200);
+    }
+
+    #[test]
+    fn testnet_without_token_refuses_operator_routes() {
+        let env = |name: &str| (name == "NETWORK").then(|| "testnet".to_owned());
+        let cfg = config::resolve(None, &env, &[]).unwrap();
+        assert_eq!(peers_status(&cfg, ""), 403);
+    }
+
+    #[test]
+    fn a_block_larger_than_64_kib_is_accepted() {
+        let funded: Vec<_> = (1..=180u8).map(|n| Keypair::from_seed([n; 32])).collect();
+        let funds = funded.iter().map(|key| (key.address(), 10)).collect();
+        let version = weyachain::PROTOCOL_VERSION;
+        let params = weyachain::chain::ChainParams {
+            max_block_transactions: 1000,
+            ..TEST_PARAMS
+        };
+        let genesis = weyachain::chain::genesis_block(0, funds, &test_coin(), params).unwrap();
+        let chain =
+            Chain::new_with_coin("big".into(), version, genesis, test_coin(), params).unwrap();
+        let txs = funded
+            .iter()
+            .map(|key| Transaction::transfer("big", version, key, [200; 32], 1, 0, 0))
+            .collect();
+        let block = make_block(&chain, [1; 32], txs).unwrap();
+        let body = serde_json::to_vec(&block).unwrap();
+        assert!(body.len() > http::MAX_BODY_BYTES, "{}", body.len());
+        let state = Arc::new(Mutex::new(NodeState {
+            chain,
+            pool: Vec::new(),
+            journal: None,
+        }));
+        let path = store::tests::temp_db("big-block").with_extension("json");
+        let (status, reply) = call_with_body(&state, &path, "POST", "/blocks", Some(&body));
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(state.lock().unwrap().chain.height().unwrap(), 1);
     }
 }
