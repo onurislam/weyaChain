@@ -1,10 +1,10 @@
 # Deploying on Coolify
 
-`compose.coolify.yaml` runs one node and the public gateway on a server with [Coolify](https://coolify.io). Coolify's proxy serves HTTPS and renews the certificate. The web apps are not part of this deployment yet.
+`compose.coolify.yaml` runs one node, the public gateway and the four web apps on a server with [Coolify](https://coolify.io). Coolify's proxy serves HTTPS and renews the certificates.
 
 | Port | Reachable from | Purpose |
 | --- | --- | --- |
-| 443 on your domain | everyone | Public API, forwarded to the gateway's port 8080 |
+| 443 on five domains | everyone | The API (port 8080 of `gateway`) and the four apps (port 8080 each) |
 | 9090 (`P2P_PORT`) | everyone | Peer connections. Raw TCP, so it bypasses the proxy and must be open in the firewall |
 | 8081 on `node` | containers only | Node RPC |
 | 9100 on `gateway` | containers only | Gateway metrics |
@@ -16,21 +16,33 @@
 
    | Variable | Value |
    | --- | --- |
-   | `GATEWAY_CORS_ORIGINS` | Required. Origins of the web apps, separated by commas, for example `https://wallet.example,https://explorer.example` |
+   | `API_URL` | Required. The public API with its version and a slash at the end, for example `https://api.example/v1/` |
+   | `EXPLORER_URL`, `WALLET_URL`, `MINER_URL`, `NODES_URL` | Addresses of the apps, for the links between them. An app without an address is left out of the menu |
+   | `GATEWAY_CORS_ORIGINS` | Required. Origins of all four apps, separated by commas and without a slash at the end, for example `https://explorer.example,https://wallet.example,https://miner.example,https://nodes.example` |
    | `PEER_ADVERTISE` | `host:port` under which other nodes reach this one |
    | `PEER_SEEDS` | Other nodes as `host:port`, separated by commas |
    | `NETWORK` | `testnet` by default |
    | `GATEWAY_ALLOW_MINING` | `1` by default, so that external and browser miners can work |
 
    Coolify generates the operator token as `SERVICE_PASSWORD_64_OPERATOR`.
-3. Set the domain of the `gateway` service to `https://<your domain>:8080`. The suffix names the container port; visitors still use 443.
-4. Deploy, then open `https://<your domain>/v1/status`.
+3. Give `gateway`, `explorer`, `wallet`, `web-miner` and `nodes` a domain each, written as `https://<domain>:8080`. The suffix names the container port; visitors still use 443.
+4. Deploy, then open `https://<API domain>/v1/status` and the apps.
+
+Each app needs a domain of its own. The browser keeps the encrypted wallet per origin, so no other app may be served from the wallet's domain.
 
 The gateway limits clients by the address that the proxy reports. If another proxy such as a CDN sits in front of Coolify, configure Coolify's proxy to trust it. Otherwise all visitors share one limit.
 
 ## Data
 
+The node runs in `archive` mode, because the Explorer and the Wallet show the history of an address and old blocks. It keeps every block: less than 1 GB of blocks a year while they are nearly empty, and up to 6 GB a day if every block is full. Watch the disk.
+
 The chain, the pending pool and the node's identity live in the volume `chain-data`, which survives deployments. Deleting the resource in Coolify also deletes its volumes unless you deselect that. A new resource starts with an empty volume and a new node identity.
+
+## Places on the globe
+
+The `places` service downloads two free databases from [DB-IP](https://db-ip.com/db/lite.php) (CC BY 4.0) once a month and puts them into the volume `places`: cities for the node, countries for the gateway. They take about 130 MB on disk, and the node holds its 125 MB in memory. Lookups happen on the server; no address of a peer or visitor is sent to anyone.
+
+The public API names the city of a node and only the country of a web miner. It never contains an IP address. To run without places, remove the service; the apps then say "Unknown place".
 
 ## Operator routes and monitoring
 
@@ -39,10 +51,10 @@ The chain, the pending pool and the node's identity live in the volume `chain-da
 ## Try it locally
 
 ```sh
-export GATEWAY_CORS_ORIGINS=https://wallet.example
+export API_URL=http://127.0.0.1:8085/v1/ GATEWAY_CORS_ORIGINS=https://wallet.example
 docker compose -p weya-gateway-check -f compose.coolify.yaml -f compose.coolify.local.yaml up -d --build
 node scripts/live-gateway-smoke.cjs
 docker compose -p weya-gateway-check -f compose.coolify.yaml -f compose.coolify.local.yaml down -v
 ```
 
-This uses a devnet chain on `127.0.0.1:8085`. HTTPS is added only by Coolify.
+This uses a devnet chain, with the API on `127.0.0.1:8085` and the apps on ports 8095 to 8098. The smoke test needs the origin above; to use the apps, set `GATEWAY_CORS_ORIGINS=http://127.0.0.1:8095,http://127.0.0.1:8096,http://127.0.0.1:8097,http://127.0.0.1:8098` instead. HTTPS is added only by Coolify.

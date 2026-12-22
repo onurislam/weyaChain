@@ -1,7 +1,7 @@
 # Local multi-node devnet
 
-The local Compose environment runs one primary node and two peer nodes on the
-`weya-devnet-1` chain. The devnet starts at an 8-bit PoW target (retargets every 10 blocks toward 30 s blocks, never easier than the start)
+The local Compose environment runs one primary node, two peer nodes, the gateway
+and the four web apps on the `weya-devnet-1` chain. The devnet starts at an 8-bit PoW target (retargets every 10 blocks toward 30 s blocks, never easier than the start)
 and pays a placeholder test-coin block reward plus transaction fees (genesis `block_reward`/`min_fee`/`coinbase_maturity`, no real value; rewards are spendable after `coinbase_maturity` blocks); it is intended for local integration testing only.
 The coin is Weya (WEYA). Coin metadata and chain parameters are committed into the genesis hash. After changing the genesis file, reset the devnet volumes; data created under the previous genesis is refused with `genesis mismatch`. The Compose volumes carry the protocol version in their names (`weya-devnet-v5-*`), so volumes of older versions stay behind untouched; remove them yourself once you no longer need them.
 
@@ -12,9 +12,24 @@ docker compose up --build --detach
 docker compose ps
 ```
 
-Open the Explorer at `http://127.0.0.1:8080/`, Wallet at
-`http://127.0.0.1:8080/wallet.html`, and Mining at
-`http://127.0.0.1:8080/mining.html`.
+| Address | What |
+| --- | --- |
+| `http://127.0.0.1:8090/` | Explorer |
+| `http://127.0.0.1:8091/` | Wallet |
+| `http://127.0.0.1:8092/` | Miner |
+| `http://127.0.0.1:8093/` | Nodes |
+| `http://127.0.0.1:8084/v1/` | Gateway, the API that the apps use |
+| `http://127.0.0.1:8080/` | API of the primary node, with `/mine` and `/peers`; the peers have 8082 and 8083 |
+
+Use `127.0.0.1` and not `localhost`: the links between the apps point there, and for the browser the two are different origins, so a wallet stored under one does not show under the other.
+
+## A devnet spread over the globe
+
+```sh
+docker compose -f compose.yaml -f compose.places.yaml up --build --detach
+```
+
+This gives every node a fixed private address with an invented place (`tests/vectors/places.mmdb`, written by `scripts/make-places.mjs`) and adds three more nodes, so that Miner and Nodes have something to show. Switching between the two forms needs a `docker compose down` first, since the subnet differs.
 
 ## Integration smoke test
 
@@ -66,7 +81,7 @@ its chain and pending-pool data.
 
 ## Peer recovery and network mismatch
 
-Nodes connect over the authenticated P2P protocol (see `docs/PROTOCOL.md`). Compose wires them with `PEER_SEEDS`/`PEER_ADVERTISE`. `GET http://127.0.0.1:8080/api/peers` shows the primary's peers. Malformed frames, forged identities, network mismatch, invalid blocks, flooding and connection limits are covered by Rust tests (`cargo test p2p`), not by scripts.
+Nodes connect over the authenticated P2P protocol (see `docs/PROTOCOL.md`). Compose wires them with `PEER_SEEDS`/`PEER_ADVERTISE`. `GET http://127.0.0.1:8080/peers` shows the primary's peers. Malformed frames, forged identities, network mismatch, invalid blocks, flooding and connection limits are covered by Rust tests (`cargo test p2p`), not by scripts.
 
 Restart a peer without deleting its volume; it must synchronise (headers-first) back to the primary chain:
 
@@ -92,7 +107,6 @@ Note: block timestamps may run at most 120 s ahead of the clock, so the script m
 `weyachain-node node` is the core (chain, P2P, RPC). `gateway` is the public entry that forwards a fixed route whitelist to the node, rate-limits per client and never exposes `/mine`, `/peers` or `/metrics`. Its routes also exist under `/v1/`; `/v1/openapi.json` describes them and `/v1/events` streams new blocks, reorgs and transaction status. Setting `OPERATOR_TOKEN` (at least 32 characters) closes the operator routes on a devnet node too; testnet and mainnet nodes always require it. See [DEPLOY.md](DEPLOY.md) for a public deployment. `miner` talks RPC only.
 
 ```sh
-docker compose --profile split up -d node gateway   # gateway on 127.0.0.1:8084
 node scripts/live-split-smoke.cjs                   # whitelist, 404s, 429 flood, miner --count 2
 ```
 
