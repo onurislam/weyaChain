@@ -17,7 +17,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use transport::{PeerId, SecureConn};
-use weyachain::block::BlockHeader;
+use weyachain::block::{BlockHeader, Hash};
 use weyachain::{Block, Chain, NodeKey, Transaction};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -891,17 +891,13 @@ impl Session {
 
     // -- serving requests
 
-    fn on_get_headers(&mut self, locator: Vec<String>, max: u32) -> Result<(), Fault> {
+    fn on_get_headers(&mut self, locator: Vec<Hash>, max: u32) -> Result<(), Fault> {
         if locator.len() > MAX_LOCATOR_ENTRIES {
             return Err(fault(20, "locator too long"));
         }
-        let hashes: Vec<[u8; 32]> = locator.iter().filter_map(|h| parse_hash(h)).collect();
-        if hashes.len() != locator.len() {
-            return Err(fault(10, "malformed locator hash"));
-        }
         let limit = (max as usize).clamp(1, MAX_HEADERS_PER_MESSAGE);
         let guard = self.net.state.lock().unwrap();
-        let headers = match guard.chain.find_in_locator(&hashes) {
+        let headers = match guard.chain.find_in_locator(&locator) {
             Some(height) => guard.chain.headers_after(height, limit),
             None => Vec::new(),
         };
@@ -910,15 +906,14 @@ impl Session {
         Ok(())
     }
 
-    fn on_get_blocks(&mut self, hashes: Vec<String>) -> Result<(), Fault> {
+    fn on_get_blocks(&mut self, hashes: Vec<Hash>) -> Result<(), Fault> {
         if hashes.len() > MAX_BLOCKS_PER_MESSAGE {
             return Err(fault(20, "too many blocks requested"));
         }
-        let parsed: Vec<[u8; 32]> = hashes.iter().filter_map(|h| parse_hash(h)).collect();
         let mut blocks = Vec::new();
         {
             let guard = self.net.state.lock().unwrap();
-            for height in parsed.iter().filter_map(|h| guard.chain.height_of(h)) {
+            for height in hashes.iter().filter_map(|h| guard.chain.height_of(h)) {
                 // A body this node no longer has is left out; the peer then asks someone else.
                 blocks.extend(
                     crate::stored_block(&guard.chain, &self.net.chain_path, height)
@@ -956,16 +951,7 @@ impl Session {
         if !matches!(self.sync, Sync::Idle) {
             return;
         }
-        let locator: Vec<String> = self
-            .net
-            .state
-            .lock()
-            .unwrap()
-            .chain
-            .locator()
-            .iter()
-            .map(hex::encode)
-            .collect();
+        let locator = self.net.state.lock().unwrap().chain.locator();
         self.sync = Sync::Headers {
             ancestor: None,
             headers: Vec::new(),
@@ -1019,7 +1005,7 @@ impl Session {
             let last = collected.last().expect("non-empty").hash();
             self.pace_requests();
             self.send(&Message::GetHeaders {
-                locator: vec![hex::encode(last)],
+                locator: vec![last],
                 max: MAX_HEADERS_PER_MESSAGE as u32,
             });
             return Ok(());
@@ -1101,10 +1087,10 @@ impl Session {
     fn request_blocks(&mut self) {
         self.pace_requests();
         if let Sync::Blocks { headers, next, .. } = &self.sync {
-            let hashes: Vec<String> = headers[*next..]
+            let hashes: Vec<Hash> = headers[*next..]
                 .iter()
                 .take(MAX_BLOCKS_PER_MESSAGE)
-                .map(|h| hex::encode(h.hash()))
+                .map(BlockHeader::hash)
                 .collect();
             self.send(&Message::GetBlocks { hashes });
         }
@@ -1447,17 +1433,14 @@ mod tests {
         loop {
             let reply = match Message::decode(&conn.recv().unwrap()).unwrap() {
                 Message::GetHeaders { locator, max } => {
-                    let locator: Vec<_> = locator.iter().filter_map(|h| parse_hash(h)).collect();
                     let from = chain.find_in_locator(&locator).unwrap();
                     Message::Headers {
                         headers: chain.headers_after(from, max as usize),
                     }
                 }
                 Message::GetBlocks { hashes } => {
-                    let heights: Vec<u64> = hashes
-                        .iter()
-                        .map(|h| chain.height_of(&parse_hash(h).unwrap()).unwrap())
-                        .collect();
+                    let heights: Vec<u64> =
+                        hashes.iter().map(|h| chain.height_of(h).unwrap()).collect();
                     if heights.iter().any(|height| *height > limit) {
                         return conn;
                     }

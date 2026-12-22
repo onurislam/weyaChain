@@ -2,6 +2,7 @@ pub mod block;
 pub mod browser;
 pub mod chain;
 pub mod crypto;
+pub mod encoding;
 pub mod headers;
 pub mod state;
 pub mod transaction;

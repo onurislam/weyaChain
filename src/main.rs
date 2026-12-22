@@ -195,11 +195,7 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         );
         chain.set_checkpoints(checkpoints)?;
     }
-    let (journal, pool) = pool::Journal::open(
-        &pool_file(&path, "pending.jsonl"),
-        &pool_file(&path, "pending.json"),
-        &chain,
-    )?;
+    let (journal, pool) = pool::Journal::open(&pool_file(&path), &chain)?;
     let state = Arc::new(Mutex::new(NodeState {
         chain,
         pool,
@@ -714,10 +710,9 @@ fn publish_tip(state: &NodeState) {
     }
 }
 
-fn pool_file(chain_path: &Path, extension: &str) -> PathBuf {
+fn pool_file(chain_path: &Path) -> PathBuf {
     let mut name = chain_path.as_os_str().to_owned();
-    name.push(".");
-    name.push(extension);
+    name.push(".pending.bin");
     PathBuf::from(name)
 }
 
@@ -1331,10 +1326,9 @@ mod api_tests {
             std::process::id(),
             hex::encode(tx.hash())
         ));
-        let legacy = path.with_extension("legacy");
-        let (mut journal, _) = pool::Journal::open(&path, &legacy, &chain).unwrap();
+        let (mut journal, _) = pool::Journal::open(&path, &chain).unwrap();
         journal.rewrite(std::slice::from_ref(&tx)).unwrap();
-        let reopened = |chain: &Chain| pool::Journal::open(&path, &legacy, chain).unwrap().1;
+        let reopened = |chain: &Chain| pool::Journal::open(&path, chain).unwrap().1;
         assert_eq!(reopened(&chain), vec![tx]);
         let empty_chain = new_chain(
             "pool-persist-empty".into(),

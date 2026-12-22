@@ -1,17 +1,19 @@
 //! Persistent chain storage on an embedded ACID key-value store (redb).
 //!
 //! Replaces the single `chain.json` snapshot that was rewritten in full for every block.
-//! Layout (schema v1, see `docs/architecture/design/0002-storage-state-root-node.md`):
+//! Layout (schema 2, see `docs/architecture/design/0002-storage-state-root-node.md`):
 //!
 //! | table        | key → value                                   | group |
 //! |--------------|-----------------------------------------------|-------|
 //! | `meta`       | name → bytes                                  | meta  |
-//! | `headers`    | block hash → header JSON                      | block |
-//! | `bodies`     | block hash → transaction list JSON            | block |
+//! | `headers`    | block hash → header                           | block |
+//! | `bodies`     | block hash → transaction list                 | block |
 //! | `canonical`  | height (u64) → block hash                     | block |
 //! | `accounts`   | address → balance, nonce, flags (always 3)    | state |
 //! | `tx_index`   | tx hash → height, position                    | index |
 //! | `addr_index` | address ‖ height ‖ position → tx hash         | index |
+//!
+//! Headers and transactions are stored in the form of `weyachain::encoding`.
 //!
 //! A save is one write transaction that touches only what changed: appended blocks, the
 //! accounts those blocks (or a reorg) affected, the index rows and the tip metadata. If the
@@ -32,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use weyachain::block::BlockHeader;
 use weyachain::chain::ChainParams;
+use weyachain::encoding::{Reader, decode, decode_transactions, encode_transactions};
 use weyachain::headers::HeaderChain;
 use weyachain::state::{StateTree, account_value, decode_value};
 use weyachain::{Address, Block, Chain, CoinMetadata, Transaction, sha256};
@@ -39,7 +42,7 @@ use weyachain::{Address, Block, Chain, CoinMetadata, Transaction, sha256};
 pub type R<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// Bumped on any incompatible change to the table layout or value encoding.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -428,7 +431,7 @@ impl Store {
         let Some(body) = bodies.get(&hash[..])? else {
             return Ok(None);
         };
-        Ok(Some(serde_json::from_slice(body.value())?))
+        Ok(Some(decode_transactions(body.value())?))
     }
 
     /// Where a transaction was confirmed: (height, position in block).
@@ -542,7 +545,7 @@ impl Store {
                             let body = bodies
                                 .remove(&hash[..])?
                                 .ok_or("stored block body missing")?;
-                            serde_json::from_slice(body.value())?
+                            decode_transactions(body.value())?
                         };
                         headers.remove(&hash[..])?;
                         for (position, tx) in txs.iter().enumerate() {
@@ -563,7 +566,7 @@ impl Store {
             for height in first_new..=tip_height {
                 let header = chain.header(height).ok_or("chain has a gap")?;
                 let hash = hash_at(height)?;
-                headers.insert(&hash[..], serde_json::to_vec(header)?.as_slice())?;
+                headers.insert(&hash[..], header.encode().as_slice())?;
                 canonical.insert(height, &hash[..])?;
                 if height >= 1 && height < chain.pruned_below {
                     continue; // header-only block of a pruned in-memory chain
@@ -571,7 +574,7 @@ impl Store {
                 let transactions = chain
                     .body(height)
                     .ok_or_else(|| format!("transactions of unsaved block {height} are gone"))?;
-                bodies.insert(&hash[..], serde_json::to_vec(&**transactions)?.as_slice())?;
+                bodies.insert(&hash[..], encode_transactions(transactions).as_slice())?;
                 for (position, tx) in transactions.iter().enumerate() {
                     let mut value = [0u8; 12];
                     value[..8].copy_from_slice(&height.to_le_bytes());
@@ -735,7 +738,7 @@ fn prune_bodies(
         let Some(body) = bodies.remove(&hash[..])?.map(|g| g.value().to_vec()) else {
             continue;
         };
-        let txs: Vec<Transaction> = serde_json::from_slice(&body)?;
+        let txs = decode_transactions(&body)?;
         for (position, tx) in txs.iter().enumerate() {
             tx_index.remove(&tx.hash()[..])?;
             for address in tx_addresses(tx) {
@@ -763,6 +766,7 @@ fn load_from<D: ReadableDatabase>(
         )
         .into());
     }
+    refuse_retired(schema)?;
     if schema < SCHEMA_VERSION {
         return Err(format!(
             "database schema {schema} is older than {SCHEMA_VERSION}; migrate it before starting"
@@ -803,7 +807,7 @@ fn load_from<D: ReadableDatabase>(
         .max(pruned_below);
     let read_body = |hash: &[u8]| -> R<Vec<Transaction>> {
         let body = bodies.get(hash)?.ok_or("stored block body missing")?;
-        Ok(serde_json::from_slice(body.value())?)
+        Ok(decode_transactions(body.value())?)
     };
     let mut chain_headers = HeaderChain::default();
     let mut recent: BTreeMap<u64, Arc<Vec<Transaction>>> = BTreeMap::new();
@@ -813,11 +817,12 @@ fn load_from<D: ReadableDatabase>(
         if height != chain_headers.len() {
             return Err("stored chain has a gap".into());
         }
-        let header: BlockHeader = serde_json::from_slice(
+        let header: BlockHeader = decode(
             headers
                 .get(&hash[..])?
                 .ok_or("stored header missing")?
                 .value(),
+            Reader::header,
         )?;
         if header.hash()[..] != hash[..] || header.index != height {
             return Err(format!("stored block {height} does not match its hash").into());
@@ -881,26 +886,40 @@ fn load_from<D: ReadableDatabase>(
     Ok(chain)
 }
 
+/// Schema 1 belongs to chains of protocol version 4 and older. Their transfers lack the second
+/// signature, so there is nothing to convert.
+fn refuse_retired(schema: u32) -> R<()> {
+    if schema > 1 {
+        return Ok(());
+    }
+    Err(
+        "this database holds a chain from before protocol version 5, which cannot be continued; \
+         start with a new data directory (the old files are left as they are)"
+            .into(),
+    )
+}
+
 /// One schema migration step: upgrades the database from `from` to `from + 1` inside the
 /// transaction it is given; the version bump is committed in the same transaction.
 pub type MigrationStep = fn(&redb::WriteTransaction) -> R<()>;
 
 /// Steps from older schemas to `SCHEMA_VERSION`, keyed by the version they upgrade from.
-/// Empty while schema 1 is the only one that exists.
+/// Empty while schema 2 is the only one that can be read.
 pub const MIGRATIONS: &[(u32, MigrationStep)] = &[];
+
+fn read_schema(db: &Database) -> R<u32> {
+    let rtx = db.begin_read()?;
+    let meta = rtx
+        .open_table(META)
+        .map_err(|_| "not a chain database (no metadata)")?;
+    meta_u32(&meta, "schema_version")?
+        .ok_or_else(|| "not a chain database (no schema version)".into())
+}
 
 /// Applies `steps` one at a time until `target`. Each step is atomic together with its version
 /// bump, so an interrupted migration resumes at the last completed step. Returns (from, to).
 pub fn run_migrations(db: &Database, target: u32, steps: &[(u32, MigrationStep)]) -> R<(u32, u32)> {
-    let read_version = || -> R<u32> {
-        let rtx = db.begin_read()?;
-        let meta = rtx
-            .open_table(META)
-            .map_err(|_| "not a chain database (no metadata)")?;
-        meta_u32(&meta, "schema_version")?
-            .ok_or_else(|| "not a chain database (no schema version)".into())
-    };
-    let start = read_version()?;
+    let start = read_schema(db)?;
     if start > target {
         return Err(format!(
             "database schema {start} is newer than this node understands ({target})"
@@ -929,6 +948,7 @@ pub fn run_migrations(db: &Database, target: u32, steps: &[(u32, MigrationStep)]
 pub fn migrate(chain_path: &Path) -> R<(u32, u32)> {
     let path = db_path(chain_path);
     let store = Store::open_with(&path, StoreOptions::default())?;
+    refuse_retired(read_schema(&store.db)?)?;
     run_migrations(&store.db, SCHEMA_VERSION, MIGRATIONS)
 }
 
@@ -1332,13 +1352,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn newer_and_older_schema_versions_are_refused() {
+    fn newer_and_retired_schema_versions_are_refused() {
         let funded = Keypair::from_seed([27; 32]);
         let chain = fresh_chain("store-schema", &funded);
         let path = temp_db("schema");
         let store = Store::open(&path).unwrap();
         store.save(&chain).unwrap();
-        for (version, word) in [(SCHEMA_VERSION + 1, "newer"), (SCHEMA_VERSION - 1, "older")] {
+        for (version, word) in [(SCHEMA_VERSION + 1, "newer"), (1, "new data directory")] {
             let wtx = store.db.begin_write().unwrap();
             {
                 let mut meta = wtx.open_table(META).unwrap();
@@ -1790,7 +1810,7 @@ pub(crate) mod tests {
         Err("disk on fire".into())
     }
 
-    fn database_at_schema_one(name: &str) -> Store {
+    fn current_database(name: &str) -> Store {
         let funded = Keypair::from_seed([61; 32]);
         let chain = fresh_chain(name, &funded);
         let store = Store::open_with(&temp_db(name), archive_options()).unwrap();
@@ -1800,48 +1820,48 @@ pub(crate) mod tests {
 
     #[test]
     fn migration_steps_run_in_order_and_each_bumps_the_version() {
-        let store = database_at_schema_one("mig-ok");
+        let store = current_database("mig-ok");
         assert_eq!(schema_of(&store), SCHEMA_VERSION);
-        let steps: &[(u32, MigrationStep)] = &[(1, step_one), (2, step_two)];
-        assert_eq!(run_migrations(&store.db, 3, steps).unwrap(), (1, 3));
-        assert_eq!(schema_of(&store), 3);
+        let steps: &[(u32, MigrationStep)] = &[(2, step_one), (3, step_two)];
+        assert_eq!(run_migrations(&store.db, 4, steps).unwrap(), (2, 4));
+        assert_eq!(schema_of(&store), 4);
         assert!(marker(&store, "migrated_1") && marker(&store, "migrated_2"));
         // nothing left to do the second time
-        assert_eq!(run_migrations(&store.db, 3, steps).unwrap(), (3, 3));
+        assert_eq!(run_migrations(&store.db, 4, steps).unwrap(), (4, 4));
         // the real table is empty today, so the real migration is a no-op at the current schema
-        let store = database_at_schema_one("mig-noop");
+        let store = current_database("mig-noop");
         assert_eq!(
             run_migrations(&store.db, SCHEMA_VERSION, MIGRATIONS).unwrap(),
-            (1, 1)
+            (SCHEMA_VERSION, SCHEMA_VERSION)
         );
     }
 
     #[test]
     fn a_failing_step_rolls_back_itself_but_keeps_the_completed_ones() {
-        let store = database_at_schema_one("mig-fail");
-        let steps: &[(u32, MigrationStep)] = &[(1, step_one), (2, broken_step)];
-        let error = run_migrations(&store.db, 3, steps).unwrap_err().to_string();
+        let store = current_database("mig-fail");
+        let steps: &[(u32, MigrationStep)] = &[(2, step_one), (3, broken_step)];
+        let error = run_migrations(&store.db, 4, steps).unwrap_err().to_string();
         assert!(error.contains("disk on fire"), "{error}");
-        assert_eq!(schema_of(&store), 2, "the finished step stays");
+        assert_eq!(schema_of(&store), 3, "the finished step stays");
         assert!(marker(&store, "migrated_1"));
         assert!(
             !marker(&store, "migrated_2"),
             "the failed step left no trace"
         );
-        // fixing the step and running again resumes at schema 2
-        let fixed: &[(u32, MigrationStep)] = &[(1, step_one), (2, step_two)];
-        assert_eq!(run_migrations(&store.db, 3, fixed).unwrap(), (2, 3));
+        // fixing the step and running again resumes at schema 3
+        let fixed: &[(u32, MigrationStep)] = &[(2, step_one), (3, step_two)];
+        assert_eq!(run_migrations(&store.db, 4, fixed).unwrap(), (3, 4));
         assert!(marker(&store, "migrated_2"));
     }
 
     #[test]
     fn missing_steps_and_newer_schemas_are_refused_without_changes() {
-        let store = database_at_schema_one("mig-refuse");
+        let store = current_database("mig-refuse");
         let error = run_migrations(&store.db, 3, &[]).unwrap_err().to_string();
-        assert!(error.contains("no migration from schema 1"), "{error}");
-        assert_eq!(schema_of(&store), 1);
+        assert!(error.contains("no migration from schema 2"), "{error}");
+        assert_eq!(schema_of(&store), 2);
         let error = run_migrations(&store.db, 0, &[]).unwrap_err().to_string();
         assert!(error.contains("newer than this node"), "{error}");
-        assert_eq!(schema_of(&store), 1);
+        assert_eq!(schema_of(&store), 2);
     }
 }

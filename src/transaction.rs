@@ -70,6 +70,12 @@ impl TransferTx {
         let mut buf = Vec::with_capacity(1536);
         buf.extend_from_slice(TX_DOMAIN);
         buf.push(KIND_TRANSFER);
+        self.write_signed_fields(&mut buf);
+        buf
+    }
+
+    /// The fields both signatures cover, also the start of the binary form (`encoding.rs`).
+    pub(crate) fn write_signed_fields(&self, buf: &mut Vec<u8>) {
         buf.extend_from_slice(&(self.chain_id.len() as u64).to_le_bytes());
         buf.extend_from_slice(self.chain_id.as_bytes());
         buf.extend_from_slice(&self.protocol_version.to_le_bytes());
@@ -80,7 +86,6 @@ impl TransferTx {
         buf.extend_from_slice(&self.amount.to_le_bytes());
         buf.extend_from_slice(&self.fee.to_le_bytes());
         buf.extend_from_slice(&self.nonce.to_le_bytes());
-        buf
     }
 
     /// Whether both signatures were made by the owner of `from`. The cheaper one goes first.
