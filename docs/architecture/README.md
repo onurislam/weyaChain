@@ -22,6 +22,7 @@ For the wire formats and rules a node actually enforces, see [`docs/PROTOCOL.md`
 | [0008](adr/0008-network-launch.md) | Network launch | Devnet, closed testnet, open testnet, then mainnet, each with exit criteria. | Proposed |
 | [0009](adr/0009-accepted-decision-package.md) | Decision package | PoW through the open testnet, probabilistic finality, typed transactions, coin metadata in genesis. | Accepted |
 | [0010](adr/0010-p2p-connectivity.md) | Peer connectivity | Noise-encrypted native P2P; the browser acts as a light client and optional miner. | Accepted |
+| [0011](adr/0011-post-quantum-signatures.md) | Post-quantum signatures | Every transfer needs an Ed25519 and an ML-DSA-44 signature. | Accepted |
 
 "Proposed" means the record describes the intended direction but has not been finalised. These records are expected to change as the testnet work produces measurements.
 
@@ -29,5 +30,5 @@ For the wire formats and rules a node actually enforces, see [`docs/PROTOCOL.md`
 
 | Note | Topic | Status |
 | --- | --- | --- |
-| [0001](design/0001-typed-transaction.md) | Typed, versioned transactions (Transfer, Coinbase, Genesis) | Implemented |
+| [0001](design/0001-typed-transaction.md) | Typed, versioned transactions (Transfer, Coinbase, Genesis) | Implemented; signatures and address extended by ADR-0011 |
 | [0002](design/0002-storage-state-root-node.md) | Storage, state root and node process split | Implemented, with deviations listed at the end of the note |
