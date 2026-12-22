@@ -14,7 +14,7 @@ A proof-of-work blockchain written in Rust, with a wallet, an explorer and a min
 - **P2P:** Noise-encrypted TCP connections with Ed25519 peer identities, headers-first sync, block and transaction gossip, peer scoring, bans and rate limits.
 - **Storage:** an embedded [redb](https://github.com/cberner/redb) database with one atomic write per block, crash-safety tests, and `archive`, `full` and `pruned` history modes. Only headers and recent blocks stay in memory.
 - **Networks:** separate genesis and chain ID for devnet, testnet and mainnet; the database is bound to its network.
-- **Process split:** `node` (chain, P2P, RPC), `gateway` (public whitelist API with rate limiting) and `miner` (RPC-only) can run as separate processes.
+- **Process split:** `node` (chain, P2P, RPC), `gateway` (public, versioned API with rate limiting, connection limits and live events) and `miner` (RPC-only) can run as separate processes.
 - **Web client:** explorer, wallet (keys stay in the tab, encrypted backup) with confirmation counts, and a CPU miner, with no build step.
 
 ## Quick start (local devnet)
@@ -55,7 +55,7 @@ cargo build --release
 ./target/release/weyachain-node db info --data ./data/chain.json
 ```
 
-Configuration comes from command-line flags, then environment variables, then a JSON file (`--config`). `NETWORK=devnet|testnet|mainnet` selects the genesis and default ports. Details are in [docs/DEVNET.md](docs/DEVNET.md).
+Configuration comes from command-line flags, then environment variables, then a JSON file (`--config`). `NETWORK=devnet|testnet|mainnet` selects the genesis and default ports. Details are in [docs/DEVNET.md](docs/DEVNET.md). To run a public node and gateway, see [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## Tests
 
@@ -75,6 +75,7 @@ The transaction and state-root encodings are pinned by independent reference vec
 | `networks/`, `genesis.json` | Genesis files for testnet, mainnet and the local devnet |
 | `tests/vectors/` | Reference test vectors for the encodings |
 | `scripts/` | Vector generators and live Docker smoke tests |
+| `ops/` | Prometheus scrape example and alert rules |
 | `docs/` | [Roadmap](docs/ROADMAP.md), [protocol notes](docs/PROTOCOL.md), [devnet guide](docs/DEVNET.md), [architecture decisions and design notes](docs/architecture/README.md) |
 
 ## Documentation

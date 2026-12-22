@@ -52,6 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "db" => dbcmd::run(&rest)?,
         "gateway" => gateway::run(&rest)?,
         "miner" => miner::run(&rest)?,
+        "healthcheck" => command_healthcheck(&rest)?,
         other => {
             return Err(format!("unknown command '{other}'; run 'weyachain-node help'").into());
         }
@@ -853,6 +854,20 @@ fn json_response(status: u16, value: &serde_json::Value) -> (u16, String, Vec<u8
         "application/json".to_owned(),
         serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()),
     )
+}
+
+/// `healthcheck host:port/route`: succeeds if the route answers with 200. For container health
+/// checks, because the image has no curl.
+fn command_healthcheck(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let url = args.first().ok_or("usage: healthcheck host:port/route")?;
+    let slash = url.find('/').ok_or("the route is missing")?;
+    let timeout = std::time::Duration::from_secs(5);
+    let response = httpc::request(&url[..slash], "GET", &url[slash..], None, timeout)?;
+    if response.status == 200 {
+        Ok(())
+    } else {
+        Err(format!("{url} answered {}", response.status).into())
+    }
 }
 
 fn command_init(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -2026,5 +2041,22 @@ mod api_tests {
         let depth = short.reorg_depth_to(&long);
         assert!(text.contains("\nweya_reorgs_total 1\n"));
         assert!(text.contains(&format!("\nweya_last_reorg_depth {depth}\n")));
+    }
+
+    #[test]
+    fn healthcheck_succeeds_only_on_200() {
+        let answer = |status: u16| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = http::read_request(&mut stream, false, http::REQUEST_DEADLINE);
+                let _ = http::write_response(&mut stream, status, "text/plain", b"", "");
+            });
+            command_healthcheck(&[format!("{addr}/health")])
+        };
+        assert!(answer(200).is_ok());
+        assert!(answer(502).unwrap_err().to_string().contains("502"));
+        assert!(command_healthcheck(&["127.0.0.1:1".into()]).is_err());
     }
 }

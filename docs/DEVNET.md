@@ -54,8 +54,10 @@ The fork smoke test also checks that a transaction included only in the losing
 branch is returned to the pending pool after reorganization, provided it is
 still valid against the selected chain state.
 
-Each node also persists its pending pool atomically beside its chain data,
-using `<CHAIN_DATA>.pending.json` (for example `/data/chain.json.pending.json`).
+Each node also persists its pending pool beside its chain data, using
+`<CHAIN_DATA>.pending.jsonl` (for example `/data/chain.json.pending.jsonl`).
+An accepted transaction adds one line; the file is rewritten when a block changes
+the pool. A `.pending.json` file from an older version is converted once.
 On startup, entries are replayed in order and independently revalidated against
 the loaded chain; duplicate, invalid, over-capacity, or no-longer-funded entries
 are discarded. Pool changes from local submissions, peers, confirmations, and
@@ -87,7 +89,7 @@ Note: block timestamps may run at most 120 s ahead of the clock, so the script m
 
 ## Process split (gateway and miner)
 
-`weyachain-node node` is the core (chain, P2P, RPC). `gateway` is the public entry that forwards a fixed route whitelist to the node, rate-limits per client and never exposes `/mine` or `/peers`. `miner` talks RPC only.
+`weyachain-node node` is the core (chain, P2P, RPC). `gateway` is the public entry that forwards a fixed route whitelist to the node, rate-limits per client and never exposes `/mine`, `/peers` or `/metrics`. Its routes also exist under `/v1/`; `/v1/openapi.json` describes them and `/v1/events` streams new blocks, reorgs and transaction status. Setting `OPERATOR_TOKEN` (at least 32 characters) closes the operator routes on a devnet node too; testnet and mainnet nodes always require it. See [DEPLOY.md](DEPLOY.md) for a public deployment. `miner` talks RPC only.
 
 ```sh
 docker compose --profile split up -d node gateway   # gateway on 127.0.0.1:8084

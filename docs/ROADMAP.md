@@ -14,7 +14,7 @@ Nothing has been deployed beyond a local machine yet. All economic and timing va
 
 Features come first; the large test campaigns (fuzzing, attack scenarios, load, closed testnet) follow. Unit tests are still written with each feature. The packages, in order:
 
-1. **Package A: public entry point.** TLS, CORS, protected operator routes, a versioned API description, live updates, monitoring and a pending-pool file that is no longer rewritten for every transaction. (Phases 4 and 7)
+1. **Package A: public entry point** (code done, not deployed yet). TLS through Coolify, CORS, protected operator routes, a versioned API description, live updates, monitoring and a pending-pool file that is no longer rewritten for every transaction. (Phases 4 and 7)
 2. **Package B1: post-quantum signatures.** Changes the transaction format and therefore the chain, so it must land before any testnet. Includes the compact block encoding that the larger signatures need. (Phases 1 and 3)
 3. **Package B2: four separate web apps.** Explorer, wallet, web miner and nodes, each built and served on its own. (Phase 4)
 4. **Package C: node features the testnet needs.** Fast sync, persistent bans, DNS seeds and automatic pruning. (Phases 2 and 3)
@@ -87,8 +87,9 @@ Design: [design note 0002](architecture/design/0002-storage-state-root-node.md).
 ## Phase 4: API, Light Client and Wallet
 
 - [x] Confirmation count in the wallet and explorer (10, a placeholder until measured).
-- [ ] TLS, authentication and a CORS policy for the public `gateway`.
-- [ ] Versioned API description (OpenAPI) and live updates for new blocks and transaction status.
+- [x] CORS policy, connection limits and token-protected operator routes for the public `gateway`.
+- [ ] TLS on a real domain. The Coolify deployment is ready (`docs/DEPLOY.md`) but not installed.
+- [x] Versioned API description (OpenAPI) and live updates for new blocks and transaction status.
 - [ ] Four separate web apps instead of one shared page set:
   - [ ] Explorer: blocks, transactions, addresses.
   - [ ] Wallet: keys, balance, sending. No other app touches keys.
@@ -127,7 +128,8 @@ This phase starts only after consensus and economics are settled.
 
 - [x] CI: format, clippy, tests, WASM build, web tests and Docker build on every push and pull request.
 - [ ] Reproducible builds, signed release binaries and an SBOM.
-- [ ] Monitoring: metrics, logs and alerts (block production stalls, peer count, forks).
+- [x] Metrics and alert rules (block production stalls, peer count, reorgs), with placeholder thresholds.
+- [ ] Run Prometheus with alert delivery and collect logs.
 - [ ] Seed nodes across several regions and providers.
 - [ ] Key management for seed, checkpoint-signing and release keys (backup and rotation).
 - [ ] Incident response plan: critical bugs, chain halts, emergency upgrades.

@@ -28,7 +28,7 @@ In scope:
 Out of scope:
 
 - the devnet faucet seed in `genesis.json` and the docs, which is public on purpose;
-- the HTTP API being reachable without authentication when you deliberately bind it to a public address (`ALLOW_REMOTE_API=1`); the `gateway` process is the intended public entry point;
+- the HTTP API being reachable without authentication when you deliberately bind it to a public address (`ALLOW_REMOTE_API=1`), except for the operator routes, which need a token on testnet and mainnet; the `gateway` process is the intended public entry point;
 - placeholder values in the testnet and mainnet genesis files;
 - findings that need a 51% hash-power majority, which proof of work cannot prevent by design.
 

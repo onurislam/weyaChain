@@ -1,0 +1,13 @@
+# Runs compose.coolify.yaml on this machine with a devnet chain, for scripts/live-gateway-smoke.cjs:
+#   docker compose -p weya-gateway-check -f compose.coolify.yaml -f compose.coolify.local.yaml up -d --build
+services:
+  node:
+    environment:
+      NETWORK: devnet
+      GENESIS_CONFIG: /app/genesis.json
+      OPERATOR_TOKEN: local-check-token-0123456789abcdef
+    ports: !override
+      - "127.0.0.1:19190:9090"
+  gateway:
+    ports:
+      - "127.0.0.1:8085:8080"
