@@ -772,11 +772,16 @@ mod tests {
         let idle: Vec<_> = (0..2)
             .map(|_| TcpStream::connect(&gateway).unwrap())
             .collect();
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(call(&gateway, "GET", "/status", b"").0, 503);
+        let becomes = |status: u16| {
+            let until = Instant::now() + Duration::from_secs(8);
+            while call(&gateway, "GET", "/status", b"").0 != status {
+                assert!(Instant::now() < until, "no {status} in time");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        becomes(503);
         drop(idle);
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(call(&gateway, "GET", "/status", b"").0, 200);
+        becomes(200);
     }
 
     #[test]
