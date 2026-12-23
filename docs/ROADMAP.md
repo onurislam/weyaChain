@@ -12,14 +12,15 @@ Nothing has been deployed beyond a local machine yet. All economic and timing va
 
 ## Next up
 
-The items below are the near-term priorities, roughly in order. Each links to its place in the phases further down.
+Features come first; the large test campaigns (fuzzing, attack scenarios, load, closed testnet) follow. Unit tests are still written with each feature. The packages, in order:
 
-1. **Name the coin and regenerate the testnet genesis.** Choose the coin name and ticker, then regenerate `networks/testnet.json` with them, replace the placeholder chain ID prefix `brc`, and rename the `BLOCKCHAIN-CORE-*` domain tags in the same breaking change. (Phase 0, Phase 1)
-2. **Show confirmations in the wallet and explorer**, as ADR-0009 requires for probabilistic finality. (Phase 4)
-3. **Harden the public entry point.** TLS, authentication where needed and a versioned API description for the `gateway`. (Phase 4)
-4. **Finish the open protocol items.** Fee-based eviction when the pending pool is full, and the state overlay/undo layer so a node no longer keeps every block in memory. (Phase 1, Phase 3)
-5. **Finalise the Proposed ADRs** (threat model, governance, compliance, launch path) and write the capacity document. (Phase 0)
-6. **Closed testnet.** Run 5–10 nodes in several regions with known operators and measure block time, fork rate and sync time, then set real values for the genesis parameters. (Phase 8)
+1. **Package A: public entry point** (code done, not deployed yet). TLS through Coolify, CORS, protected operator routes, a versioned API description, live updates, monitoring and a pending-pool file that is no longer rewritten for every transaction. (Phases 4 and 7)
+2. **Package B1: post-quantum signatures.** Changes the transaction format and therefore the chain, so it must land before any testnet. Includes the compact block encoding that the larger signatures need. (Phases 1 and 3)
+3. **Package B2: four separate web apps.** Explorer, wallet, web miner and nodes, each built and served on its own. (Phase 4)
+4. **Package C: node features the testnet needs.** Fast sync, persistent bans, DNS seeds and automatic pruning. (Phases 2 and 3)
+5. **Package D: testnet preparation.** Faucet, signed releases, operator guide, API documentation and risk text. (Phases 4, 7 and 9)
+
+Finalising the Proposed ADRs and the capacity document (Phase 0) runs alongside and must be done before the closed testnet (Phase 8).
 
 ## Phase 0: Decisions
 
@@ -31,7 +32,7 @@ The items below are the near-term priorities, roughly in order. Each links to it
 - [ ] Finalise governance (ADR-0006), compliance (ADR-0007) and the launch path (ADR-0008).
 - [ ] Set target block time, block size and throughput from testnet measurements.
 - [ ] Economic model: total supply, block reward schedule, fee policy, genesis allocation.
-- [ ] Coin name and ticker.
+- [x] Coin name and ticker: Weya (WEYA).
 - [ ] Capacity document and architecture diagrams (requirements and ADRs exist).
 
 ## Phase 1: Protocol and Consensus
@@ -45,9 +46,10 @@ The items below are the near-term priorities, roughly in order. Each links to it
 - [x] Reorg depth limit (`max_reorg_depth`) and a checkpoint file (`CHECKPOINTS`).
 - [x] Timestamp rule: strictly increasing and at most 120 s in the future, which blocks time-warp manipulation.
 - [x] `sender == recipient` is allowed and only costs the fee.
-- [ ] Fee-based eviction when the pending pool is full.
+- [x] Fee-based eviction when the pending pool is full, and a limit per sender.
 - [ ] Signed checkpoint lists (needs key management, Phase 7).
 - [ ] Hard-fork activation heights: designed in `docs/PROTOCOL.md` and ADR-0006, built when a second rule set is needed.
+- [ ] Post-quantum signatures: transfers signed with ML-DSA (FIPS 204), proposed as a hybrid with Ed25519 so that both must be broken to forge a transfer. Needs an ADR and a new protocol version.
 - [ ] Cryptographic review of the hash and signature schemes, domain separation and malleability.
 
 ## Phase 2: Network (P2P)
@@ -63,6 +65,7 @@ The items below are the near-term priorities, roughly in order. Each links to it
 - [ ] Parallel block download from several peers.
 - [ ] Persistent bans.
 - [ ] NAT traversal and DNS seeds.
+- [ ] Post-quantum key exchange for peer connections (today X25519). Lower priority: peers exchange public chain data.
 - [ ] Browser connectivity (WebRTC or a WebSocket relay), as described in ADR-0010.
 
 ## Phase 3: Storage and Node Architecture
@@ -77,15 +80,21 @@ Design: [design note 0002](architecture/design/0002-storage-state-root-node.md).
 - [x] Process split into `node`, `gateway` and `miner`.
 - [x] Configuration from CLI, environment and a JSON file; separate genesis and chain ID per network; the database is bound to its network.
 - [x] Database tools: `db info`, `verify`, `prune`, `migrate`, `import-json`, `backup`.
-- [ ] State overlay/undo layer so a node does not hold every block in memory.
+- [x] Only headers and recent block bodies stay in memory; older bodies are read from the database.
 - [ ] Automatic pruning schedule (pruning is manual today).
-- [ ] Binary block encoding (schema v2) as the first real migration.
+- [ ] Binary block encoding (schema v2) for storage and P2P. Required by post-quantum signatures, which are about 38 times larger than Ed25519 ones.
 
 ## Phase 4: API, Light Client and Wallet
 
-- [ ] Confirmation count in the wallet and explorer.
-- [ ] TLS, authentication and a CORS policy for the public `gateway`.
-- [ ] Versioned API description (OpenAPI) and WebSocket subscriptions for new blocks and transaction status.
+- [x] Confirmation count in the wallet and explorer (10, a placeholder until measured).
+- [x] CORS policy, connection limits and token-protected operator routes for the public `gateway`.
+- [ ] TLS on a real domain. The Coolify deployment is ready (`docs/DEPLOY.md`) but not installed.
+- [x] Versioned API description (OpenAPI) and live updates for new blocks and transaction status.
+- [ ] Four separate web apps instead of one shared page set:
+  - [ ] Explorer: blocks, transactions, addresses.
+  - [ ] Wallet: keys, balance, sending. No other app touches keys.
+  - [ ] Web miner: browser mining with a world map of network connections.
+  - [ ] Nodes: which nodes are connected and from where, at country or city level. IP addresses are not shown.
 - [ ] Light client: header sync in the browser so state proofs no longer trust the node's tip; proofs for past heights.
 - [ ] Wallet: HD keys and mnemonic phrases, multiple accounts, hardware wallet support.
 - [ ] Wallet security: CSP, subresource integrity, phishing protection, security review.
@@ -119,7 +128,8 @@ This phase starts only after consensus and economics are settled.
 
 - [x] CI: format, clippy, tests, WASM build, web tests and Docker build on every push and pull request.
 - [ ] Reproducible builds, signed release binaries and an SBOM.
-- [ ] Monitoring: metrics, logs and alerts (block production stalls, peer count, forks).
+- [x] Metrics and alert rules (block production stalls, peer count, reorgs), with placeholder thresholds.
+- [ ] Run Prometheus with alert delivery and collect logs.
 - [ ] Seed nodes across several regions and providers.
 - [ ] Key management for seed, checkpoint-signing and release keys (backup and rotation).
 - [ ] Incident response plan: critical bugs, chain halts, emergency upgrades.
@@ -147,4 +157,4 @@ This phase starts only after consensus and economics are settled.
 
 ## Critical path
 
-Coin name and testnet genesis, then the public entry point, then a closed testnet to measure real parameters. Security testing (Phase 6) runs alongside the testnet work and must be finished before an open testnet invites the public. Tokens and applications (Phase 5) wait until consensus and economics are settled.
+The public entry point, then a closed testnet to measure real parameters. Security testing (Phase 6) runs alongside the testnet work and must be finished before an open testnet invites the public. Tokens and applications (Phase 5) wait until consensus and economics are settled.

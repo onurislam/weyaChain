@@ -369,3 +369,13 @@ Verification at each step: `cargo fmt`, `cargo test`, release, WASM build, `npm 
 - **Configuration.** CLI > env > file. Separate genesis and chain ID per network; database is network-bound.
 - **Migration.** `MIGRATIONS` step table (currently empty, schema 1); `db import-json` for JSON→KV.
 - **Process separation.** Three processes with one-way dependency: gateway and miner → node RPC. Gateway does not provide auth/TLS (Phase 4).
+
+## Implementation Note 4 (2026-12-22): Bounded Memory (§14 Step 1)
+
+- **State.** The state tree is the only account store in memory. Changes of a block are collected on top of it, so checking a block costs what the block touches; the `HashMap` copies are gone.
+- **Headers.** All headers stay in memory in shared chunks of 1024 (`src/headers.rs`), so preparing a competing chain copies pointers.
+- **Bodies.** Only `max_reorg_depth + coinbase_maturity + 10` bodies stay in memory. There is still no stored undo data: undoing a block needs its body and the coinbase it matured.
+- **Pruning.** The minimum `keep_blocks` was the maximum of the two distances and too small for the deepest reorg; it is now the same sum.
+- **Backup.** `db backup` copies the tables, because a loaded chain no longer holds old bodies.
+- **Measured.** 215 bytes retained per block with 10 transfers per block (a body is at least 2,376 bytes), or about 225 MB per year at 30-second blocks. Repeat with `cargo test --release retained_memory_per_block -- --ignored --nocapture`.
+- **Not done:** schema v2 (binary bodies), snapshot sync.

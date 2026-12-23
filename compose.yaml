@@ -16,7 +16,7 @@ services:
       - "127.0.0.1:8080:80"
       - "127.0.0.1:19090:9090"
     volumes:
-      - blockchain-data-v3:/data
+      - weya-devnet-node:/data
     networks:
       default:
         aliases:
@@ -34,7 +34,7 @@ services:
       PEER_ADVERTISE: node-peer:9090
       PEER_SEEDS: primary-peer:9090
     volumes:
-      - blockchain-peer-data-v2:/data
+      - weya-devnet-peer-1:/data
     networks:
       - default
   node-peer-2:
@@ -49,7 +49,7 @@ services:
       PEER_ADVERTISE: node-peer-2:9090
       PEER_SEEDS: primary-peer:9090
     volumes:
-      - blockchain-peer-data-v3:/data
+      - weya-devnet-peer-2:/data
     networks:
       - default
   # Process split (docker compose --profile split up): the gateway is the only public entry,
@@ -84,6 +84,6 @@ services:
       - node
 
 volumes:
-  blockchain-data-v3:
-  blockchain-peer-data-v2:
-  blockchain-peer-data-v3:
+  weya-devnet-node:
+  weya-devnet-peer-1:
+  weya-devnet-peer-2:

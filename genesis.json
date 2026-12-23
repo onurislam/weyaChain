@@ -1,9 +1,9 @@
 {
-  "chain_id": "browser-first-local-devnet-v2",
-  "protocol_version": 3,
+  "chain_id": "weya-devnet-1",
+  "protocol_version": 4,
   "difficulty": 8,
   "unit": "smallest-unit",
-  "coin": { "name": "Browser Coin", "symbol": "BRC", "decimals": 6 },
+  "coin": { "name": "Weya", "symbol": "WEYA", "decimals": 6 },
   "block_reward": 50000000,
   "min_fee": 1000,
   "coinbase_maturity": 5,

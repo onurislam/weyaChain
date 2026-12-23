@@ -31,37 +31,37 @@ function keypair(seedByte) {
 function transferSigningBytes(t) {
   const chain = text(t.chain_id);
   return cat(
-    text('BLOCKCHAIN-CORE-TX\0'), Buffer.from([KIND_TRANSFER]),
+    text('WEYACHAIN-TX\0'), Buffer.from([KIND_TRANSFER]),
     le(chain.length, 8), chain, le(t.protocol_version, 4),
     t.from, t.pubkey, t.to, le(t.amount, 8), le(t.fee, 8), le(t.nonce, 8),
   );
 }
-const HASH_DOMAIN = text('BLOCKCHAIN-CORE-TX-HASH\0\x01');
+const HASH_DOMAIN = text('WEYACHAIN-TX-HASH\0\x01');
 const transferHash = (sb, signature) => sha(cat(sb, HASH_DOMAIN, signature));
 const genesisBody = (g) => cat(g.to, le(g.amount, 8));
 const coinbaseBody = (c) => cat(le(text(c.chain_id).length, 8), text(c.chain_id), le(c.protocol_version, 4), le(c.height, 8), c.to, le(c.amount, 8));
 const coinbaseHash = (c) => sha(cat(HASH_DOMAIN, Buffer.from([KIND_COINBASE]), coinbaseBody(c)));
 const genesisHash = (g) => sha(cat(HASH_DOMAIN, Buffer.from([KIND_GENESIS]), genesisBody(g)));
 
-const leaf = (h) => sha(cat(text('BLOCKCHAIN-CORE-MERKLE-LEAF\0\x01'), h));
+const leaf = (h) => sha(cat(text('WEYACHAIN-MERKLE-LEAF\0\x01'), h));
 function merkle(hashes) {
   if (!hashes.length) return Buffer.alloc(32);
   let layer = hashes.map(leaf);
   while (layer.length > 1) {
     const next = [];
     for (let i = 0; i < layer.length; i += 2) {
-      next.push(sha(cat(text('BLOCKCHAIN-CORE-MERKLE-NODE\0\x01'), layer[i], layer[i + 1] || layer[i])));
+      next.push(sha(cat(text('WEYACHAIN-MERKLE-NODE\0\x01'), layer[i], layer[i + 1] || layer[i])));
     }
     layer = next;
   }
   return layer[0];
 }
 
-const headerBytes = (h) => cat(text('BLOCKCHAIN-CORE-BLOCK\0\x03'), le(h.index, 8), h.prev_hash, h.merkle_root, h.state_root, le(h.timestamp, 8), h.target, le(h.nonce, 8));
+const headerBytes = (h) => cat(text('WEYACHAIN-BLOCK\0\x03'), le(h.index, 8), h.prev_hash, h.merkle_root, h.state_root, le(h.timestamp, 8), h.target, le(h.nonce, 8));
 const alice = keypair(1);
 const bob = keypair(2);
 const CHAIN = 'vector-chain';
-const PV = 3;
+const PV = 4;
 
 function makeTransfer(name, from, to, amount, fee, nonce) {
   const t = { chain_id: CHAIN, protocol_version: PV, from: from.address, pubkey: from.pub, to: to.address, amount, fee, nonce };

@@ -1,11 +1,11 @@
 {
-  "chain_id": "brc-mainnet-1",
-  "protocol_version": 3,
+  "chain_id": "weya-mainnet-1",
+  "protocol_version": 4,
   "difficulty": 20,
   "unit": "smallest-unit",
   "coin": {
-    "name": "Browser Coin",
-    "symbol": "BRC",
+    "name": "Weya",
+    "symbol": "WEYA",
     "decimals": 6
   },
   "block_reward": 50000000,

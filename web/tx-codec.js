@@ -17,13 +17,13 @@ const bytes = (value) => (typeof value === 'string' ? fromHex(value) : new Uint8
 
 export function transferSigningBytes(tx) {
   const chain = utf8.encode(tx.chain_id);
-  return concat(utf8.encode('BLOCKCHAIN-CORE-TX\0'), Uint8Array.of(KIND_TRANSFER), le(chain.length, 8), chain, le(tx.protocol_version, 4), bytes(tx.from), bytes(tx.pubkey), bytes(tx.to), le(tx.amount, 8), le(tx.fee, 8), le(tx.nonce, 8));
+  return concat(utf8.encode('WEYACHAIN-TX\0'), Uint8Array.of(KIND_TRANSFER), le(chain.length, 8), chain, le(tx.protocol_version, 4), bytes(tx.from), bytes(tx.pubkey), bytes(tx.to), le(tx.amount, 8), le(tx.fee, 8), le(tx.nonce, 8));
 }
 
 export const coinbaseBody = (tx) => { const chain = utf8.encode(tx.chain_id); return concat(le(chain.length, 8), chain, le(tx.protocol_version, 4), le(tx.height, 8), bytes(tx.to), le(tx.amount, 8)); };
 export const genesisBody = (tx) => concat(bytes(tx.to), le(tx.amount, 8));
 
-const HASH_DOMAIN = utf8.encode('BLOCKCHAIN-CORE-TX-HASH\0\x01');
+const HASH_DOMAIN = utf8.encode('WEYACHAIN-TX-HASH\0\x01');
 
 // Unknown `type` throws: the node rejects it too, never ignores it.
 export async function txHash(tx) {
@@ -36,10 +36,10 @@ export async function txHash(tx) {
 export async function merkleRoot(transactions) {
   if (!transactions.length) return new Uint8Array(32);
   let layer = [];
-  for (const tx of transactions) layer.push(await sha256(concat(utf8.encode('BLOCKCHAIN-CORE-MERKLE-LEAF\0\x01'), await txHash(tx))));
+  for (const tx of transactions) layer.push(await sha256(concat(utf8.encode('WEYACHAIN-MERKLE-LEAF\0\x01'), await txHash(tx))));
   while (layer.length > 1) {
     const next = [];
-    for (let i = 0; i < layer.length; i += 2) next.push(await sha256(concat(utf8.encode('BLOCKCHAIN-CORE-MERKLE-NODE\0\x01'), layer[i], layer[i + 1] || layer[i])));
+    for (let i = 0; i < layer.length; i += 2) next.push(await sha256(concat(utf8.encode('WEYACHAIN-MERKLE-NODE\0\x01'), layer[i], layer[i + 1] || layer[i])));
     layer = next;
   }
   return layer[0];
@@ -48,7 +48,7 @@ export async function merkleRoot(transactions) {
 // Block header (protocol v3): domain || index u64 || prev_hash || merkle_root || state_root || timestamp u64 || target(32, big-endian) || nonce u64.
 // Header JSON carries prev_hash/merkle_root/state_root as number arrays and target as 64 hex characters.
 export function headerBytes(header) {
-  return concat(utf8.encode('BLOCKCHAIN-CORE-BLOCK\0\x03'), le(header.index, 8), bytes(header.prev_hash), bytes(header.merkle_root), bytes(header.state_root), le(header.timestamp, 8), bytes(header.target), le(header.nonce, 8));
+  return concat(utf8.encode('WEYACHAIN-BLOCK\0\x03'), le(header.index, 8), bytes(header.prev_hash), bytes(header.merkle_root), bytes(header.state_root), le(header.timestamp, 8), bytes(header.target), le(header.nonce, 8));
 }
 
 // hash <= target, both read as big-endian 256-bit numbers.

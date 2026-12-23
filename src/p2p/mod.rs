@@ -6,12 +6,14 @@
 pub mod message;
 pub mod transport;
 
-use crate::{MAX_PENDING_TRANSACTIONS, NodeState};
+use crate::NodeState;
+use crate::pool::{self, AdmitError, POOL_LIMITS};
 use message::*;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use transport::{PeerId, SecureConn};
@@ -25,12 +27,22 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A peer whose score drops to this value is disconnected and its address banned.
 const BAN_SCORE: i32 = -100;
 const MAX_SYNC_HEADERS: usize = 100_000;
+/// A long download is installed and saved every this many blocks, so that it neither piles up
+/// in memory nor starts over after a crash.
+const SYNC_STAGE_BLOCKS: usize = 256;
 const MAX_ADDRBOOK: usize = 1000;
 /// Messages per second a peer may sustain, and the burst it may send.
 const RATE_PER_SECOND: f64 = 100.0;
 const RATE_BURST: f64 = 200.0;
 const BYTES_PER_WINDOW: usize = 64 * 1024 * 1024;
 const BYTES_WINDOW: Duration = Duration::from_secs(10);
+/// Pause between our own sync requests: below `RATE_PER_SECOND`, or the peer would count an
+/// honest long sync as a flood and drop requests.
+const REQUEST_INTERVAL: Duration = Duration::from_millis(12);
+/// Pause between transactions relayed to one peer, below `RATE_PER_SECOND` for the same reason.
+const RELAY_INTERVAL: Duration = Duration::from_millis(15);
+/// Transactions waiting to be relayed to one peer; more are dropped.
+const MAX_RELAY_QUEUE: usize = 10_000;
 
 #[derive(Clone, Debug)]
 pub struct NetConfig {
@@ -76,6 +88,8 @@ pub struct Peer {
     pub inbound: bool,
     dial_addr: Option<String>,
     conn: Arc<SecureConn>,
+    /// Encoded transactions for this peer, sent at a pace it accepts.
+    relay: SyncSender<Arc<Vec<u8>>>,
     info: Mutex<PeerInfo>,
     score: AtomicI32,
     connected: Instant,
@@ -127,6 +141,16 @@ pub fn peer_summaries() -> serde_json::Value {
         Some(net) => net.summaries(),
         None => serde_json::json!({"node_id": null, "peers": []}),
     }
+}
+
+/// Connected peers: (inbound, outbound).
+pub fn peer_counts() -> (usize, usize) {
+    let Some(net) = NET.get() else {
+        return (0, 0);
+    };
+    let peers = net.peers.lock().unwrap();
+    let inbound = peers.values().filter(|peer| peer.inbound).count();
+    (inbound, peers.len() - inbound)
 }
 
 fn subnet_of(ip: IpAddr) -> Vec<u8> {
@@ -418,7 +442,7 @@ impl Net {
             p2p_version: P2P_VERSION,
             chain_id: chain.chain_id.clone(),
             protocol_version: chain.protocol_version,
-            genesis_hash: hex::encode(chain.blocks[0].header.hash()),
+            genesis_hash: hex::encode(chain.genesis_hash()),
             height: chain.height().unwrap_or(0),
             tip_hash: hex::encode(chain.tip().map(|b| b.header.hash()).unwrap_or([0; 32])),
             cumulative_work: chain.cumulative_work().to_string(),
@@ -483,12 +507,14 @@ impl Net {
             return;
         }
         conn.set_idle_timeout(IDLE_TIMEOUT);
+        let (relay, relayed) = sync_channel::<Arc<Vec<u8>>>(MAX_RELAY_QUEUE);
         let peer = Arc::new(Peer {
             id: conn.remote,
             addr: remote_addr,
             inbound,
             dial_addr: dial_addr.clone(),
             conn: Arc::clone(&conn),
+            relay,
             info: Mutex::new(PeerInfo {
                 height: their_hello.height,
                 tip: their_hello.tip_hash.clone(),
@@ -526,14 +552,27 @@ impl Net {
                 }
             });
         }
+        {
+            let conn = Arc::clone(&conn);
+            // Ends when the peer is gone and with it the sending side of the queue.
+            std::thread::spawn(move || {
+                for bytes in relayed {
+                    if conn.send(&bytes).is_err() {
+                        break;
+                    }
+                    std::thread::sleep(RELAY_INTERVAL);
+                }
+            });
+        }
         let mut session = Session {
             net: Arc::clone(self),
             peer: Arc::clone(&peer),
             sync: Sync::Idle,
-            tokens: RATE_BURST,
-            refilled: Instant::now(),
+            messages: Bucket::new(),
+            transactions: Bucket::new(),
             window_start: Instant::now(),
             window_bytes: 0,
+            last_request: Instant::now(),
         };
         if self.addrbook.lock().unwrap().len() < 20 {
             session.send(&Message::GetPeers);
@@ -587,8 +626,15 @@ impl Net {
     pub fn broadcast(&self, message: &Message, except: Option<PeerId>) {
         let bytes = message.encode();
         let peers: Vec<Arc<Peer>> = self.peers.lock().unwrap().values().cloned().collect();
+        let paced = matches!(message, Message::NewTx { .. });
+        let bytes = Arc::new(bytes);
         for peer in peers {
             if Some(peer.id) == except {
+                continue;
+            }
+            if paced {
+                // A peer that is this far behind misses the transaction, not a block.
+                let _ = peer.relay.try_send(Arc::clone(&bytes));
                 continue;
             }
             if peer.conn.send(&bytes).is_err() {
@@ -626,7 +672,7 @@ pub fn install_candidate(
     let mut guard = state.lock().map_err(|_| "node lock poisoned".to_owned())?;
     if candidate.chain_id != guard.chain.chain_id
         || candidate.protocol_version != guard.chain.protocol_version
-        || candidate.blocks[0].header.hash() != guard.chain.blocks[0].header.hash()
+        || candidate.genesis_hash() != guard.chain.genesis_hash()
     {
         return Err("candidate belongs to a different network".to_owned());
     }
@@ -646,37 +692,33 @@ pub fn install_candidate(
     candidate
         .set_checkpoints(guard.chain.checkpoints.clone())
         .map_err(|e| format!("candidate contradicts a checkpoint: {e}"))?;
-    let ancestor = guard.chain.blocks.len() as u64 - 1 - depth;
-    // Transactions of discarded blocks that the new chain does not contain go back to the pool.
-    let mut reinstate = guard.pool.clone();
-    for block in guard.chain.blocks.iter().skip(ancestor as usize + 1) {
-        for tx in &block.transactions {
-            let on_candidate = candidate
-                .blocks
-                .iter()
-                .any(|b| b.transactions.iter().any(|t| t.hash() == tx.hash()));
-            if !on_candidate && !reinstate.iter().any(|p| p.hash() == tx.hash()) {
-                reinstate.push(tx.clone());
-            }
+    if depth == 0 {
+        // Only new blocks on top: much cheaper than building the pool anew.
+        pool::remove_used(&candidate, &mut guard.pool);
+    } else {
+        let ancestor = guard.chain.headers.len() - 1 - depth;
+        // Transactions of discarded blocks that the new chain does not contain are pending again.
+        let mut pending = guard.pool.clone();
+        for (_, body) in guard.chain.bodies.range(ancestor + 1..) {
+            pending.extend(body.iter().cloned());
         }
+        guard.pool = pool::readmit(&candidate, pending, &POOL_LIMITS);
     }
+    let change = crate::events::between(&guard.chain, &candidate);
     guard.chain = candidate;
-    guard.pool.clear();
-    for tx in reinstate {
-        if crate::validate_pending(&guard, &tx).is_ok() {
-            guard.pool.push(tx);
-        }
+    if let Some(event) = change {
+        guard.events.publish(event);
     }
-    persist_chain(&guard, chain_path);
-    if let Err(error) = crate::persist_pool_if_enabled(&guard) {
+    persist_chain(&mut guard, chain_path);
+    if let Err(error) = crate::save_pool(&mut guard) {
         eprintln!("p2p: failed to save pool: {error}");
     }
     Ok(true)
 }
 
-fn persist_chain(guard: &NodeState, chain_path: &Path) {
+fn persist_chain(guard: &mut NodeState, chain_path: &Path) {
     if !chain_path.as_os_str().is_empty()
-        && let Err(error) = crate::save_chain(&guard.chain, chain_path)
+        && let Err(error) = crate::save_chain(&mut guard.chain, chain_path)
     {
         eprintln!("p2p: failed to save chain: {error}");
     }
@@ -695,18 +737,48 @@ enum Sync {
     Blocks {
         headers: Vec<BlockHeader>,
         next: usize,
+        /// Blocks added to `candidate` since it was last installed.
+        unsaved: usize,
         candidate: Box<Chain>,
     },
+}
+
+/// A token bucket for received messages.
+struct Bucket {
+    tokens: f64,
+    refilled: Instant,
+}
+
+impl Bucket {
+    fn new() -> Bucket {
+        Bucket {
+            tokens: RATE_BURST,
+            refilled: Instant::now(),
+        }
+    }
+
+    fn take(&mut self) -> Result<(), Fault> {
+        let elapsed = self.refilled.elapsed().as_secs_f64();
+        self.refilled = Instant::now();
+        self.tokens = (self.tokens + elapsed * RATE_PER_SECOND).min(RATE_BURST);
+        if self.tokens < 1.0 {
+            return Err(fault(20, "message rate limit exceeded"));
+        }
+        self.tokens -= 1.0;
+        Ok(())
+    }
 }
 
 struct Session {
     net: Arc<Net>,
     peer: Arc<Peer>,
     sync: Sync,
-    tokens: f64,
-    refilled: Instant,
+    messages: Bucket,
+    /// Relayed transactions count separately, so that they never crowd out a sync.
+    transactions: Bucket,
     window_start: Instant,
     window_bytes: usize,
+    last_request: Instant,
 }
 
 fn header_links(prev: &BlockHeader, next: &BlockHeader) -> bool {
@@ -753,13 +825,9 @@ impl Session {
         }
     }
 
-    /// Token bucket on message count plus a byte budget per window.
+    /// The byte budget per window.
     fn admit(&mut self, size: usize) -> Result<(), Fault> {
         let now = Instant::now();
-        self.tokens = (self.tokens
-            + now.duration_since(self.refilled).as_secs_f64() * RATE_PER_SECOND)
-            .min(RATE_BURST);
-        self.refilled = now;
         if now.duration_since(self.window_start) > BYTES_WINDOW {
             self.window_start = now;
             self.window_bytes = 0;
@@ -768,14 +836,14 @@ impl Session {
         if self.window_bytes > BYTES_PER_WINDOW {
             return Err(fault(30, "bandwidth limit exceeded"));
         }
-        if self.tokens < 1.0 {
-            return Err(fault(20, "message rate limit exceeded"));
-        }
-        self.tokens -= 1.0;
         Ok(())
     }
 
     fn handle(&mut self, message: Message) -> Result<(), Fault> {
+        match &message {
+            Message::NewTx { .. } => self.transactions.take()?,
+            _ => self.messages.take()?,
+        }
         match message {
             Message::Hello(_) => Err(fault(10, "unexpected second hello")),
             Message::Ping { nonce } => {
@@ -786,7 +854,14 @@ impl Session {
             Message::GetHeaders { locator, max } => self.on_get_headers(locator, max),
             Message::GetBlocks { hashes } => self.on_get_blocks(hashes),
             Message::Headers { headers } => self.on_headers(headers),
-            Message::Blocks { blocks } => self.on_blocks(blocks),
+            Message::Blocks { blocks } => {
+                let result = self.on_blocks(blocks);
+                if result.is_err() {
+                    // Whatever went wrong, the next announcement must be able to sync again.
+                    self.sync = Sync::Idle;
+                }
+                result
+            }
             Message::NewBlock { block } => self.on_new_block(block),
             Message::NewTx { tx } => self.on_new_tx(tx),
             Message::GetPeers => {
@@ -840,7 +915,17 @@ impl Session {
             return Err(fault(20, "too many blocks requested"));
         }
         let parsed: Vec<[u8; 32]> = hashes.iter().filter_map(|h| parse_hash(h)).collect();
-        let blocks = self.net.state.lock().unwrap().chain.blocks_by_hash(&parsed);
+        let mut blocks = Vec::new();
+        {
+            let guard = self.net.state.lock().unwrap();
+            for height in parsed.iter().filter_map(|h| guard.chain.height_of(h)) {
+                // A body this node no longer has is left out; the peer then asks someone else.
+                blocks.extend(
+                    crate::stored_block(&guard.chain, &self.net.chain_path, height)
+                        .map_err(|e| fault(0, e))?,
+                );
+            }
+        }
         self.send(&Message::Blocks { blocks });
         Ok(())
     }
@@ -908,11 +993,12 @@ impl Session {
             let mut previous = match collected.last() {
                 Some(last) => last.clone(),
                 None => {
-                    let Some(height) = guard.chain.height_of(&headers[0].prev_hash) else {
+                    let known = guard.chain.height_of(&headers[0].prev_hash);
+                    let Some(header) = known.and_then(|height| guard.chain.header(height)) else {
                         return Err(fault(20, "headers do not connect to our chain"));
                     };
-                    *ancestor = Some(height);
-                    guard.chain.blocks[height as usize].header.clone()
+                    *ancestor = known;
+                    header.clone()
                 }
             };
             for header in &headers {
@@ -931,6 +1017,7 @@ impl Session {
         }
         if full_batch {
             let last = collected.last().expect("non-empty").hash();
+            self.pace_requests();
             self.send(&Message::GetHeaders {
                 locator: vec![hex::encode(last)],
                 max: MAX_HEADERS_PER_MESSAGE as u32,
@@ -993,13 +1080,26 @@ impl Session {
         self.sync = Sync::Blocks {
             headers,
             next: 0,
+            unsaved: 0,
             candidate: Box::new(candidate),
         };
         self.request_blocks();
         Ok(())
     }
 
+    /// Waits until the next sync request fits the peer's message limit and its answer our own
+    /// bandwidth budget.
+    fn pace_requests(&mut self) {
+        let mut next = self.last_request + REQUEST_INTERVAL;
+        if self.window_bytes > BYTES_PER_WINDOW / 2 {
+            next = next.max(self.window_start + BYTES_WINDOW + Duration::from_millis(10));
+        }
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        self.last_request = Instant::now();
+    }
+
     fn request_blocks(&mut self) {
+        self.pace_requests();
         if let Sync::Blocks { headers, next, .. } = &self.sync {
             let hashes: Vec<String> = headers[*next..]
                 .iter()
@@ -1014,6 +1114,7 @@ impl Session {
         let Sync::Blocks {
             headers,
             next,
+            unsaved,
             candidate,
         } = &mut self.sync
         else {
@@ -1038,8 +1139,27 @@ impl Session {
                 return Err(fault(100, format!("invalid block while syncing: {error}")));
             }
             *next += 1;
+            *unsaved += 1;
         }
         if *next < headers.len() {
+            if *unsaved >= SYNC_STAGE_BLOCKS {
+                *unsaved = 0;
+                // Not installed if it is still behind the local chain; then keep collecting.
+                install_candidate(
+                    &self.net.state,
+                    &self.net.chain_path,
+                    candidate.as_ref().clone(),
+                )
+                .map_err(|reason| fault(0, reason))?;
+                let guard = self.net.state.lock().unwrap();
+                let same_tip = |a: &Chain, b: &Chain| {
+                    a.headers.last().map(|e| e.hash) == b.headers.last().map(|e| e.hash)
+                };
+                if same_tip(&guard.chain, candidate) {
+                    // The installed chain has let go of the bodies that are on disk now.
+                    **candidate = guard.chain.clone();
+                }
+            }
             self.request_blocks();
             return Ok(());
         }
@@ -1048,7 +1168,7 @@ impl Session {
         };
         match install_candidate(&self.net.state, &self.net.chain_path, *candidate) {
             Ok(true) => {
-                let tip = self.net.state.lock().unwrap().chain.tip().cloned();
+                let tip = self.net.state.lock().unwrap().chain.tip();
                 if let Ok(tip) = tip {
                     self.update_peer_tip(&tip);
                     self.net
@@ -1077,17 +1197,16 @@ impl Session {
         }
         let tip = guard
             .chain
-            .tip()
+            .tip_entry()
             .map_err(|e| fault(0, e.to_string()))?
             .clone();
-        if block.header.prev_hash == tip.header.hash() {
+        if block.header.prev_hash == tip.hash {
             if let Err(error) = guard.chain.add_block(block.clone()) {
                 return Err(fault(50, format!("invalid new block: {error}")));
             }
-            let included: Vec<_> = block.transactions.iter().map(|t| t.hash()).collect();
-            guard.pool.retain(|tx| !included.contains(&tx.hash()));
-            persist_chain(&guard, &self.net.chain_path);
-            crate::persist_pool_if_enabled(&guard).ok();
+            crate::publish_tip(&guard);
+            persist_chain(&mut guard, &self.net.chain_path);
+            crate::drop_used(&mut guard).ok();
             drop(guard);
             self.update_peer_tip(&block);
             self.net
@@ -1106,26 +1225,21 @@ impl Session {
 
     fn on_new_tx(&mut self, tx: Transaction) -> Result<(), Fault> {
         let mut guard = self.net.state.lock().unwrap();
-        if guard.pool.iter().any(|known| known.hash() == tx.hash())
-            || guard.pool.len() >= MAX_PENDING_TRANSACTIONS
-        {
-            return Ok(());
-        }
-        match crate::validate_pending(&guard, &tx) {
-            Ok(()) => {
-                guard.pool.push(tx.clone());
-                crate::persist_pool_if_enabled(&guard).ok();
+        let NodeState { chain, pool, .. } = &mut *guard;
+        match pool::admit(chain, pool, tx.clone(), &POOL_LIMITS) {
+            Ok(evicted) => {
+                crate::save_accepted(&mut guard, &tx, evicted.as_ref()).ok();
                 drop(guard);
                 self.net
                     .broadcast(&Message::NewTx { tx }, Some(self.peer.id));
                 Ok(())
             }
-            Err(weyachain::ChainError::InvalidSignature)
-            | Err(weyachain::ChainError::WrongChainId)
-            | Err(weyachain::ChainError::UnexpectedTransactionKind) => {
-                Err(fault(20, "invalid transaction relayed"))
-            }
-            // stale nonce, funds or fee races are normal between honest nodes
+            Err(AdmitError::Invalid(
+                weyachain::ChainError::InvalidSignature
+                | weyachain::ChainError::WrongChainId
+                | weyachain::ChainError::UnexpectedTransactionKind,
+            )) => Err(fault(20, "invalid transaction relayed")),
+            // stale nonces, funds, fees and full pools are normal between honest nodes
             Err(_) => Ok(()),
         }
     }
@@ -1156,7 +1270,14 @@ mod tests {
 
     fn base_chain(chain_id: &str, funded: &Keypair) -> Chain {
         let genesis = genesis_block(0, vec![(funded.address(), 1000)], &coin(), PARAMS).unwrap();
-        Chain::new_with_coin(chain_id.into(), 3, genesis, coin(), PARAMS).unwrap()
+        Chain::new_with_coin(
+            chain_id.into(),
+            weyachain::PROTOCOL_VERSION,
+            genesis,
+            coin(),
+            PARAMS,
+        )
+        .unwrap()
     }
 
     fn extend(chain: &mut Chain, blocks: usize, miner: u8) {
@@ -1172,16 +1293,28 @@ mod tests {
     }
 
     fn node(chain: Chain, seeds: &[&TestNode], tweak: impl FnOnce(&mut NetConfig)) -> TestNode {
+        node_at(chain, seeds, PathBuf::new(), tweak)
+    }
+
+    /// A node that keeps its chain in the database at `path`.
+    fn node_at(
+        chain: Chain,
+        seeds: &[&TestNode],
+        path: PathBuf,
+        tweak: impl FnOnce(&mut NetConfig),
+    ) -> TestNode {
         let state = Arc::new(Mutex::new(NodeState {
             chain,
             pool: Vec::new(),
-            pool_path: None,
+            journal: None,
+            events: Default::default(),
+            view: None,
         }));
         let mut cfg = NetConfig::new("127.0.0.1:0".parse().unwrap());
         cfg.dial_interval = Duration::from_millis(100);
         cfg.seeds = seeds.iter().map(|s| s.net.local_addr.to_string()).collect();
         tweak(&mut cfg);
-        let net = Net::start(cfg, Keypair::generate(), Arc::clone(&state), PathBuf::new()).unwrap();
+        let net = Net::start(cfg, Keypair::generate(), Arc::clone(&state), path).unwrap();
         TestNode { net, state }
     }
 
@@ -1234,10 +1367,18 @@ mod tests {
         wait_for("B to receive the gossiped block", || b.height() == 21);
 
         // a transaction submitted on B reaches A's pool
-        let tx = Transaction::transfer("net-sync", 3, &funded, [9; 32], 5, 0, 0);
+        let tx = Transaction::transfer(
+            "net-sync",
+            weyachain::PROTOCOL_VERSION,
+            &funded,
+            [9; 32],
+            5,
+            0,
+            0,
+        );
         {
             let mut guard = b.state.lock().unwrap();
-            crate::validate_pending(&guard, &tx).unwrap();
+            pool::validate_pending(&guard.chain, &guard.pool, &tx).unwrap();
             guard.pool.push(tx.clone());
         }
         b.net.broadcast(&Message::NewTx { tx: tx.clone() }, None);
@@ -1281,17 +1422,143 @@ mod tests {
         b.net.stop();
     }
 
+    /// Appends empty blocks with timestamps far in the past, so that there can be many.
+    fn extend_past(chain: &mut Chain, blocks: usize, miner: u8) {
+        for _ in 0..blocks {
+            let mut block = crate::make_block_template(chain, [miner; 32], Vec::new()).unwrap();
+            block.header.timestamp = chain.tip().unwrap().header.timestamp + 1;
+            let block = weyachain::mine_block(block.header, block.transactions).unwrap();
+            chain.add_block(block).unwrap();
+        }
+    }
+
+    /// Connects a peer that announces `chain` but serves its blocks only up to `limit`.
+    /// Returns once it has been asked for a block above the limit.
+    fn serve_blocks_up_to(target: &Net, chain: &Chain, limit: u64) -> SecureConn {
+        let conn = raw_peer_with_work(target, chain, chain.cumulative_work()).unwrap();
+        conn.set_idle_timeout(Duration::from_secs(20));
+        loop {
+            let reply = match Message::decode(&conn.recv().unwrap()).unwrap() {
+                Message::GetHeaders { locator, max } => {
+                    let locator: Vec<_> = locator.iter().filter_map(|h| parse_hash(h)).collect();
+                    let from = chain.find_in_locator(&locator).unwrap();
+                    Message::Headers {
+                        headers: chain.headers_after(from, max as usize),
+                    }
+                }
+                Message::GetBlocks { hashes } => {
+                    let heights: Vec<u64> = hashes
+                        .iter()
+                        .map(|h| chain.height_of(&parse_hash(h).unwrap()).unwrap())
+                        .collect();
+                    if heights.iter().any(|height| *height > limit) {
+                        return conn;
+                    }
+                    Message::Blocks {
+                        blocks: heights.iter().map(|h| chain.block(*h).unwrap()).collect(),
+                    }
+                }
+                _ => continue,
+            };
+            conn.send(&reply.encode()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_reorg_keeps_later_transactions_of_the_same_sender() {
+        let funded = Keypair::from_seed([42; 32]);
+        let mut local = base_chain("net-requeue", &funded);
+        let mut remote = local.clone();
+        let transfer = |nonce| {
+            let version = weyachain::PROTOCOL_VERSION;
+            Transaction::transfer("net-requeue", version, &funded, [9; 32], 1, 0, nonce)
+        };
+        let block = crate::make_block(&local, [1; 32], vec![transfer(0)]).unwrap();
+        local.add_block(block).unwrap();
+        extend(&mut remote, 2, 2);
+        let state = Mutex::new(NodeState {
+            chain: local,
+            pool: vec![transfer(1)],
+            journal: None,
+            events: Default::default(),
+            view: None,
+        });
+        assert!(install_candidate(&state, Path::new(""), remote).unwrap());
+        assert_eq!(state.lock().unwrap().pool, vec![transfer(0), transfer(1)]);
+    }
+
+    /// More requests than the peer's message limit allows in one burst.
+    #[test]
+    fn a_long_sync_stays_within_the_rate_limit() {
+        let funded = Keypair::from_seed([44; 32]);
+        let mut long = base_chain("net-pace", &funded);
+        extend_past(&mut long, 2_400, 1);
+        let a = node(long, &[], |_| {});
+        let b = node(base_chain("net-pace", &funded), &[&a], |_| {});
+        wait_for("the whole chain", || b.height() == 2_400);
+        let score = |node: &TestNode| node.net.summaries()["peers"][0]["score"].as_i64();
+        assert_eq!((score(&a), score(&b)), (Some(0), Some(0)));
+        a.net.stop();
+        b.net.stop();
+    }
+
+    #[test]
+    fn a_long_sync_is_saved_in_stages() {
+        use crate::store::tests::{prune_chain, temp_db};
+        let funded = Keypair::from_seed([40; 32]);
+        let start = prune_chain("net-stages", &funded);
+        let mut long = start.clone();
+        extend_past(&mut long, 600, 1);
+        let path = temp_db("net-stages");
+        let a = node_at(start, &[], path.clone(), |_| {});
+        let peer = serve_blocks_up_to(&a.net, &long, 520);
+        assert_eq!(a.height(), 512, "two full stages of 256 blocks");
+        assert!(a.state.lock().unwrap().chain.bodies_in_memory() <= 18);
+        drop(peer);
+        a.net.stop();
+        // what a restart after a crash would find
+        let stored = crate::store::load_read_only(&path, crate::store::VerifyMode::Replay).unwrap();
+        assert_eq!(stored.height().unwrap(), 512);
+    }
+
+    #[test]
+    fn a_partial_branch_with_less_work_is_not_installed() {
+        let funded = Keypair::from_seed([41; 32]);
+        let mut local = base_chain("net-partial", &funded);
+        let mut remote = local.clone();
+        extend_past(&mut local, 300, 1);
+        extend_past(&mut remote, 400, 2);
+        let a = node(local, &[], |_| {});
+        let before = a.tip();
+        let peer = serve_blocks_up_to(&a.net, &remote, 296);
+        assert_eq!(
+            a.tip(),
+            before,
+            "256 blocks have less work than the local 300"
+        );
+        drop(peer);
+        // a peer that serves the whole branch wins
+        let b = node(remote, &[&a], |_| {});
+        wait_for("the longer branch to win", || a.tip() == b.tip());
+        a.net.stop();
+        b.net.stop();
+    }
+
     fn raw_peer(target: &Net, chain: &Chain) -> Option<SecureConn> {
+        raw_peer_with_work(target, chain, 0)
+    }
+
+    fn raw_peer_with_work(target: &Net, chain: &Chain, work: u128) -> Option<SecureConn> {
         let stream = TcpStream::connect_timeout(&target.local_addr, Duration::from_secs(2)).ok()?;
         let conn = transport::handshake(stream, &Keypair::generate(), true).ok()?;
         let hello = Hello {
             p2p_version: P2P_VERSION,
             chain_id: chain.chain_id.clone(),
             protocol_version: chain.protocol_version,
-            genesis_hash: hex::encode(chain.blocks[0].header.hash()),
+            genesis_hash: hex::encode(chain.header(0).unwrap().hash()),
             height: 0,
-            tip_hash: hex::encode(chain.blocks[0].header.hash()),
-            cumulative_work: "0".into(),
+            tip_hash: hex::encode(chain.header(0).unwrap().hash()),
+            cumulative_work: work.to_string(),
             listen_addr: None,
         };
         conn.send(&Message::Hello(hello).encode()).ok()?;
@@ -1360,13 +1627,32 @@ mod tests {
     }
 
     #[test]
+    fn a_new_node_syncs_blocks_that_its_peer_keeps_only_on_disk() {
+        use crate::store::tests::{grow, prune_chain, temp_db};
+        let funded = Keypair::from_seed([39; 32]);
+        let mut chain = prune_chain("net-disk", &funded);
+        let start = chain.clone();
+        for _ in 0..60 {
+            grow(&mut chain, &funded, 1);
+        }
+        let path = temp_db("net-disk");
+        crate::save_chain(&mut chain, &path).unwrap();
+        assert!(chain.block(10).is_none());
+        let a = node_at(chain, &[], path, |_| {});
+        let b = node(start, &[&a], |_| {});
+        wait_for("the new node to catch up", || b.tip() == a.tip());
+        assert_eq!(b.height(), 60);
+        a.net.stop();
+        b.net.stop();
+    }
+
+    #[test]
     fn a_pruned_peer_that_cannot_serve_old_blocks_is_not_punished() {
         let funded = Keypair::from_seed([7; 32]);
         let mut long = base_chain("net-pruned", &funded);
         extend(&mut long, 20, 1);
-        for block in &mut long.blocks[1..10] {
-            block.transactions.clear();
-        }
+        long.bodies
+            .retain(|height, _| *height == 0 || *height >= 10);
         long.pruned_below = 10;
         let a = node(long, &[], |_| {});
         let b = node(base_chain("net-pruned", &funded), &[&a], |_| {});
@@ -1381,5 +1667,48 @@ mod tests {
         assert!(b.net.summaries()["peers"][0]["score"].as_i64().unwrap() >= 0);
         a.net.stop();
         b.net.stop();
+    }
+
+    #[test]
+    fn relayed_transactions_are_paced_below_the_rate_limit() {
+        let funded = Keypair::from_seed([7; 32]);
+        let chain = base_chain("net-relay", &funded);
+        let a = node(chain.clone(), &[], |_| {});
+        let conn = raw_peer(&a.net, &chain).unwrap();
+        wait_for("the connection", || a.net.peer_count() == 1);
+        let version = weyachain::PROTOCOL_VERSION;
+        for nonce in 0..100 {
+            let tx = Transaction::transfer("net-relay", version, &funded, [9; 32], 1, 0, nonce);
+            a.net.broadcast(&Message::NewTx { tx }, None);
+        }
+        let started = Instant::now();
+        let mut nonces = Vec::new();
+        while nonces.len() < 100 {
+            if let Message::NewTx { tx } = Message::decode(&conn.recv().unwrap()).unwrap() {
+                nonces.push(tx.as_transfer().unwrap().nonce);
+            }
+        }
+        assert!(nonces.is_sorted(), "a sender's transfers arrive in order");
+        assert!(started.elapsed().as_secs_f64() > 100.0 / RATE_PER_SECOND);
+        a.net.stop();
+    }
+
+    #[test]
+    fn a_peer_that_failed_to_serve_blocks_is_asked_again_later() {
+        let funded = Keypair::from_seed([7; 32]);
+        let base = base_chain("net-retry", &funded);
+        let mut long = base.clone();
+        extend(&mut long, 3, 1);
+        let a = node(base, &[], |_| {});
+        let conn = serve_blocks_up_to(&a.net, &long, 0);
+        conn.send(&Message::Blocks { blocks: vec![] }.encode())
+            .unwrap();
+        let block = long.tip().unwrap();
+        conn.send(&Message::NewBlock { block }.encode()).unwrap();
+        conn.set_idle_timeout(Duration::from_secs(3));
+        let asked = std::iter::from_fn(|| conn.recv().ok())
+            .any(|bytes| matches!(Message::decode(&bytes), Ok(Message::GetHeaders { .. })));
+        assert!(asked, "a new announcement starts a new sync");
+        a.net.stop();
     }
 }

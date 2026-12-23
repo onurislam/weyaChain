@@ -46,7 +46,7 @@ pub fn run(args: &[String]) -> R<()> {
             let chain = store::load_read_only(&path, VerifyMode::Replay)?;
             println!(
                 "Database is consistent: full replay of {} blocks reproduces the stored state",
-                chain.blocks.len()
+                chain.headers.len()
             );
             Ok(())
         }
@@ -124,7 +124,7 @@ pub fn import_json(from: &Path, to: &Path) -> R<String> {
     }
     Ok(format!(
         "Imported {} blocks (tip {}) from {} into {}",
-        chain.blocks.len(),
+        chain.headers.len(),
         hex::encode(tip),
         from.display(),
         target.display()
@@ -155,12 +155,18 @@ mod tests {
         };
         let funded = Keypair::from_seed([81; 32]);
         let genesis = genesis_block(0, vec![(funded.address(), 100_000)], &coin, PARAMS).unwrap();
-        let mut chain =
-            Chain::new_with_coin("migration-test".into(), 3, genesis, coin, PARAMS).unwrap();
+        let mut chain = Chain::new_with_coin(
+            "migration-test".into(),
+            weyachain::PROTOCOL_VERSION,
+            genesis,
+            coin,
+            PARAMS,
+        )
+        .unwrap();
         for i in 0..blocks {
             let tx = Transaction::transfer(
                 "migration-test",
-                3,
+                weyachain::PROTOCOL_VERSION,
                 &funded,
                 [(i % 200) as u8 + 5; 32],
                 3,
@@ -208,9 +214,13 @@ mod tests {
             chain.balance(&funded.address())
         );
         assert_eq!(loaded.nonce(&funded.address()), 25);
-        for (a, b) in loaded.blocks.iter().zip(&chain.blocks) {
-            assert_eq!(a.header.hash(), b.header.hash());
-            assert_eq!(a.transactions.len(), b.transactions.len());
+        for height in 0..=25 {
+            let expected = chain.block(height).unwrap();
+            let stored = crate::stored_block(&loaded, &json_path, height)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.header.hash(), expected.header.hash());
+            assert_eq!(stored.transactions, expected.transactions);
         }
         // the transaction index was built from the history
         let info = store::read_info(&json_path).unwrap();
@@ -266,6 +276,14 @@ mod tests {
             run(&a(&["backup", "--data", &data, "--to", &copy])).is_err(),
             "no overwrite"
         );
+        // the copy holds every block, including those a node does not keep in memory
+        run(&a(&["verify", "--data", &copy])).unwrap();
+        let copied = store::read_info(Path::new(&copy)).unwrap();
+        assert_eq!(copied.block_bodies, 41);
+        assert_eq!(
+            copied.tx_index_rows,
+            store::read_info(&path).unwrap().tx_index_rows
+        );
         run(&a(&[
             "prune",
             "--data",
@@ -273,12 +291,12 @@ mod tests {
             "--mode",
             "pruned",
             "--keep-blocks",
-            "15",
+            "22",
         ]))
         .unwrap();
         let pruned = store::read_info(Path::new(&copy)).unwrap();
         assert_eq!(pruned.pruning, "pruned");
-        assert_eq!(pruned.pruned_below, 40 - 15);
+        assert_eq!(pruned.pruned_below, 40 - 22);
         let original = store::read_info(&path).unwrap();
         assert_eq!(original.pruning, "full");
         assert_eq!(original.pruned_below, 0);

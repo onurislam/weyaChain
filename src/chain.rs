@@ -1,11 +1,13 @@
 use crate::block::{Block, BlockHeader, Hash, Target};
 use crate::crypto::Address;
-use crate::state::{StateProof, StateTree, account_value};
+use crate::headers::{HeaderChain, HeaderEntry};
+use crate::state::{StateProof, StateTree, account_value, decode_value};
 use crate::transaction::Transaction;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 pub const MAX_FUTURE_BLOCK_SECONDS: u64 = 120;
 
@@ -81,21 +83,64 @@ pub enum ChainError {
     InvalidGenesisConfig(String),
 }
 
-/// Result of applying a block to the current state.
-struct Applied {
-    balances: HashMap<Address, u64>,
-    nonces: HashMap<Address, u64>,
-    state: StateTree,
+/// Account changes collected on top of a state tree. Reads fall through to the tree, so the
+/// cost depends on the accounts a block touches and not on how many exist.
+struct Changes<'a> {
+    base: &'a StateTree,
+    /// address → (balance, nonce)
+    accounts: HashMap<Address, (u64, u64)>,
+}
+
+impl<'a> Changes<'a> {
+    fn new(base: &'a StateTree) -> Self {
+        Changes {
+            base,
+            accounts: HashMap::new(),
+        }
+    }
+
+    fn account(&mut self, address: Address) -> &mut (u64, u64) {
+        let base = self.base;
+        self.accounts
+            .entry(address)
+            .or_insert_with(|| base.get(&address).map_or((0, 0), |v| decode_value(&v)))
+    }
+
+    fn credit(&mut self, address: Address, amount: u64) -> Result<(), ChainError> {
+        let (balance, _) = self.account(address);
+        *balance = balance
+            .checked_add(amount)
+            .ok_or(ChainError::ArithmeticOverflow)?;
+        Ok(())
+    }
+
+    fn debit(&mut self, address: Address, amount: u64) -> Result<(), ChainError> {
+        let (balance, _) = self.account(address);
+        *balance = balance
+            .checked_sub(amount)
+            .ok_or(ChainError::InsufficientFunds)?;
+        Ok(())
+    }
+
+    /// The tree with the changes applied.
+    fn into_state(self) -> StateTree {
+        let mut state = self.base.clone();
+        for (address, (balance, nonce)) in self.accounts {
+            state.set(address, account_value(balance, nonce));
+        }
+        state
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Chain {
     pub chain_id: String,
     pub protocol_version: u32,
-    pub blocks: Vec<Block>,
-    pub balances: HashMap<Address, u64>,
-    pub nonces: HashMap<Address, u64>,
-    /// Commitment to `balances`/`nonces`; its root is `tip().header.state_root`.
+    pub headers: HeaderChain,
+    /// Transactions by height: genesis and the newest blocks. Older ones leave memory once
+    /// they are stored (`release_saved_bodies`), so an absent body is not an empty block.
+    pub bodies: BTreeMap<u64, Arc<Vec<Transaction>>>,
+    /// Every balance and nonce; its root is `tip().header.state_root`.
     pub state: StateTree,
     pub coin: CoinMetadata,
     pub params: ChainParams,
@@ -150,6 +195,17 @@ pub struct ChainParams {
 }
 
 impl ChainParams {
+    /// How many of the newest block bodies a node needs to undo the deepest allowed reorg:
+    /// the undone blocks plus the older ones whose rewards they matured. `None` when the
+    /// reorg depth is unlimited, because then any body may be needed again.
+    pub fn body_window(&self) -> Option<u64> {
+        (self.max_reorg_depth > 0).then(|| {
+            self.max_reorg_depth
+                .saturating_add(self.coinbase_maturity)
+                .saturating_add(10)
+        })
+    }
+
     fn validate(&self) -> Result<(), ChainError> {
         if self.max_block_transactions == 0 {
             return Err(ChainError::InvalidBlockLimit);
@@ -197,75 +253,53 @@ impl Chain {
         {
             return Err(ChainError::InvalidGenesisBlock);
         }
+        let mut headers = HeaderChain::default();
+        headers.push(genesis.header);
+        let genesis_root = headers.last().map(|entry| entry.header.state_root);
         let mut chain = Chain {
             chain_id,
             protocol_version,
-            blocks: vec![genesis],
-            balances: HashMap::new(),
-            nonces: HashMap::new(),
+            headers,
+            bodies: BTreeMap::from([(0, Arc::new(genesis.transactions))]),
             state: StateTree::new(),
             coin,
             params,
             checkpoints: Vec::new(),
             pruned_below: 0,
         };
-        let allocations = chain.blocks[0].transactions.clone();
-        for tx in &allocations {
+        let mut changes = Changes::new(&chain.state);
+        for tx in chain.bodies[&0].iter() {
             let Transaction::Genesis(tx) = tx else {
                 return Err(ChainError::InvalidGenesisBlock);
             };
             if tx.amount == 0 {
                 return Err(ChainError::InvalidGenesisBlock);
             }
-            let balance = chain.balances.entry(tx.to).or_insert(0u64);
-            *balance = balance
-                .checked_add(tx.amount)
-                .ok_or(ChainError::ArithmeticOverflow)?;
+            changes.credit(tx.to, tx.amount)?;
         }
-        chain.state = StateTree::from_accounts(
-            chain
-                .balances
-                .iter()
-                .filter_map(|(address, balance)| Some((*address, account_value(*balance, 0)?))),
-        );
-        if chain.state.root() != chain.blocks[0].header.state_root {
+        chain.state = changes.into_state();
+        if Some(chain.state.root()) != genesis_root {
             return Err(ChainError::InvalidGenesisBlock);
         }
         Ok(chain)
     }
 
-    /// Adopts blocks and account maps loaded from trusted local storage without replaying
-    /// them, rebuilding the state tree and checking it against the tip's `state_root`.
-    /// `blocks[0]` must be this chain's genesis block.
+    /// Adopts headers, recent bodies and accounts loaded from trusted local storage without
+    /// replaying them, after checking the accounts against the tip's `state_root`.
+    /// Header 0 must be this chain's genesis block.
     pub fn restore(
         &mut self,
-        blocks: Vec<Block>,
-        balances: HashMap<Address, u64>,
-        nonces: HashMap<Address, u64>,
+        headers: HeaderChain,
+        bodies: BTreeMap<u64, Arc<Vec<Transaction>>>,
+        state: StateTree,
         pruned_below: u64,
     ) -> Result<(), ChainError> {
-        let tip_root = blocks
-            .last()
-            .ok_or(ChainError::EmptyChain)?
-            .header
-            .state_root;
-        let mut accounts: HashSet<Address> = balances.keys().copied().collect();
-        accounts.extend(nonces.keys().copied());
-        let state = StateTree::from_accounts(accounts.into_iter().filter_map(|address| {
-            Some((
-                address,
-                account_value(
-                    balances.get(&address).copied().unwrap_or(0),
-                    nonces.get(&address).copied().unwrap_or(0),
-                )?,
-            ))
-        }));
-        if state.root() != tip_root {
+        let tip = headers.last().ok_or(ChainError::EmptyChain)?;
+        if state.root() != tip.header.state_root {
             return Err(ChainError::BadStateRoot);
         }
-        self.blocks = blocks;
-        self.balances = balances;
-        self.nonces = nonces;
+        self.headers = headers;
+        self.bodies = bodies;
         self.state = state;
         self.pruned_below = pruned_below;
         Ok(())
@@ -280,37 +314,90 @@ impl Chain {
         self.state.root()
     }
 
-    pub fn tip(&self) -> Result<&Block, ChainError> {
-        self.blocks.last().ok_or(ChainError::EmptyChain)
+    /// Header, hash and cumulative work of the newest block.
+    pub fn tip_entry(&self) -> Result<&HeaderEntry, ChainError> {
+        self.headers.last().ok_or(ChainError::EmptyChain)
+    }
+
+    /// The newest block with its transactions.
+    pub fn tip(&self) -> Result<Block, ChainError> {
+        self.block(self.height()?).ok_or(ChainError::PrunedBlock)
     }
 
     pub fn height(&self) -> Result<u64, ChainError> {
-        self.tip().map(|block| block.header.index)
+        self.tip_entry().map(|entry| entry.header.index)
+    }
+
+    pub fn genesis_hash(&self) -> Hash {
+        self.headers.get(0).map_or([0; 32], |entry| entry.hash)
+    }
+
+    pub fn header(&self, height: u64) -> Option<&BlockHeader> {
+        self.headers.get(height).map(|entry| &entry.header)
+    }
+
+    /// The transactions of a block, if they are in memory.
+    pub fn body(&self, height: u64) -> Option<&Arc<Vec<Transaction>>> {
+        self.bodies.get(&height)
+    }
+
+    /// A whole block, if its transactions are in memory.
+    pub fn block(&self, height: u64) -> Option<Block> {
+        Some(Block {
+            header: self.header(height)?.clone(),
+            transactions: self.body(height)?.to_vec(),
+        })
+    }
+
+    pub fn bodies_in_memory(&self) -> usize {
+        self.bodies.len()
+    }
+
+    /// Drops the bodies that a reorg can no longer need. Call only after they were stored.
+    pub fn release_saved_bodies(&mut self) {
+        let (Some(window), Ok(tip)) = (self.params.body_window(), self.height()) else {
+            return;
+        };
+        let first_kept = (tip + 1).saturating_sub(window).max(1);
+        while let Some((&height, _)) = self.bodies.range(1..first_kept).next() {
+            self.bodies.remove(&height);
+        }
+    }
+
+    /// Heights whose bodies a reorg may need but which are not in memory. That happens when the
+    /// tip moved down: they were released while it was higher.
+    pub fn missing_window_bodies(&self) -> Vec<u64> {
+        let (Some(window), Ok(tip)) = (self.params.body_window(), self.height()) else {
+            return Vec::new();
+        };
+        ((tip + 1).saturating_sub(window).max(1)..=tip)
+            .filter(|height| !self.bodies.contains_key(height))
+            .collect()
+    }
+
+    /// Puts the stored body of a block of this chain back into memory.
+    pub fn restore_body(&mut self, height: u64, body: Vec<Transaction>) {
+        self.bodies.insert(height, Arc::new(body));
     }
 
     /// Block locator for headers-first sync: tip, then exponentially sparser ancestors, genesis last.
     pub fn locator(&self) -> Vec<Hash> {
         let mut out = Vec::new();
-        let mut height = self.blocks.len() as i64 - 1;
+        let mut height = self.headers.len() as i64 - 1;
         let mut step = 1i64;
         while height > 0 {
-            out.push(self.blocks[height as usize].header.hash());
+            out.extend(self.headers.get(height as u64).map(|entry| entry.hash));
             if out.len() >= 10 {
                 step *= 2;
             }
             height -= step;
         }
-        if let Some(genesis) = self.blocks.first() {
-            out.push(genesis.header.hash());
-        }
+        out.extend(self.headers.get(0).map(|entry| entry.hash));
         out
     }
 
     pub fn height_of(&self, hash: &Hash) -> Option<u64> {
-        self.blocks
-            .iter()
-            .rposition(|block| block.header.hash() == *hash)
-            .map(|height| height as u64)
+        self.headers.height_of(hash)
     }
 
     /// Highest locator entry that is on this chain.
@@ -320,54 +407,33 @@ impl Chain {
 
     /// Up to `max` headers following `height`.
     pub fn headers_after(&self, height: u64, max: usize) -> Vec<BlockHeader> {
-        self.blocks
-            .iter()
-            .skip(height as usize + 1)
+        (height.saturating_add(1)..self.headers.len())
             .take(max)
-            .map(|block| block.header.clone())
+            .filter_map(|height| self.header(height).cloned())
             .collect()
     }
 
-    pub fn blocks_by_hash(&self, hashes: &[Hash]) -> Vec<Block> {
-        hashes
-            .iter()
-            .filter_map(|hash| self.height_of(hash))
-            .filter(|height| *height == 0 || *height >= self.pruned_below)
-            .map(|height| self.blocks[height as usize].clone())
-            .collect()
-    }
-
-    /// Work of blocks 0..=height.
+    /// Work of blocks 0..=height, or of the whole chain if it is shorter.
     pub fn cumulative_work_at(&self, height: u64) -> u128 {
-        self.blocks
-            .iter()
-            .take(height as usize + 1)
-            .fold(0u128, |work, block| {
-                work.saturating_add(block.header.target.work())
-            })
+        self.headers
+            .get(height)
+            .or_else(|| self.headers.last())
+            .map_or(0, |entry| entry.work)
     }
 
     /// This chain cut back to `height` by undoing the blocks above it (newest first), without
     /// replaying from genesis: cost grows with the number of undone blocks, not the chain
     /// length. Needs the bodies of the undone blocks and of the blocks whose rewards they
-    /// matured, so it fails with `PrunedBlock` if those were pruned. Keeps checkpoints.
-    ///
-    /// Balance and nonce maps may keep zero entries that a replay would not have; the state
-    /// root (`state_root()`) and `balance()`/`nonce()` are identical to a replay's.
+    /// matured, so it fails with `PrunedBlock` if those are not in memory. Keeps checkpoints.
     pub fn rewound(&self, height: u64) -> Result<Chain, ChainError> {
         let tip = self.height()?;
         if height > tip {
             return Err(ChainError::BadIndex);
         }
-        let mut balances = self.balances.clone();
-        let mut nonces = self.nonces.clone();
-        let mut touched: HashSet<Address> = HashSet::new();
+        let mut changes = Changes::new(&self.state);
         for index in (height + 1..=tip).rev() {
-            if index < self.pruned_below {
-                return Err(ChainError::PrunedBlock);
-            }
-            let block = &self.blocks[index as usize];
-            for tx in block.transactions.iter().rev() {
+            let body = self.body(index).ok_or(ChainError::PrunedBlock)?;
+            for tx in body.iter().rev() {
                 let Transaction::Transfer(tx) = tx else {
                     continue;
                 };
@@ -375,54 +441,31 @@ impl Chain {
                     .amount
                     .checked_add(tx.fee)
                     .ok_or(ChainError::ArithmeticOverflow)?;
-                let to = balances.entry(tx.to).or_insert(0);
-                *to = to
-                    .checked_sub(tx.amount)
-                    .ok_or(ChainError::ArithmeticOverflow)?;
-                let from = balances.entry(tx.from).or_insert(0);
-                *from = from
-                    .checked_add(total)
-                    .ok_or(ChainError::ArithmeticOverflow)?;
-                let nonce = nonces.entry(tx.from).or_insert(0);
+                changes.debit(tx.to, tx.amount)?;
+                changes.credit(tx.from, total)?;
+                let (_, nonce) = changes.account(tx.from);
                 *nonce = nonce.checked_sub(1).ok_or(ChainError::ArithmeticOverflow)?;
-                touched.insert(tx.from);
-                touched.insert(tx.to);
             }
             // The reward that matured when this block was applied.
             if let Some(matured) = index
                 .checked_sub(self.params.coinbase_maturity)
                 .filter(|h| *h >= 1)
             {
-                if matured < self.pruned_below {
-                    return Err(ChainError::PrunedBlock);
-                }
-                if let Some(Transaction::Coinbase(cb)) =
-                    self.blocks[matured as usize].transactions.first()
-                {
-                    let credited = balances.entry(cb.to).or_insert(0);
-                    *credited = credited
-                        .checked_sub(cb.amount)
-                        .ok_or(ChainError::ArithmeticOverflow)?;
-                    touched.insert(cb.to);
+                let body = self.body(matured).ok_or(ChainError::PrunedBlock)?;
+                if let Some(Transaction::Coinbase(cb)) = body.first() {
+                    changes.debit(cb.to, cb.amount)?;
                 }
             }
         }
-        let mut state = self.state.clone();
-        for address in touched {
-            state.set(
-                address,
-                account_value(
-                    balances.get(&address).copied().unwrap_or(0),
-                    nonces.get(&address).copied().unwrap_or(0),
-                ),
-            );
-        }
+        let state = changes.into_state();
+        let mut headers = self.headers.clone();
+        headers.truncate(height + 1);
+        let bodies = self.bodies.range(..=height);
         Ok(Chain {
             chain_id: self.chain_id.clone(),
             protocol_version: self.protocol_version,
-            blocks: self.blocks[..=height as usize].to_vec(),
-            balances,
-            nonces,
+            headers,
+            bodies: bodies.map(|(h, body)| (*h, Arc::clone(body))).collect(),
             state,
             coin: self.coin.clone(),
             params: self.params,
@@ -432,8 +475,9 @@ impl Chain {
     }
 
     /// This chain cut back to `height`, rebuilt by replaying its blocks (keeps checkpoints).
+    /// Needs every body up to `height` in memory.
     pub fn truncated(&self, height: u64) -> Result<Chain, ChainError> {
-        let genesis = self.blocks.first().ok_or(ChainError::EmptyChain)?.clone();
+        let genesis = self.block(0).ok_or(ChainError::EmptyChain)?;
         let mut chain = Chain::new_with_coin(
             self.chain_id.clone(),
             self.protocol_version,
@@ -441,8 +485,8 @@ impl Chain {
             self.coin.clone(),
             self.params,
         )?;
-        for block in self.blocks.iter().skip(1).take(height as usize) {
-            chain.add_block(block.clone())?;
+        for height in 1..=height.min(self.height()?) {
+            chain.add_block(self.block(height).ok_or(ChainError::PrunedBlock)?)?;
         }
         chain.checkpoints = self.checkpoints.clone();
         Ok(chain)
@@ -451,8 +495,8 @@ impl Chain {
     /// Pins trusted block hashes. Fails if the existing chain contradicts one.
     pub fn set_checkpoints(&mut self, checkpoints: Vec<Checkpoint>) -> Result<(), ChainError> {
         for cp in &checkpoints {
-            if let Some(block) = self.blocks.get(cp.height as usize)
-                && block.header.hash() != cp.hash
+            if let Some(entry) = self.headers.get(cp.height)
+                && entry.hash != cp.hash
             {
                 return Err(ChainError::CheckpointMismatch);
             }
@@ -464,13 +508,14 @@ impl Chain {
     /// Number of local blocks a switch to `other` would discard (distance from the local tip
     /// to the last common block).
     pub fn reorg_depth_to(&self, other: &Chain) -> u64 {
-        let shared = self.blocks.len().min(other.blocks.len());
+        let hash_at = |chain: &Chain, height| chain.headers.get(height).map(|entry| entry.hash);
+        let shared = self.headers.len().min(other.headers.len());
         let common = (0..shared)
             .rev()
-            .find(|h| self.blocks[*h].header.hash() == other.blocks[*h].header.hash());
+            .find(|height| hash_at(self, *height) == hash_at(other, *height));
         match common {
-            Some(h) => (self.blocks.len() - 1 - h) as u64,
-            None => self.blocks.len() as u64,
+            Some(height) => self.headers.len() - 1 - height,
+            None => self.headers.len(),
         }
     }
 
@@ -483,8 +528,8 @@ impl Chain {
             .saturating_sub(self.params.coinbase_maturity.saturating_sub(1))
             .max(1);
         (first..=height)
-            .filter_map(|h| self.blocks.get(h as usize))
-            .filter_map(|b| match b.transactions.first() {
+            .filter_map(|h| self.body(h))
+            .filter_map(|body| match body.first() {
                 Some(Transaction::Coinbase(cb)) if cb.to == *addr => Some(cb.amount),
                 _ => None,
             })
@@ -492,24 +537,22 @@ impl Chain {
     }
 
     pub fn balance(&self, addr: &Address) -> u64 {
-        *self.balances.get(addr).unwrap_or(&0)
+        self.state.get(addr).map_or(0, |v| decode_value(&v).0)
     }
 
     pub fn nonce(&self, addr: &Address) -> u64 {
-        *self.nonces.get(addr).unwrap_or(&0)
+        self.state.get(addr).map_or(0, |v| decode_value(&v).1)
     }
 
     pub fn cumulative_work(&self) -> u128 {
-        self.blocks.iter().fold(0u128, |work, block| {
-            work.saturating_add(block.header.target.work())
-        })
+        self.headers.last().map_or(0, |entry| entry.work)
     }
 
     /// Target the next block must carry. With a non-zero `retarget_interval` the target is
     /// rescaled every interval by (actual / expected) timespan, clamped to a factor of 4 per
     /// step and never easier than the genesis target.
     pub fn next_target(&self) -> Result<Target, ChainError> {
-        let tip = self.tip()?;
+        let tip = self.tip_entry()?;
         let interval = self.params.retarget_interval;
         let next_index = tip
             .header
@@ -522,7 +565,7 @@ impl Chain {
         // The genesis timestamp is a placeholder (0), so the first window starts at block 1.
         let anchor = (next_index - interval).max(1);
         let gaps = tip.header.index.saturating_sub(anchor);
-        let Some(first) = self.blocks.get(anchor as usize).filter(|_| gaps > 0) else {
+        let Some(first) = self.header(anchor).filter(|_| gaps > 0) else {
             return Ok(tip.header.target);
         };
         let expected = gaps
@@ -532,10 +575,10 @@ impl Chain {
         let actual = tip
             .header
             .timestamp
-            .saturating_sub(first.header.timestamp)
+            .saturating_sub(first.timestamp)
             .clamp((expected / 4).max(1), expected.saturating_mul(4));
         let scaled = tip.header.target.to_biguint() * actual / expected;
-        let max = self.blocks[0].header.target;
+        let max = self.header(0).ok_or(ChainError::EmptyChain)?.target;
         Ok(Target::from_biguint(&scaled).capped_at(max))
     }
 
@@ -546,7 +589,7 @@ impl Chain {
         if own_work != other_work {
             return Ok(own_work > other_work);
         }
-        Ok(self.tip()?.header.hash() < other.tip()?.header.hash())
+        Ok(self.tip_entry()?.hash < other.tip_entry()?.hash)
     }
 
     pub fn validate_block(&self, block: &Block) -> Result<(), ChainError> {
@@ -559,7 +602,7 @@ impl Chain {
     }
 
     pub fn validate_transaction(&self, transaction: &Transaction) -> Result<(), ChainError> {
-        let tip = self.tip()?;
+        let tip = self.tip_entry()?;
         let next_index = tip
             .header
             .index
@@ -579,7 +622,7 @@ impl Chain {
         let block = Block {
             header: BlockHeader {
                 index: next_index,
-                prev_hash: tip.header.hash(),
+                prev_hash: tip.hash,
                 merkle_root: crate::block::merkle_root(&probe),
                 state_root: [0; 32],
                 timestamp: tip
@@ -592,11 +635,11 @@ impl Chain {
             },
             transactions: probe,
         };
-        self.apply_body(&block).map(|_| ())
+        self.apply_body(&block, true).map(|_| ())
     }
 
     pub fn validate_block_pow_candidate(&self, block: &Block) -> Result<(), ChainError> {
-        let tip = self.tip()?;
+        let tip = self.tip_entry()?;
         if block.header.index
             != tip
                 .header
@@ -612,7 +655,7 @@ impl Chain {
         if block.header.timestamp <= tip.header.timestamp {
             return Err(ChainError::BadTimestamp);
         }
-        if block.header.prev_hash != tip.header.hash() {
+        if block.header.prev_hash != tip.hash {
             return Err(ChainError::BadPrevHash);
         }
         if crate::block::merkle_root(&block.transactions) != block.header.merkle_root {
@@ -624,8 +667,8 @@ impl Chain {
         self.transition(block, u64::MAX).map(|_| ())
     }
 
-    fn transition(&self, block: &Block, now: u64) -> Result<Applied, ChainError> {
-        let tip = self.tip()?;
+    fn transition(&self, block: &Block, now: u64) -> Result<StateTree, ChainError> {
+        let tip = self.tip_entry()?;
         if block.header.index
             != tip
                 .header
@@ -643,7 +686,7 @@ impl Chain {
         {
             return Err(ChainError::BadTimestamp);
         }
-        if block.header.prev_hash != tip.header.hash() {
+        if block.header.prev_hash != tip.hash {
             return Err(ChainError::BadPrevHash);
         }
         if !block.header.meets_difficulty() {
@@ -663,22 +706,24 @@ impl Chain {
         {
             return Err(ChainError::CheckpointMismatch);
         }
-        let applied = self.apply_body(block)?;
-        if applied.state.root() != block.header.state_root {
+        let state = self.apply_body(block, true)?;
+        if state.root() != block.header.state_root {
             return Err(ChainError::BadStateRoot);
         }
-        Ok(applied)
+        Ok(state)
     }
 
     /// State root a block with these transactions would commit to, applied on top of the tip.
-    /// Used to build block templates; the header fields other than `index` are not looked at.
+    /// Used to build block templates from transactions whose signatures were checked when they
+    /// entered the pool, so they are not checked again here. The header fields other than `index`
+    /// are not looked at.
     pub fn state_root_after(&self, block: &Block) -> Result<Hash, ChainError> {
-        Ok(self.apply_body(block)?.state.root())
+        Ok(self.apply_body(block, false)?.root())
     }
 
     /// Everything about a block that depends on its transactions: coinbase, signatures, nonces,
     /// funds, fees, maturing rewards. Returns the resulting state.
-    fn apply_body(&self, block: &Block) -> Result<Applied, ChainError> {
+    fn apply_body(&self, block: &Block, check_signatures: bool) -> Result<StateTree, ChainError> {
         let mut transactions = block.transactions.iter();
         let Some(Transaction::Coinbase(coinbase)) = transactions.next() else {
             return Err(ChainError::MissingCoinbase);
@@ -693,31 +738,25 @@ impl Chain {
             return Err(ChainError::BadCoinbase);
         }
 
-        let mut balances = self.balances.clone();
-        let mut nonces = self.nonces.clone();
-        let mut touched: HashSet<Address> = HashSet::new();
+        let mut changes = Changes::new(&self.state);
         // The coinbase of the block `coinbase_maturity` heights back becomes spendable now.
-        if let Some(matured) = block
+        if let Some(height) = block
             .header
             .index
             .checked_sub(self.params.coinbase_maturity)
             .filter(|height| *height >= 1)
-            .and_then(|height| self.blocks.get(height as usize))
-            .and_then(|b| b.transactions.first())
-            && let Transaction::Coinbase(matured) = matured
         {
-            touched.insert(matured.to);
-            let credited = balances.entry(matured.to).or_insert(0);
-            *credited = credited
-                .checked_add(matured.amount)
-                .ok_or(ChainError::ArithmeticOverflow)?;
+            let body = self.body(height).ok_or(ChainError::PrunedBlock)?;
+            if let Some(Transaction::Coinbase(matured)) = body.first() {
+                changes.credit(matured.to, matured.amount)?;
+            }
         }
         let mut total_fees = 0u64;
         for tx in transactions {
             let Transaction::Transfer(tx) = tx else {
                 return Err(ChainError::UnexpectedTransactionKind);
             };
-            if !tx.verify_signature() {
+            if check_signatures && !tx.verify_signature() {
                 return Err(ChainError::InvalidSignature);
             }
             if tx.chain_id != self.chain_id {
@@ -732,30 +771,20 @@ impl Chain {
             if tx.amount == 0 {
                 return Err(ChainError::ZeroAmount);
             }
-            let expected_nonce = *nonces.get(&tx.from).unwrap_or(&0);
-            if tx.nonce != expected_nonce {
+            let (_, nonce) = changes.account(tx.from);
+            if tx.nonce != *nonce {
                 return Err(ChainError::BadNonce);
             }
-            let bal = *balances.get(&tx.from).unwrap_or(&0);
+            *nonce = nonce.checked_add(1).ok_or(ChainError::ArithmeticOverflow)?;
             let total = tx
                 .amount
                 .checked_add(tx.fee)
                 .ok_or(ChainError::ArithmeticOverflow)?;
-            if bal < total {
-                return Err(ChainError::InsufficientFunds);
-            }
+            changes.debit(tx.from, total)?;
+            changes.credit(tx.to, tx.amount)?;
             total_fees = total_fees
                 .checked_add(tx.fee)
                 .ok_or(ChainError::ArithmeticOverflow)?;
-            touched.insert(tx.from);
-            touched.insert(tx.to);
-            balances.insert(tx.from, bal - total);
-            let recipient_balance = balances.entry(tx.to).or_insert(0);
-            *recipient_balance = recipient_balance
-                .checked_add(tx.amount)
-                .ok_or(ChainError::ArithmeticOverflow)?;
-            let nonce = nonces.entry(tx.from).or_insert(0);
-            *nonce = nonce.checked_add(1).ok_or(ChainError::ArithmeticOverflow)?;
         }
         // Reward plus all fees of the block; credited only after the maturity period.
         let expected = self
@@ -766,35 +795,22 @@ impl Chain {
         if coinbase.amount != expected {
             return Err(ChainError::BadCoinbase);
         }
-        let mut state = self.state.clone();
-        for address in touched {
-            let value = account_value(
-                balances.get(&address).copied().unwrap_or(0),
-                nonces.get(&address).copied().unwrap_or(0),
-            );
-            state.set(address, value);
-        }
-        Ok(Applied {
-            balances,
-            nonces,
-            state,
-        })
+        Ok(changes.into_state())
     }
 
     pub fn add_block(&mut self, block: Block) -> Result<(), ChainError> {
         let now = crate::block::current_timestamp().map_err(|_| ChainError::BadTimestamp)?;
-        let applied = self.transition(&block, now)?;
-        self.balances = applied.balances;
-        self.nonces = applied.nonces;
-        self.state = applied.state;
-        self.blocks.push(block);
+        self.state = self.transition(&block, now)?;
+        self.bodies
+            .insert(block.header.index, Arc::new(block.transactions));
+        self.headers.push(block.header);
         Ok(())
     }
 
     pub fn to_json(&self) -> Result<String, ChainError> {
-        if self.pruned_below > 0 {
-            return Err(ChainError::PrunedBlock);
-        }
+        let blocks = (0..self.headers.len())
+            .map(|height| self.block(height).ok_or(ChainError::PrunedBlock))
+            .collect::<Result<Vec<_>, _>>()?;
         let snapshot = ChainSnapshot {
             snapshot_version: 1,
             chain_id: &self.chain_id,
@@ -807,16 +823,20 @@ impl Chain {
             retarget_interval: self.params.retarget_interval,
             max_block_transactions: self.params.max_block_transactions,
             max_reorg_depth: self.params.max_reorg_depth,
-            blocks: &self.blocks,
+            blocks: &blocks,
             balances: self
-                .balances
+                .state
+                .accounts()
                 .iter()
-                .map(|(address, balance)| (*address, *balance))
+                .map(|(address, value)| (*address, decode_value(value).0))
+                .filter(|(_, balance)| *balance > 0)
                 .collect(),
             nonces: self
-                .nonces
+                .state
+                .accounts()
                 .iter()
-                .map(|(address, nonce)| (*address, *nonce))
+                .map(|(address, value)| (*address, decode_value(value).1))
+                .filter(|(_, nonce)| *nonce > 0)
                 .collect(),
         };
         serde_json::to_string_pretty(&snapshot)
@@ -867,7 +887,15 @@ impl Chain {
         for block in blocks {
             chain.add_block(block)?;
         }
-        if chain.balances != saved_balances || chain.nonces != saved_nonces {
+        let accounts = chain.state.accounts();
+        let actual = |pick: fn((u64, u64)) -> u64| -> HashMap<Address, u64> {
+            accounts
+                .iter()
+                .map(|(address, value)| (*address, pick(decode_value(value))))
+                .filter(|(_, amount)| *amount > 0)
+                .collect()
+        };
+        if actual(|a| a.0) != saved_balances || actual(|a| a.1) != saved_nonces {
             return Err(ChainError::SnapshotStateMismatch);
         }
         Ok(chain)
@@ -976,7 +1004,7 @@ pub struct CoinMetadata {
 }
 
 fn coin_commitment(coin: &CoinMetadata, params: &ChainParams) -> Vec<u8> {
-    let mut bytes = b"BLOCKCHAIN-CORE-GENESIS-COIN\0\x05".to_vec();
+    let mut bytes = b"WEYACHAIN-GENESIS-COIN\0\x05".to_vec();
     for value in [&coin.name, &coin.symbol] {
         bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
         bytes.extend_from_slice(value.as_bytes());
@@ -1200,11 +1228,19 @@ mod tests {
         let bob = Keypair::from_seed([2; 32]);
         let mut chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 100)]).unwrap(),
         )
         .unwrap();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 30, 0, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            30,
+            0,
+            0,
+        );
 
         chain.add_block(next_block(&chain, vec![tx])).unwrap();
 
@@ -1219,11 +1255,19 @@ mod tests {
         let bob = Keypair::from_seed([4; 32]);
         let mut chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 100)]).unwrap(),
         )
         .unwrap();
-        let mut tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 30, 0, 0);
+        let mut tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            30,
+            0,
+            0,
+        );
         let Transaction::Transfer(inner) = &mut tx else {
             unreachable!()
         };
@@ -1245,12 +1289,28 @@ mod tests {
         let carol = Keypair::from_seed([20; 32]);
         let mut chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 100)]).unwrap(),
         )
         .unwrap();
-        let first = Transaction::transfer("test-chain", 3, &alice, bob.address(), 40, 0, 0);
-        let second = Transaction::transfer("test-chain", 3, &alice, carol.address(), 20, 0, 1);
+        let first = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            40,
+            0,
+            0,
+        );
+        let second = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            carol.address(),
+            20,
+            0,
+            1,
+        );
         let block = next_block(&chain, vec![first.clone(), second.clone()]);
 
         chain.add_block(block).unwrap();
@@ -1263,8 +1323,24 @@ mod tests {
         let invalid_order = next_block(
             &chain,
             vec![
-                Transaction::transfer("test-chain", 3, &alice, bob.address(), 1, 0, 3),
-                Transaction::transfer("test-chain", 3, &alice, bob.address(), 1, 0, 2),
+                Transaction::transfer(
+                    "test-chain",
+                    crate::PROTOCOL_VERSION,
+                    &alice,
+                    bob.address(),
+                    1,
+                    0,
+                    3,
+                ),
+                Transaction::transfer(
+                    "test-chain",
+                    crate::PROTOCOL_VERSION,
+                    &alice,
+                    bob.address(),
+                    1,
+                    0,
+                    2,
+                ),
             ],
         );
         let before = chain.to_json().unwrap();
@@ -1281,11 +1357,19 @@ mod tests {
         let bob = Keypair::from_seed([22; 32]);
         let chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 100)]).unwrap(),
         )
         .unwrap();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 10, 0, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            10,
+            0,
+            0,
+        );
         let duplicate = next_block(&chain, vec![tx.clone(), tx]);
 
         assert!(matches!(
@@ -1299,7 +1383,7 @@ mod tests {
         let alice = Keypair::from_seed([23; 32]);
         let chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 42)]).unwrap(),
         )
         .unwrap();
@@ -1319,11 +1403,19 @@ mod tests {
         let alice = Keypair::from_seed([24; 32]);
         let mut chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 42)]).unwrap(),
         )
         .unwrap();
-        let tx = Transaction::transfer("test-chain", 3, &alice, [25; 32], 1, 0, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            [25; 32],
+            1,
+            0,
+            0,
+        );
         chain.add_block(next_block(&chain, vec![tx])).unwrap();
         let mut snapshot: serde_json::Value =
             serde_json::from_str(&chain.to_json().unwrap()).unwrap();
@@ -1342,7 +1434,7 @@ mod tests {
         let bob = Keypair::from_seed([6; 32]);
         let mut chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(
                 0,
                 vec![(alice.address(), 10), (bob.address(), u64::MAX - 5)],
@@ -1350,7 +1442,15 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 10, 0, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            10,
+            0,
+            0,
+        );
         let block = next_block(&chain, vec![tx]);
         let before = chain.to_json().unwrap();
 
@@ -1366,7 +1466,7 @@ mod tests {
         let alice = Keypair::from_seed([7; 32]);
         let chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 1)]).unwrap(),
         )
         .unwrap();
@@ -1384,7 +1484,7 @@ mod tests {
         let alice = Keypair::from_seed([33; 32]);
         let chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 1)]).unwrap(),
         )
         .unwrap();
@@ -1410,25 +1510,32 @@ mod tests {
         let make_chain = || {
             new_chain(
                 "test-chain".into(),
-                3,
+                crate::PROTOCOL_VERSION,
                 genesis_block(0, vec![(alice.address(), 50)]).unwrap(),
             )
             .unwrap()
         };
         let mut first = make_chain();
         let mut second = make_chain();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 10, 0, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            10,
+            0,
+            0,
+        );
         let block_one = next_block(&first, vec![tx.clone()]);
         let block_two = next_block(&second, vec![tx]);
         assert_eq!(block_one.header.hash(), block_two.header.hash());
         first.add_block(block_one).unwrap();
         second.add_block(block_two).unwrap();
         assert_eq!(
-            first.blocks[1].header.hash(),
-            second.blocks[1].header.hash()
+            first.header(1).unwrap().hash(),
+            second.header(1).unwrap().hash()
         );
-        assert_eq!(first.balances, second.balances);
-        assert_eq!(first.nonces, second.nonces);
+        assert_eq!(first.state.accounts(), second.state.accounts());
     }
 
     #[test]
@@ -1436,7 +1543,7 @@ mod tests {
         let alice = Keypair::from_seed([8; 32]);
         let chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 42)]).unwrap(),
         )
         .unwrap();
@@ -1453,11 +1560,19 @@ mod tests {
         let bob = Keypair::from_seed([37; 32]);
         let mut chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 42)]).unwrap(),
         )
         .unwrap();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 17, 0, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            17,
+            0,
+            0,
+        );
         chain.add_block(next_block(&chain, vec![tx])).unwrap();
         let expected_hash = chain.tip().unwrap().header.hash();
 
@@ -1473,7 +1588,7 @@ mod tests {
     fn fork_choice_prefers_cumulative_work_then_smaller_tip_hash() {
         let alice = Keypair::from_seed([38; 32]);
         let genesis = genesis_block(0, vec![(alice.address(), 42)]).unwrap();
-        let base = new_chain("fork-choice-test".into(), 3, genesis).unwrap();
+        let base = new_chain("fork-choice-test".into(), crate::PROTOCOL_VERSION, genesis).unwrap();
         let mut candidate_a = base.clone();
         let mut candidate_b = base.clone();
         let mut block_a = next_block(&candidate_a, vec![]);
@@ -1508,7 +1623,7 @@ mod tests {
 
         let harder = new_chain(
             "fork-choice-test".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(1, vec![(alice.address(), 42)]).unwrap(),
         )
         .unwrap();
@@ -1542,9 +1657,9 @@ mod tests {
         assert_eq!(restored.balance(&alice.address()), 999_750 - fee);
         assert_eq!(restored.balance(&bob.address()), 250);
         assert_eq!(restored.nonce(&alice.address()), 1);
-        assert_eq!(restored.blocks[1].transactions[1].hash(), tx.hash());
+        assert_eq!(restored.block(1).unwrap().transactions[1].hash(), tx.hash());
         assert!(matches!(
-            restored.blocks[1].transactions[0],
+            restored.block(1).unwrap().transactions[0],
             Transaction::Coinbase(_)
         ));
         assert_eq!(restored.balance(&TEST_MINER), 0, "reward is still immature");
@@ -1560,13 +1675,29 @@ mod tests {
         let bob = Keypair::from_seed([46; 32]);
         let chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 5)]).unwrap(),
         )
         .unwrap();
-        let valid = Transaction::transfer("test-chain", 3, &alice, bob.address(), 5, 0, 0);
+        let valid = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            5,
+            0,
+            0,
+        );
         assert!(chain.validate_transaction(&valid).is_ok());
-        let excessive = Transaction::transfer("test-chain", 3, &alice, bob.address(), 6, 0, 0);
+        let excessive = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            6,
+            0,
+            0,
+        );
         assert!(matches!(
             chain.validate_transaction(&excessive),
             Err(ChainError::InsufficientFunds)
@@ -1578,7 +1709,7 @@ mod tests {
         let alice = Keypair::from_seed([47; 32]);
         let chain = new_chain(
             "candidate-test".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 3)]).unwrap(),
         )
         .unwrap();
@@ -1593,7 +1724,12 @@ mod tests {
 
     #[test]
     fn snapshot_rejects_unknown_or_missing_format_version() {
-        let chain = new_chain("test-chain".into(), 3, genesis_block(0, vec![]).unwrap()).unwrap();
+        let chain = new_chain(
+            "test-chain".into(),
+            crate::PROTOCOL_VERSION,
+            genesis_block(0, vec![]).unwrap(),
+        )
+        .unwrap();
         let mut value: serde_json::Value = serde_json::from_str(&chain.to_json().unwrap()).unwrap();
         value["snapshot_version"] = serde_json::json!(2);
         assert!(matches!(
@@ -1610,11 +1746,19 @@ mod tests {
         let bob = Keypair::from_seed([10; 32]);
         let chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 100)]).unwrap(),
         )
         .unwrap();
-        let tx = Transaction::transfer("other-chain", 3, &alice, bob.address(), 1, 0, 0);
+        let tx = Transaction::transfer(
+            "other-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            1,
+            0,
+            0,
+        );
         let block = next_block(&chain, vec![tx]);
 
         assert!(matches!(
@@ -1629,7 +1773,7 @@ mod tests {
         let bob = Keypair::from_seed([12; 32]);
         let chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 100)]).unwrap(),
         )
         .unwrap();
@@ -1648,11 +1792,19 @@ mod tests {
         let bob = Keypair::from_seed([27; 32]);
         let chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), u64::MAX)]).unwrap(),
         )
         .unwrap();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 0, 0, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            0,
+            0,
+            0,
+        );
 
         assert!(matches!(
             chain.validate_block(&next_block(&chain, vec![tx])),
@@ -1666,11 +1818,19 @@ mod tests {
         let bob = Keypair::from_seed([29; 32]);
         let mut chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), u64::MAX)]).unwrap(),
         )
         .unwrap();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), u64::MAX, 0, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            u64::MAX,
+            0,
+            0,
+        );
         chain.add_block(next_block(&chain, vec![tx])).unwrap();
 
         assert_eq!(chain.balance(&alice.address()), 0);
@@ -1682,7 +1842,7 @@ mod tests {
         let alice = Keypair::from_seed([13; 32]);
         let config = GenesisConfig {
             chain_id: "test-chain".into(),
-            protocol_version: 3,
+            protocol_version: crate::PROTOCOL_VERSION,
             difficulty: 0,
             block_reward: TEST_REWARD,
             min_fee: 0,
@@ -1719,7 +1879,7 @@ mod tests {
         let alice = Keypair::from_seed([14; 32]);
         let config = GenesisConfig {
             chain_id: "local-devnet".into(),
-            protocol_version: 3,
+            protocol_version: crate::PROTOCOL_VERSION,
             difficulty: 0,
             block_reward: TEST_REWARD,
             min_fee: 0,
@@ -1742,7 +1902,7 @@ mod tests {
         let chain = config.build_chain().unwrap();
 
         assert_eq!(chain.chain_id, "local-devnet");
-        assert_eq!(chain.protocol_version, 3);
+        assert_eq!(chain.protocol_version, crate::PROTOCOL_VERSION);
         assert_eq!(chain.balance(&alice.address()), 123_456);
     }
 
@@ -1751,7 +1911,7 @@ mod tests {
         let alice = Keypair::from_seed([17; 32]);
         let config = GenesisConfig {
             chain_id: "local-devnet".into(),
-            protocol_version: 3,
+            protocol_version: crate::PROTOCOL_VERSION,
             difficulty: 0,
             block_reward: TEST_REWARD,
             min_fee: 0,
@@ -1784,7 +1944,7 @@ mod tests {
         let chain = config.build_chain().unwrap();
         let faucet = Keypair::from_seed([42; 32]);
 
-        assert_eq!(chain.chain_id, "browser-first-local-devnet-v2");
+        assert_eq!(chain.chain_id, "weya-devnet-1");
         assert_eq!(chain.balance(&faucet.address()), 1_000_000);
     }
 
@@ -1792,11 +1952,11 @@ mod tests {
     fn coin_metadata_validation_and_genesis_commitment_are_deterministic() {
         let valid: GenesisConfig =
             serde_json::from_str(&std::fs::read_to_string("genesis.json").unwrap()).unwrap();
-        assert_eq!(valid.coin.symbol, "BRC");
+        assert_eq!(valid.coin.symbol, "WEYA");
         let base = valid.build_chain().unwrap();
         assert_eq!(
-            base.blocks[0].header.hash(),
-            valid.build_chain().unwrap().blocks[0].header.hash()
+            base.header(0).unwrap().hash(),
+            valid.build_chain().unwrap().header(0).unwrap().hash()
         );
         for (field, value) in [
             ("name", serde_json::json!("")),
@@ -1813,8 +1973,8 @@ mod tests {
         let mut changed = valid.clone();
         changed.coin.name = "Different Coin".into();
         assert_ne!(
-            base.blocks[0].header.hash(),
-            changed.build_chain().unwrap().blocks[0].header.hash()
+            base.header(0).unwrap().hash(),
+            changed.build_chain().unwrap().header(0).unwrap().hash()
         );
         let mut missing: serde_json::Value = serde_json::to_value(&valid).unwrap();
         missing.as_object_mut().unwrap().remove("coin");
@@ -1898,7 +2058,7 @@ mod tests {
             decimals: 2,
         };
         assert!(matches!(
-            Chain::new_with_coin("c".into(), 3, genesis, other, TEST_PARAMS),
+            Chain::new_with_coin("c".into(), crate::PROTOCOL_VERSION, genesis, other, TEST_PARAMS),
             Err(ChainError::InvalidGenesisConfig(ref m)) if m == "genesis mismatch"
         ));
     }
@@ -1906,14 +2066,12 @@ mod tests {
     #[test]
     fn rejects_chain_with_unsupported_protocol_version() {
         let genesis = genesis_block(0, vec![([1; 32], 5)]).unwrap();
-        assert!(matches!(
-            new_chain("test-chain".into(), 1, genesis.clone()),
-            Err(ChainError::UnsupportedProtocolVersion)
-        ));
-        assert!(matches!(
-            new_chain("test-chain".into(), 4, genesis),
-            Err(ChainError::UnsupportedProtocolVersion)
-        ));
+        for version in [1, crate::PROTOCOL_VERSION - 1, crate::PROTOCOL_VERSION + 1] {
+            assert!(matches!(
+                new_chain("test-chain".into(), version, genesis.clone()),
+                Err(ChainError::UnsupportedProtocolVersion)
+            ));
+        }
     }
 
     #[test]
@@ -1921,7 +2079,7 @@ mod tests {
         let alice = Keypair::from_seed([41; 32]);
         let chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 100)]).unwrap(),
         )
         .unwrap();
@@ -1936,7 +2094,15 @@ mod tests {
     fn rejects_transfer_in_genesis_block() {
         let alice = Keypair::from_seed([42; 32]);
         let bob = Keypair::from_seed([43; 32]);
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 1, 0, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            1,
+            0,
+            0,
+        );
         let coin = test_coin();
         let header = BlockHeader {
             index: 0,
@@ -1949,7 +2115,7 @@ mod tests {
         };
         let genesis = mine_block(header, vec![tx]).unwrap();
         assert!(matches!(
-            new_chain("test-chain".into(), 3, genesis),
+            new_chain("test-chain".into(), crate::PROTOCOL_VERSION, genesis),
             Err(ChainError::InvalidGenesisBlock)
         ));
     }
@@ -1959,7 +2125,7 @@ mod tests {
         let alice = Keypair::from_seed([44; 32]);
         let chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 100)]).unwrap(),
         )
         .unwrap();
@@ -1977,7 +2143,7 @@ mod tests {
         let bob = Keypair::from_seed([52; 32]);
         let chain = new_chain(
             "test-chain".into(),
-            3,
+            crate::PROTOCOL_VERSION,
             genesis_block(0, vec![(alice.address(), 100)]).unwrap(),
         )
         .unwrap();
@@ -2006,15 +2172,23 @@ mod tests {
         // maturity 1: the first reward is spendable once the second block is applied.
         assert_eq!(chain.balance(&TEST_MINER), TEST_REWARD);
         assert_eq!(chain.immature_balance(&TEST_MINER), TEST_REWARD);
-        let first = chain.blocks[1].transactions[0].hash();
-        let second = chain.blocks[2].transactions[0].hash();
+        let first = chain.block(1).unwrap().transactions[0].hash();
+        let second = chain.block(2).unwrap().transactions[0].hash();
         assert_ne!(first, second, "height keeps coinbase hashes unique");
     }
 
     #[test]
     fn rejects_block_without_coinbase() {
         let (chain, alice, bob) = funded_chain();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 1, 0, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            1,
+            0,
+            0,
+        );
         for txs in [vec![], vec![tx.clone()]] {
             let block = block_with(&chain, txs);
             assert!(matches!(
@@ -2027,7 +2201,15 @@ mod tests {
     #[test]
     fn rejects_coinbase_not_in_first_position_or_duplicated() {
         let (chain, alice, bob) = funded_chain();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 1, 0, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            1,
+            0,
+            0,
+        );
         let cb = coinbase_for(&chain, 1);
         let misplaced = block_with(&chain, vec![tx.clone(), cb.clone()]);
         assert!(matches!(
@@ -2045,10 +2227,34 @@ mod tests {
     fn rejects_wrong_coinbase_amount_height_chain_or_version() {
         let (chain, _, _) = funded_chain();
         let bad = [
-            Transaction::coinbase("test-chain", 3, 1, TEST_MINER, TEST_REWARD + 1),
-            Transaction::coinbase("test-chain", 3, 1, TEST_MINER, TEST_REWARD - 1),
-            Transaction::coinbase("test-chain", 3, 2, TEST_MINER, TEST_REWARD),
-            Transaction::coinbase("test-chain", 3, 0, TEST_MINER, TEST_REWARD),
+            Transaction::coinbase(
+                "test-chain",
+                crate::PROTOCOL_VERSION,
+                1,
+                TEST_MINER,
+                TEST_REWARD + 1,
+            ),
+            Transaction::coinbase(
+                "test-chain",
+                crate::PROTOCOL_VERSION,
+                1,
+                TEST_MINER,
+                TEST_REWARD - 1,
+            ),
+            Transaction::coinbase(
+                "test-chain",
+                crate::PROTOCOL_VERSION,
+                2,
+                TEST_MINER,
+                TEST_REWARD,
+            ),
+            Transaction::coinbase(
+                "test-chain",
+                crate::PROTOCOL_VERSION,
+                0,
+                TEST_MINER,
+                TEST_REWARD,
+            ),
         ];
         for cb in bad {
             let block = block_with(&chain, vec![cb]);
@@ -2061,7 +2267,7 @@ mod tests {
             &chain,
             vec![Transaction::coinbase(
                 "other",
-                3,
+                crate::PROTOCOL_VERSION,
                 1,
                 TEST_MINER,
                 TEST_REWARD,
@@ -2091,8 +2297,22 @@ mod tests {
     fn reward_is_not_spendable_inside_its_own_block() {
         let miner = Keypair::from_seed([53; 32]);
         let (chain, _, bob) = funded_chain();
-        let cb = Transaction::coinbase("test-chain", 3, 1, miner.address(), TEST_REWARD);
-        let spend = Transaction::transfer("test-chain", 3, &miner, bob.address(), 1, 0, 0);
+        let cb = Transaction::coinbase(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            1,
+            miner.address(),
+            TEST_REWARD,
+        );
+        let spend = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &miner,
+            bob.address(),
+            1,
+            0,
+            0,
+        );
         let block = block_with(&chain, vec![cb, spend]);
         assert!(matches!(
             chain.validate_block(&block),
@@ -2103,7 +2323,15 @@ mod tests {
     #[test]
     fn pending_validation_accounts_for_the_coinbase_probe() {
         let (chain, alice, bob) = funded_chain();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 5, 0, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            5,
+            0,
+            0,
+        );
         chain.validate_transaction(&tx).unwrap();
         assert!(matches!(
             chain.validate_transaction(&coinbase_for(&chain, 1)),
@@ -2117,7 +2345,7 @@ mod tests {
         assert!(matches!(
             Chain::new_with_coin(
                 "c".into(),
-                3,
+                crate::PROTOCOL_VERSION,
                 genesis.clone(),
                 test_coin(),
                 ChainParams {
@@ -2131,7 +2359,7 @@ mod tests {
         assert!(matches!(
             Chain::new_with_coin(
                 "c".into(),
-                3,
+                crate::PROTOCOL_VERSION,
                 genesis,
                 test_coin(),
                 ChainParams {
@@ -2170,15 +2398,29 @@ mod tests {
         let genesis =
             super::genesis_block(0, vec![(alice.address(), 1_000)], &test_coin(), FEE_PARAMS)
                 .unwrap();
-        let chain =
-            Chain::new_with_coin("test-chain".into(), 3, genesis, test_coin(), FEE_PARAMS).unwrap();
+        let chain = Chain::new_with_coin(
+            "test-chain".into(),
+            crate::PROTOCOL_VERSION,
+            genesis,
+            test_coin(),
+            FEE_PARAMS,
+        )
+        .unwrap();
         (chain, alice, bob)
     }
 
     #[test]
     fn rejects_fee_below_minimum() {
         let (chain, alice, bob) = fee_chain();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 10, 4, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            10,
+            4,
+            0,
+        );
         let block = next_block(&chain, vec![tx]);
         assert!(matches!(
             chain.validate_block(&block),
@@ -2189,7 +2431,15 @@ mod tests {
     #[test]
     fn fee_is_charged_to_sender_and_paid_to_coinbase_after_maturity() {
         let (mut chain, alice, bob) = fee_chain();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 10, 7, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            10,
+            7,
+            0,
+        );
         chain.add_block(next_block(&chain, vec![tx])).unwrap();
         assert_eq!(chain.balance(&alice.address()), 1_000 - 10 - 7);
         assert_eq!(chain.balance(&bob.address()), 10);
@@ -2206,9 +2456,18 @@ mod tests {
     #[test]
     fn rejects_coinbase_that_ignores_or_inflates_fees() {
         let (chain, alice, bob) = fee_chain();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 10, 7, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            10,
+            7,
+            0,
+        );
         for amount in [TEST_REWARD, TEST_REWARD + 8] {
-            let cb = Transaction::coinbase("test-chain", 3, 1, TEST_MINER, amount);
+            let cb =
+                Transaction::coinbase("test-chain", crate::PROTOCOL_VERSION, 1, TEST_MINER, amount);
             let block = block_with(&chain, vec![cb, tx.clone()]);
             assert!(matches!(
                 chain.validate_block(&block),
@@ -2220,7 +2479,15 @@ mod tests {
     #[test]
     fn sender_cannot_spend_amount_plus_fee_beyond_balance() {
         let (chain, alice, bob) = fee_chain();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 996, 5, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            996,
+            5,
+            0,
+        );
         let block = next_block(&chain, vec![tx]);
         assert!(matches!(
             chain.validate_block(&block),
@@ -2233,13 +2500,19 @@ mod tests {
         let (chain, _, _) = fee_chain();
         let restored = Chain::from_json(&chain.to_json().unwrap()).unwrap();
         assert_eq!(restored.params, FEE_PARAMS);
-        let genesis = chain.blocks[0].clone();
+        let genesis = chain.block(0).unwrap();
         let other = ChainParams {
             min_fee: 6,
             ..FEE_PARAMS
         };
         assert!(matches!(
-            Chain::new_with_coin("test-chain".into(), 3, genesis, test_coin(), other),
+            Chain::new_with_coin(
+                "test-chain".into(),
+                crate::PROTOCOL_VERSION,
+                genesis,
+                test_coin(),
+                other
+            ),
             Err(ChainError::InvalidGenesisConfig(_))
         ));
         let zero_maturity = ChainParams {
@@ -2253,7 +2526,13 @@ mod tests {
         let genesis =
             super::genesis_block(0, vec![([1; 32], 5)], &test_coin(), zero_maturity).unwrap();
         assert!(matches!(
-            Chain::new_with_coin("c".into(), 3, genesis, test_coin(), zero_maturity),
+            Chain::new_with_coin(
+                "c".into(),
+                crate::PROTOCOL_VERSION,
+                genesis,
+                test_coin(),
+                zero_maturity
+            ),
             Err(ChainError::InvalidCoinbaseMaturity)
         ));
     }
@@ -2276,7 +2555,14 @@ mod tests {
             RETARGET_PARAMS,
         )
         .unwrap();
-        Chain::new_with_coin("rt".into(), 3, genesis, test_coin(), RETARGET_PARAMS).unwrap()
+        Chain::new_with_coin(
+            "rt".into(),
+            crate::PROTOCOL_VERSION,
+            genesis,
+            test_coin(),
+            RETARGET_PARAMS,
+        )
+        .unwrap()
     }
 
     /// Adds blocks 1..=count spaced `spacing` seconds apart, starting at timestamp 1000.
@@ -2389,12 +2675,11 @@ mod tests {
     fn cumulative_work_follows_retargeted_difficulty() {
         let mut chain = retarget_chain(4);
         extend(&mut chain, 8, 1);
-        let expected: u128 = chain.blocks.iter().map(|b| b.header.target.work()).sum();
+        let expected: u128 = (0..chain.headers.len())
+            .map(|height| chain.header(height).unwrap().target.work())
+            .sum();
         assert_eq!(chain.cumulative_work(), expected);
-        assert!(
-            chain.blocks.last().unwrap().header.target.work()
-                > chain.blocks[0].header.target.work()
-        );
+        assert!(chain.tip().unwrap().header.target.work() > chain.header(0).unwrap().target.work());
     }
 
     #[test]
@@ -2413,7 +2698,13 @@ mod tests {
         ] {
             let genesis = super::genesis_block(0, vec![([1; 32], 5)], &test_coin(), bad).unwrap();
             assert!(matches!(
-                Chain::new_with_coin("c".into(), 3, genesis, test_coin(), bad),
+                Chain::new_with_coin(
+                    "c".into(),
+                    crate::PROTOCOL_VERSION,
+                    genesis,
+                    test_coin(),
+                    bad
+                ),
                 Err(ChainError::InvalidRetargetConfig)
             ));
         }
@@ -2428,8 +2719,25 @@ mod tests {
         let alice = Keypair::from_seed([81; 32]);
         let genesis =
             super::genesis_block(0, vec![(alice.address(), 100)], &test_coin(), params).unwrap();
-        let chain = Chain::new_with_coin("limit".into(), 3, genesis, test_coin(), params).unwrap();
-        let mk = |nonce| Transaction::transfer("limit", 3, &alice, [9; 32], 1, 0, nonce);
+        let chain = Chain::new_with_coin(
+            "limit".into(),
+            crate::PROTOCOL_VERSION,
+            genesis,
+            test_coin(),
+            params,
+        )
+        .unwrap();
+        let mk = |nonce| {
+            Transaction::transfer(
+                "limit",
+                crate::PROTOCOL_VERSION,
+                &alice,
+                [9; 32],
+                1,
+                0,
+                nonce,
+            )
+        };
         // coinbase + 2 transfers = 3: fits; one more does not.
         chain
             .validate_block(&next_block(&chain, vec![mk(0), mk(1)]))
@@ -2441,7 +2749,7 @@ mod tests {
         assert!(matches!(
             Chain::new_with_coin(
                 "limit".into(),
-                3,
+                crate::PROTOCOL_VERSION,
                 super::genesis_block(
                     0,
                     vec![([1; 32], 5)],
@@ -2465,7 +2773,15 @@ mod tests {
     #[test]
     fn self_transfer_is_allowed_and_only_costs_the_fee() {
         let (mut chain, alice, _) = fee_chain();
-        let tx = Transaction::transfer("test-chain", 3, &alice, alice.address(), 10, 5, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            alice.address(),
+            10,
+            5,
+            0,
+        );
         chain.add_block(next_block(&chain, vec![tx])).unwrap();
         assert_eq!(chain.balance(&alice.address()), 1_000 - 5);
         assert_eq!(chain.nonce(&alice.address()), 1);
@@ -2475,10 +2791,16 @@ mod tests {
     fn checkpoints_pin_blocks_and_reject_contradicting_ones() {
         let (mut chain, _, _) = funded_chain();
         chain.add_block(next_block(&chain, vec![])).unwrap();
-        let pinned = chain.blocks[1].header.hash();
+        let pinned = chain.header(1).unwrap().hash();
         let (mut sibling, _, _) = funded_chain();
         let rival = {
-            let cb = Transaction::coinbase("test-chain", 3, 1, [0xAB; 32], TEST_REWARD);
+            let cb = Transaction::coinbase(
+                "test-chain",
+                crate::PROTOCOL_VERSION,
+                1,
+                [0xAB; 32],
+                TEST_REWARD,
+            );
             block_with(&sibling, vec![cb])
         };
         // pin the real block 1, then the rival (same height, different hash) must be refused
@@ -2492,7 +2814,7 @@ mod tests {
             sibling.validate_block(&rival),
             Err(ChainError::CheckpointMismatch)
         ));
-        sibling.validate_block(&chain.blocks[1].clone()).unwrap();
+        sibling.validate_block(&chain.block(1).unwrap()).unwrap();
         // pins that contradict the existing chain are refused up front
         assert!(matches!(
             chain.set_checkpoints(vec![Checkpoint {
@@ -2501,6 +2823,28 @@ mod tests {
             }]),
             Err(ChainError::CheckpointMismatch)
         ));
+    }
+
+    #[test]
+    fn rewinding_matches_a_replay_exactly() {
+        let (mut chain, alice, bob) = funded_chain();
+        for nonce in 0..4u64 {
+            let tx = Transaction::transfer(
+                "test-chain",
+                crate::PROTOCOL_VERSION,
+                &alice,
+                bob.address(),
+                5,
+                0,
+                nonce,
+            );
+            chain.add_block(next_block(&chain, vec![tx])).unwrap();
+        }
+        for height in 0..=4 {
+            let rewound = chain.rewound(height).unwrap();
+            let replayed = chain.truncated(height).unwrap();
+            assert_eq!(rewound.state.accounts(), replayed.state.accounts());
+        }
     }
 
     #[test]
@@ -2514,7 +2858,7 @@ mod tests {
         for _ in 0..4 {
             let cb = Transaction::coinbase(
                 "test-chain",
-                3,
+                crate::PROTOCOL_VERSION,
                 b.height().unwrap() + 1,
                 [0xCD; 32],
                 TEST_REWARD,
@@ -2541,19 +2885,20 @@ mod tests {
         }
         let locator = chain.locator();
         assert_eq!(locator[0], chain.tip().unwrap().header.hash());
-        assert_eq!(*locator.last().unwrap(), chain.blocks[0].header.hash());
+        assert_eq!(*locator.last().unwrap(), chain.header(0).unwrap().hash());
         assert!(locator.len() < 26, "sparse");
         assert_eq!(chain.find_in_locator(&locator), Some(25));
-        assert_eq!(chain.height_of(&chain.blocks[7].header.hash()), Some(7));
+        assert_eq!(chain.height_of(&chain.header(7).unwrap().hash()), Some(7));
         assert_eq!(chain.height_of(&[3; 32]), None);
 
         let headers = chain.headers_after(20, 100);
         assert_eq!(headers.len(), 5);
         assert_eq!(headers[0].index, 21);
         assert_eq!(chain.headers_after(20, 2).len(), 2);
-        let hashes: Vec<Hash> = headers.iter().map(|h| h.hash()).collect();
-        let blocks = chain.blocks_by_hash(&hashes);
-        assert_eq!(blocks.len(), 5);
+        for header in &headers {
+            let height = chain.height_of(&header.hash()).unwrap();
+            assert_eq!(chain.block(height).unwrap().header.hash(), header.hash());
+        }
 
         let cut = chain.truncated(10).unwrap();
         assert_eq!(cut.height().unwrap(), 10);
@@ -2564,18 +2909,26 @@ mod tests {
         );
         // the truncated chain can be extended with the original later blocks
         let mut rebuilt = cut;
-        for block in &chain.blocks[11..] {
-            rebuilt.add_block(block.clone()).unwrap();
+        for height in 11..=25 {
+            rebuilt.add_block(chain.block(height).unwrap()).unwrap();
         }
-        assert_eq!(rebuilt.balances, chain.balances);
+        assert_eq!(rebuilt.state.accounts(), chain.state.accounts());
     }
 
     #[test]
     fn state_root_commits_to_the_post_block_state_and_wrong_roots_are_rejected() {
         let (mut chain, alice, bob) = funded_chain();
         // genesis commits to the allocations
-        assert_eq!(chain.state_root(), chain.blocks[0].header.state_root);
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 30, 0, 0);
+        assert_eq!(chain.state_root(), chain.header(0).unwrap().state_root);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            30,
+            0,
+            0,
+        );
         let block = next_block(&chain, vec![tx]);
         assert_ne!(block.header.state_root, chain.state_root());
         // a header that commits to some other state is refused, with a valid proof of work
@@ -2605,9 +2958,16 @@ mod tests {
 
     #[test]
     fn account_proofs_verify_against_the_tip_state_root() {
-        use crate::state::decode_value;
         let (mut chain, alice, bob) = funded_chain();
-        let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 30, 0, 0);
+        let tx = Transaction::transfer(
+            "test-chain",
+            crate::PROTOCOL_VERSION,
+            &alice,
+            bob.address(),
+            30,
+            0,
+            0,
+        );
         chain.add_block(next_block(&chain, vec![tx])).unwrap();
         let root = chain.tip().unwrap().header.state_root;
         let check = |chain: &Chain, address: Address| {
@@ -2640,8 +3000,15 @@ mod tests {
     fn state_root_survives_replay_truncation_and_storage_restore() {
         let (mut chain, alice, bob) = funded_chain();
         for nonce in 0..4u64 {
-            let tx =
-                Transaction::transfer("test-chain", 3, &alice, bob.address(), 5 + nonce, 0, nonce);
+            let tx = Transaction::transfer(
+                "test-chain",
+                crate::PROTOCOL_VERSION,
+                &alice,
+                bob.address(),
+                5 + nonce,
+                0,
+                nonce,
+            );
             chain.add_block(next_block(&chain, vec![tx])).unwrap();
         }
         let replayed = Chain::from_json(&chain.to_json().unwrap()).unwrap();
@@ -2649,23 +3016,26 @@ mod tests {
         for height in 0..=4u64 {
             assert_eq!(
                 chain.truncated(height).unwrap().state_root(),
-                chain.blocks[height as usize].header.state_root,
+                chain.header(height).unwrap().state_root,
                 "height {height}"
             );
         }
-        // restoring stored maps checks them against the tip's root
+        // restoring stored accounts checks them against the tip's root
         let mut target = chain.truncated(0).unwrap();
-        let mut wrong = chain.balances.clone();
-        *wrong.get_mut(&bob.address()).unwrap() += 1;
+        let mut wrong = chain.state.clone();
+        wrong.set(
+            bob.address(),
+            account_value(chain.balance(&bob.address()) + 1, 0),
+        );
         assert!(matches!(
-            target.restore(chain.blocks.clone(), wrong, chain.nonces.clone(), 0),
+            target.restore(chain.headers.clone(), chain.bodies.clone(), wrong, 0),
             Err(ChainError::BadStateRoot)
         ));
         target
             .restore(
-                chain.blocks.clone(),
-                chain.balances.clone(),
-                chain.nonces.clone(),
+                chain.headers.clone(),
+                chain.bodies.clone(),
+                chain.state.clone(),
                 0,
             )
             .unwrap();
@@ -2676,13 +3046,18 @@ mod tests {
     fn genesis_state_root_is_checked_and_sums_duplicate_recipients() {
         let alice = Keypair::from_seed([61; 32]);
         let genesis = genesis_block(0, vec![(alice.address(), 10), (alice.address(), 5)]).unwrap();
-        let chain = new_chain("test-chain".into(), 3, genesis.clone()).unwrap();
+        let chain = new_chain(
+            "test-chain".into(),
+            crate::PROTOCOL_VERSION,
+            genesis.clone(),
+        )
+        .unwrap();
         assert_eq!(chain.balance(&alice.address()), 15);
         let mut bad = genesis;
         bad.header.state_root = [9; 32];
         let bad = mine_block(bad.header, bad.transactions).unwrap();
         assert!(matches!(
-            new_chain("test-chain".into(), 3, bad),
+            new_chain("test-chain".into(), crate::PROTOCOL_VERSION, bad),
             Err(ChainError::InvalidGenesisBlock)
         ));
     }
@@ -2692,8 +3067,15 @@ mod tests {
         let (mut chain, alice, bob) = funded_chain();
         for nonce in 0..6u64 {
             // fees and amounts differ so that undoing has to restore every detail
-            let tx =
-                Transaction::transfer("test-chain", 3, &alice, bob.address(), 3 + nonce, 0, nonce);
+            let tx = Transaction::transfer(
+                "test-chain",
+                crate::PROTOCOL_VERSION,
+                &alice,
+                bob.address(),
+                3 + nonce,
+                0,
+                nonce,
+            );
             chain.add_block(next_block(&chain, vec![tx])).unwrap();
         }
         chain.add_block(next_block(&chain, vec![])).unwrap();
@@ -2730,8 +3112,8 @@ mod tests {
         // a rewound chain accepts the same next block again and ends where it started
         let rewound = chain.rewound(3).unwrap();
         let mut again = rewound.clone();
-        for block in &chain.blocks[4..] {
-            again.add_block(block.clone()).unwrap();
+        for height in 4..chain.headers.len() {
+            again.add_block(chain.block(height).unwrap()).unwrap();
         }
         assert_eq!(
             again.tip().unwrap().header.hash(),
@@ -2744,20 +3126,27 @@ mod tests {
     fn rewinding_needs_the_bodies_of_the_blocks_it_undoes() {
         let (mut chain, alice, bob) = funded_chain();
         for nonce in 0..5u64 {
-            let tx = Transaction::transfer("test-chain", 3, &alice, bob.address(), 2, 0, nonce);
+            let tx = Transaction::transfer(
+                "test-chain",
+                crate::PROTOCOL_VERSION,
+                &alice,
+                bob.address(),
+                2,
+                0,
+                nonce,
+            );
             chain.add_block(next_block(&chain, vec![tx])).unwrap();
         }
         // pretend blocks 1 and 2 were pruned
-        for block in &mut chain.blocks[1..3] {
-            block.transactions.clear();
-        }
+        chain
+            .bodies
+            .retain(|height, _| *height == 0 || *height >= 3);
         chain.pruned_below = 3;
         assert!(chain.rewound(4).is_ok());
         assert!(chain.rewound(3).is_ok());
         assert!(matches!(chain.rewound(2), Err(ChainError::PrunedBlock)));
         assert!(matches!(chain.to_json(), Err(ChainError::PrunedBlock)));
-        // pruned bodies are not served to peers
-        let hashes: Vec<_> = (0..=5).map(|h| chain.blocks[h].header.hash()).collect();
-        assert_eq!(chain.blocks_by_hash(&hashes).len(), 4);
+        // a missing body is reported as missing, not as an empty block
+        assert_eq!((0..=5).filter(|h| chain.block(*h).is_some()).count(), 4);
     }
 }

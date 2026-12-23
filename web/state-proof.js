@@ -3,8 +3,8 @@
 import { hex, fromHex, sha256, concat, headerBytes, meetsTarget } from './tx-codec.js';
 
 const utf8 = new TextEncoder();
-const LEAF_DOMAIN = concat(utf8.encode('BLOCKCHAIN-CORE-STATE-LEAF'), Uint8Array.of(0x00, 0x01));
-const NODE_DOMAIN = concat(utf8.encode('BLOCKCHAIN-CORE-STATE-NODE'), Uint8Array.of(0x00, 0x01));
+const LEAF_DOMAIN = concat(utf8.encode('WEYACHAIN-STATE-LEAF'), Uint8Array.of(0x00, 0x01));
+const NODE_DOMAIN = concat(utf8.encode('WEYACHAIN-STATE-NODE'), Uint8Array.of(0x00, 0x01));
 const EMPTY = new Uint8Array(32);
 
 const bit = (key, depth) => (key[depth >> 3] >> (7 - (depth & 7))) & 1;

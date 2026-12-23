@@ -1,11 +1,11 @@
 {
-  "chain_id": "brc-testnet-1",
-  "protocol_version": 3,
+  "chain_id": "weya-testnet-1",
+  "protocol_version": 4,
   "difficulty": 16,
   "unit": "smallest-unit",
   "coin": {
-    "name": "Browser Coin",
-    "symbol": "BRC",
+    "name": "Weya",
+    "symbol": "WEYA",
     "decimals": 6
   },
   "block_reward": 50000000,
@@ -15,10 +15,5 @@
   "retarget_interval": 10,
   "max_block_transactions": 1000,
   "max_reorg_depth": 100,
-  "allocations": [
-    {
-      "address": "7ebb1c465b360564eda7113e59fcfea01be6980180522ab7c3c45cefc09f011e",
-      "amount": 1000000000
-    }
-  ]
+  "allocations": []
 }

@@ -1,0 +1,1231 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "WeyaChain public API",
+    "version": "1.0.0",
+    "description": "Served by the gateway. Amounts are integers in the smallest unit of the coin; /status names the number of decimals. Integers can exceed 2^53, so JavaScript clients need care when parsing them.",
+    "license": {
+      "name": "AGPL-3.0-only",
+      "identifier": "AGPL-3.0-only"
+    }
+  },
+  "servers": [
+    {
+      "url": "/v1"
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Whether the node answers",
+        "responses": {
+          "200": {
+            "description": "The node is up",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/status": {
+      "get": {
+        "operationId": "getStatus",
+        "summary": "Network, tip and economic parameters",
+        "responses": {
+          "200": {
+            "description": "Current status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/block": {
+      "get": {
+        "operationId": "getBlock",
+        "summary": "A block by height",
+        "parameters": [
+          {
+            "name": "height",
+            "in": "query",
+            "required": true,
+            "description": "Block height; genesis is 0",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The block",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Block"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "description": "The node has pruned the body of this block",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/balance": {
+      "get": {
+        "operationId": "getBalance",
+        "summary": "Spendable and immature balance",
+        "parameters": [
+          {
+            "name": "address",
+            "in": "query",
+            "required": true,
+            "description": "Account address",
+            "schema": {
+              "$ref": "#/components/schemas/Hex32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Balance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "address",
+                    "balance",
+                    "immature"
+                  ],
+                  "properties": {
+                    "address": {
+                      "$ref": "#/components/schemas/Hex32"
+                    },
+                    "balance": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Spendable, in the smallest unit"
+                    },
+                    "immature": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Mining rewards that cannot be spent yet"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/nonce": {
+      "get": {
+        "operationId": "getNonce",
+        "summary": "Nonce of the next confirmed transfer",
+        "parameters": [
+          {
+            "name": "address",
+            "in": "query",
+            "required": true,
+            "description": "Account address",
+            "schema": {
+              "$ref": "#/components/schemas/Hex32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Nonce",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "address",
+                    "nonce"
+                  ],
+                  "properties": {
+                    "address": {
+                      "$ref": "#/components/schemas/Hex32"
+                    },
+                    "nonce": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Pending transfers are not counted"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/pending": {
+      "get": {
+        "operationId": "getPending",
+        "summary": "All pending transactions",
+        "responses": {
+          "200": {
+            "description": "Pending transactions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Transaction"
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/pool-status": {
+      "get": {
+        "operationId": "getPoolStatus",
+        "summary": "Size of the pending pool",
+        "responses": {
+          "200": {
+            "description": "Pool size",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "pending",
+                    "chain_id",
+                    "height"
+                  ],
+                  "properties": {
+                    "pending": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "chain_id": {
+                      "type": "string"
+                    },
+                    "height": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/chain-params": {
+      "get": {
+        "operationId": "getChainParams",
+        "summary": "Genesis hash and current difficulty",
+        "responses": {
+          "200": {
+            "description": "Parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "chain_id",
+                    "protocol_version",
+                    "genesis_hash",
+                    "difficulty",
+                    "target",
+                    "target_block_time",
+                    "retarget_interval"
+                  ],
+                  "properties": {
+                    "chain_id": {
+                      "type": "string"
+                    },
+                    "protocol_version": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "genesis_hash": {
+                      "$ref": "#/components/schemas/Hex32"
+                    },
+                    "difficulty": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Leading zero bits of the target"
+                    },
+                    "target": {
+                      "$ref": "#/components/schemas/Hex32"
+                    },
+                    "target_block_time": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Seconds"
+                    },
+                    "retarget_interval": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Blocks"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/state-proof": {
+      "get": {
+        "operationId": "getStateProof",
+        "summary": "Account state with a Merkle proof against the tip",
+        "parameters": [
+          {
+            "name": "address",
+            "in": "query",
+            "required": true,
+            "description": "Account address",
+            "schema": {
+              "$ref": "#/components/schemas/Hex32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Proof; also returned for accounts that do not exist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StateProof"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/transaction": {
+      "get": {
+        "operationId": "getTransaction",
+        "summary": "Where a transaction stands",
+        "parameters": [
+          {
+            "name": "hash",
+            "in": "query",
+            "required": true,
+            "description": "Transaction hash",
+            "schema": {
+              "$ref": "#/components/schemas/Hex32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pending or confirmed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransactionStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "description": "Unknown to this node",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransactionStatus"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/events": {
+      "get": {
+        "operationId": "streamEvents",
+        "summary": "Live blocks, reorgs and transaction status",
+        "description": "Server-Sent Events. The stream opens with the current tip, also after a reconnect. A block event means that this block is now the tip; blocks in between may be skipped and can be fetched with /block. With tx, transaction events carry a TransactionStatus: once at the start and then on every change, until the transaction has enough confirmations. A comment line arrives every 15 seconds. A reorg that happens while a client is disconnected is not sent later, so after a reconnect clients compare the hashes of the blocks they rely on.",
+        "parameters": [
+          {
+            "name": "tx",
+            "in": "query",
+            "required": false,
+            "description": "Transaction hash to watch",
+            "schema": {
+              "$ref": "#/components/schemas/Hex32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Event stream; each data line is one of these objects",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/BlockEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ReorgEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/TransactionStatus"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/transactions": {
+      "post": {
+        "operationId": "sendTransaction",
+        "summary": "Submit a signed transfer",
+        "description": "Status 429 is also returned when the pool is full or the sender has too many pending transfers. In the first case min_fee names the fee that is needed.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Transfer"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted into the pending pool",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "accepted",
+                    "hash"
+                  ],
+                  "properties": {
+                    "accepted": {
+                      "type": "boolean"
+                    },
+                    "hash": {
+                      "$ref": "#/components/schemas/Hex32"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "409": {
+            "description": "Already pending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/mining-job": {
+      "get": {
+        "operationId": "getMiningJob",
+        "summary": "A block template to mine",
+        "description": "Served only if the operator enabled mining on this gateway.",
+        "parameters": [
+          {
+            "name": "address",
+            "in": "query",
+            "required": true,
+            "description": "Receives the block reward",
+            "schema": {
+              "$ref": "#/components/schemas/Hex32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Template",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "header",
+                    "transactions",
+                    "chain_id",
+                    "protocol_version"
+                  ],
+                  "properties": {
+                    "header": {
+                      "$ref": "#/components/schemas/BlockHeader"
+                    },
+                    "transactions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Transaction"
+                      }
+                    },
+                    "chain_id": {
+                      "type": "string"
+                    },
+                    "protocol_version": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/blocks": {
+      "post": {
+        "operationId": "submitBlock",
+        "summary": "Submit a mined block",
+        "description": "Served only if the operator enabled mining on this gateway.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Block"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The block is the new tip",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "accepted",
+                    "height",
+                    "tip_hash"
+                  ],
+                  "properties": {
+                    "accepted": {
+                      "type": "boolean"
+                    },
+                    "height": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "tip_hash": {
+                      "$ref": "#/components/schemas/Hex32"
+                    },
+                    "fork_choice": {
+                      "type": "boolean",
+                      "description": "Present if the block replaced a competing one"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "A competing block won",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error",
+                    "current_tip"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "current_tip": {
+                      "$ref": "#/components/schemas/Hex32"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "min_fee": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Only when the pending pool is full"
+          }
+        }
+      },
+      "Hex32": {
+        "type": "string",
+        "pattern": "^[0-9a-fA-F]{64}$",
+        "description": "32 bytes as hexadecimal text"
+      },
+      "Bytes32": {
+        "type": "array",
+        "minItems": 32,
+        "maxItems": 32,
+        "items": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "description": "32 bytes as an array of numbers"
+      },
+      "Status": {
+        "type": "object",
+        "required": [
+          "chain_id",
+          "protocol_version",
+          "height",
+          "tip_hash",
+          "state_root",
+          "pending_transactions",
+          "coin",
+          "block_reward",
+          "min_fee",
+          "target_block_time",
+          "coinbase_maturity",
+          "confirmations_required"
+        ],
+        "properties": {
+          "chain_id": {
+            "type": "string"
+          },
+          "protocol_version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tip_hash": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "state_root": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "pending_transactions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "coin": {
+            "type": "object",
+            "required": [
+              "name",
+              "symbol",
+              "decimals"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "symbol": {
+                "type": "string"
+              },
+              "decimals": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "block_reward": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "min_fee": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "target_block_time": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Seconds"
+          },
+          "coinbase_maturity": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Blocks"
+          },
+          "confirmations_required": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Confirmations after which clients show a transaction as final"
+          }
+        }
+      },
+      "BlockHeader": {
+        "type": "object",
+        "required": [
+          "index",
+          "prev_hash",
+          "merkle_root",
+          "state_root",
+          "timestamp",
+          "target",
+          "nonce"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Height"
+          },
+          "prev_hash": {
+            "$ref": "#/components/schemas/Bytes32"
+          },
+          "merkle_root": {
+            "$ref": "#/components/schemas/Bytes32"
+          },
+          "state_root": {
+            "$ref": "#/components/schemas/Bytes32"
+          },
+          "timestamp": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Unix seconds"
+          },
+          "target": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "nonce": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "Block": {
+        "type": "object",
+        "required": [
+          "header",
+          "transactions"
+        ],
+        "properties": {
+          "header": {
+            "$ref": "#/components/schemas/BlockHeader"
+          },
+          "transactions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Transaction"
+            }
+          }
+        }
+      },
+      "Transfer": {
+        "type": "object",
+        "required": [
+          "type",
+          "chain_id",
+          "protocol_version",
+          "from",
+          "pubkey",
+          "to",
+          "amount",
+          "fee",
+          "nonce",
+          "signature"
+        ],
+        "properties": {
+          "type": {
+            "const": "transfer"
+          },
+          "chain_id": {
+            "type": "string"
+          },
+          "protocol_version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "from": {
+            "$ref": "#/components/schemas/Bytes32"
+          },
+          "pubkey": {
+            "$ref": "#/components/schemas/Bytes32"
+          },
+          "to": {
+            "$ref": "#/components/schemas/Bytes32"
+          },
+          "amount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Smallest unit"
+          },
+          "fee": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Smallest unit"
+          },
+          "nonce": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "signature": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{128}$",
+            "description": "Ed25519 signature as hexadecimal text"
+          }
+        }
+      },
+      "Coinbase": {
+        "type": "object",
+        "required": [
+          "type",
+          "chain_id",
+          "protocol_version",
+          "height",
+          "to",
+          "amount"
+        ],
+        "properties": {
+          "type": {
+            "const": "coinbase"
+          },
+          "chain_id": {
+            "type": "string"
+          },
+          "protocol_version": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "to": {
+            "$ref": "#/components/schemas/Bytes32"
+          },
+          "amount": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "Genesis": {
+        "type": "object",
+        "required": [
+          "type",
+          "to",
+          "amount"
+        ],
+        "properties": {
+          "type": {
+            "const": "genesis"
+          },
+          "to": {
+            "$ref": "#/components/schemas/Bytes32"
+          },
+          "amount": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "Transaction": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/Transfer"
+          },
+          {
+            "$ref": "#/components/schemas/Coinbase"
+          },
+          {
+            "$ref": "#/components/schemas/Genesis"
+          }
+        ]
+      },
+      "TransactionStatus": {
+        "type": "object",
+        "required": [
+          "hash",
+          "status"
+        ],
+        "properties": {
+          "hash": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "confirmed",
+              "unknown"
+            ]
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "block_hash": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "confirmations": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "StateProof": {
+        "type": "object",
+        "required": [
+          "address",
+          "height",
+          "tip_hash",
+          "state_root",
+          "header",
+          "exists",
+          "balance",
+          "nonce",
+          "proof"
+        ],
+        "properties": {
+          "address": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tip_hash": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "state_root": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "header": {
+            "$ref": "#/components/schemas/BlockHeader"
+          },
+          "exists": {
+            "type": "boolean"
+          },
+          "balance": {
+            "type": "string",
+            "description": "Decimal text"
+          },
+          "nonce": {
+            "type": "string",
+            "description": "Decimal text"
+          },
+          "proof": {
+            "type": "object",
+            "required": [
+              "siblings",
+              "leaf"
+            ],
+            "properties": {
+              "siblings": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Hex32"
+                }
+              },
+              "leaf": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "key",
+                      "value"
+                    ],
+                    "properties": {
+                      "key": {
+                        "$ref": "#/components/schemas/Hex32"
+                      },
+                      "value": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "BlockEvent": {
+        "type": "object",
+        "required": [
+          "event",
+          "height",
+          "hash"
+        ],
+        "properties": {
+          "event": {
+            "const": "block"
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hash": {
+            "$ref": "#/components/schemas/Hex32"
+          }
+        }
+      },
+      "ReorgEvent": {
+        "type": "object",
+        "required": [
+          "event",
+          "fork_height",
+          "depth",
+          "height",
+          "hash"
+        ],
+        "properties": {
+          "event": {
+            "const": "reorg"
+          },
+          "fork_height": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Last block both chains share"
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Blocks that were replaced"
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Height of the new tip"
+          },
+          "hash": {
+            "$ref": "#/components/schemas/Hex32"
+          }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid parameters or body",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Not found, or not served by this gateway",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "TooLarge": {
+        "description": "The request body is too large",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "TooManyRequests": {
+        "description": "Rate or connection limit reached; retry later",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NodeUnavailable": {
+        "description": "The gateway cannot reach its node",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    }
+  }
+}

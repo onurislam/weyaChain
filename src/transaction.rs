@@ -2,14 +2,14 @@ use crate::crypto::{Address, Keypair, sha256, verify};
 use serde::{Deserialize, Serialize};
 
 /// Protocol version spoken by this build (typed transactions).
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 pub const KIND_TRANSFER: u8 = 0x01;
 pub const KIND_COINBASE: u8 = 0x02;
 pub const KIND_GENESIS: u8 = 0x03;
 
-const TX_DOMAIN: &[u8] = b"BLOCKCHAIN-CORE-TX\0";
-const TX_HASH_DOMAIN: &[u8] = b"BLOCKCHAIN-CORE-TX-HASH\0\x01";
+const TX_DOMAIN: &[u8] = b"WEYACHAIN-TX\0";
+const TX_HASH_DOMAIN: &[u8] = b"WEYACHAIN-TX-HASH\0\x01";
 
 /// Typed transaction. JSON form is `{"type": "transfer" | "genesis", ...}`;
 /// an unknown `type` is a deserialization error.
@@ -344,7 +344,7 @@ mod tests {
         let t = &v["transfers"][0]["tx"];
         let rebuilt = Transaction::transfer(
             t["chain_id"].as_str().unwrap(),
-            3,
+            PROTOCOL_VERSION,
             &alice,
             bob.address(),
             num(&t["amount"]),

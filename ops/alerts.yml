@@ -1,0 +1,26 @@
+# The thresholds are placeholders until the closed testnet gives measurements.
+groups:
+  - name: weyachain
+    rules:
+      - alert: WeyaTargetDown
+        expr: up{job=~"weya-.*"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} on {{ $labels.instance }} does not answer"
+      - alert: WeyaChainStalled
+        expr: time() - weya_tip_timestamp_seconds > 600
+        labels: { severity: critical }
+        annotations:
+          summary: "No new block for more than 10 minutes on {{ $labels.instance }}"
+      - alert: WeyaFewPeers
+        expr: sum by (instance) (weya_peers) < 2
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} has fewer than 2 peers"
+      - alert: WeyaDeepReorg
+        expr: weya_last_reorg_depth >= 6 and changes(weya_reorgs_total[15m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "A reorg replaced {{ $value }} blocks on {{ $labels.instance }}"

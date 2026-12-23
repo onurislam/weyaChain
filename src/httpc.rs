@@ -13,6 +13,18 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
+/// Connects to `addr` (`host:port`); the timeout also applies to each read and write.
+pub fn connect(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+    let socket = addr
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "address did not resolve"))?;
+    let stream = TcpStream::connect_timeout(&socket, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    Ok(stream)
+}
+
 /// Sends one request to `addr` (`host:port`) and returns status and body.
 pub fn request(
     addr: &str,
@@ -21,13 +33,7 @@ pub fn request(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> io::Result<Response> {
-    let socket = addr
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "address did not resolve"))?;
-    let mut stream = TcpStream::connect_timeout(&socket, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    let mut stream = connect(addr, timeout)?;
     let payload = body.unwrap_or_default();
     // One write for head and body: a server that answers early then never sees a half request.
     let mut message = format!(

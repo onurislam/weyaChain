@@ -1,6 +1,7 @@
 pub mod block;
 pub mod chain;
 pub mod crypto;
+pub mod headers;
 pub mod state;
 pub mod transaction;
 

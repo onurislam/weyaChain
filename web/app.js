@@ -1,12 +1,13 @@
 const API = new URLSearchParams(location.search).get('api') || '/api/';
 const $ = (selector) => document.querySelector(selector);
-const state = { wallet: null, worker: null, mining: false };
+const state = { wallet: null, worker: null, mining: false, sent: [] };
 import { formatUnits } from './coin-format.js';
 import { hex, fromHex, concat, le, sha256 as hash, merkleRoot, transferSigningBytes, headerBytes, meetsTarget, targetBits } from './tx-codec.js';
 import { verifyAccountResponse } from './state-proof.js';
+import { confirmationLabel } from './confirmations.js';
 const utf8 = new TextEncoder();
 const page = location.pathname.endsWith('/wallet.html') ? 'wallet' : location.pathname.endsWith('/mining.html') ? 'mining' : 'explorer';
-const api = async (path, options = {}) => { const base = new URL(API, location.origin); if (!base.pathname.endsWith('/')) base.pathname += '/'; const endpoint = new URL(path.replace(/^\/+/, ''), base); const response = await fetch(endpoint, { ...options, headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers } }); const data = await response.json().catch(() => ({})); if (!response.ok) throw new Error(data.error || `API ${response.status}`); return data; };
+const api = async (path, options = {}) => { const base = new URL(API, location.origin); if (!base.pathname.endsWith('/')) base.pathname += '/'; const endpoint = new URL(path.replace(/^\/+/, ''), base); const response = await fetch(endpoint, { ...options, headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers } }); const data = await response.json().catch(() => ({})); if (!response.ok) throw Object.assign(new Error(data.error || `API ${response.status}`), { status: response.status }); return data; };
 function announce(message, target = $('#global-status')) { target.textContent = message; }
 function short(value, n = 12) { return value.length > n * 2 ? `${value.slice(0, n)}…${value.slice(-n)}` : value; }
 
@@ -40,8 +41,8 @@ async function refresh() {
     blocks.forEach((block, i) => {
       if (!body) return;
       const digest = hex(hashes[i]); const row = document.createElement('tr');
-      const values = [`#${block.header.index}`, digest, String(block.transactions.length), `${targetBits(block.header.target)} bit`, new Date(block.header.timestamp * 1000).toLocaleString('en-US')];
-      const labels = ['HEIGHT', 'BLOCK HASH', 'TRANSACTIONS', 'DIFFICULTY', 'TIME'];
+      const values = [`#${block.header.index}`, digest, String(block.transactions.length), `${targetBits(block.header.target)} bit`, new Date(block.header.timestamp * 1000).toLocaleString('en-US'), confirmationLabel('confirmed', status.height - block.header.index + 1, status.confirmations_required)];
+      const labels = ['HEIGHT', 'BLOCK HASH', 'TRANSACTIONS', 'DIFFICULTY', 'TIME', 'CONFIRMATIONS'];
       values.forEach((value, cellIndex) => {
         const cell = document.createElement('td'); cell.dataset.label = labels[cellIndex]; cell.textContent = value;
         if (cellIndex === 0) { const link = document.createElement('a'); link.className = 'height-link'; link.href = `#block-${block.header.index}`; link.textContent = value; cell.replaceChildren(link); }
@@ -49,7 +50,7 @@ async function refresh() {
         row.append(cell);
       }); body.append(row);
     });
-    if (body && !blocks.length) { const row = document.createElement('tr'); const cell = document.createElement('td'); cell.colSpan = 5; cell.className = 'empty-cell'; cell.textContent = 'No blocks yet.'; row.append(cell); body.append(row); }
+    if (body && !blocks.length) { const row = document.createElement('tr'); const cell = document.createElement('td'); cell.colSpan = 6; cell.className = 'empty-cell'; cell.textContent = 'No blocks yet.'; row.append(cell); body.append(row); }
     announce(`Network updated. Latest block height: ${status.height}.`);
     if (state.wallet && page === 'wallet') await refreshWalletBalance();
   } catch (error) {
@@ -86,7 +87,9 @@ async function submitTransfer(event) {
     tx.nonce = nonceInfo.nonce + pending.filter((item) => JSON.stringify(item.from) === JSON.stringify(tx.from)).length;
     const signature = new Uint8Array(await crypto.subtle.sign('Ed25519', state.wallet.pair.privateKey, transferSigningBytes(tx)));
     tx.signature = hex(signature);
-    await api('/transactions', { method: 'POST', body: JSON.stringify(tx) });
+    const accepted = await api('/transactions', { method: 'POST', body: JSON.stringify(tx) });
+    state.sent.unshift({ hash: accepted.hash, to: hex(recipient), amount, label: confirmationLabel('pending') });
+    renderSent();
     $('#wallet-status').textContent = 'Signed transaction published to the pending pool. It will be confirmed when a node miner adds it to a block.';
     form.reset(); await refresh();
   } catch (error) { $('#wallet-status').textContent = `Transfer failed: ${error.message}`; }
@@ -99,6 +102,39 @@ async function refreshWalletBalance() {
   $('#wallet-status').textContent = `Balance: ${formatUnits(result.balance, status.coin.decimals, status.coin.symbol)}${immature} · transaction fee ${formatUnits(status.min_fee, status.coin.decimals, status.coin.symbol)} · nonce ${ (await api(`/nonce?address=${state.wallet.address}`)).nonce }`;
   const proofNote = await proveWalletBalance(state.wallet.address, result.balance);
   $('#wallet-status').textContent += ` · ${proofNote}`;
+  await updateSent(status.confirmations_required);
+}
+
+// Transactions sent from this tab. The list goes away with the wallet.
+function renderSent() {
+  $('#sent').hidden = state.sent.length === 0;
+  const list = $('#sent-list');
+  while (list.children.length > state.sent.length) list.lastElementChild.remove();
+  while (list.children.length < state.sent.length) {
+    const item = document.createElement('li');
+    for (const name of ['sent-label', 'sent-amount', 'sent-to']) { const part = document.createElement('span'); part.className = name; item.append(part); }
+    list.append(item);
+  }
+  state.sent.forEach((tx, i) => {
+    const values = [tx.label, formatUnits(tx.amount, state.coin.decimals, state.coin.symbol), `to ${short(tx.to, 8)}`];
+    // Only real changes touch the page, so a screen reader is not told the same thing again.
+    values.forEach((value, part) => { const node = list.children[i].children[part]; if (node.textContent !== value) node.textContent = value; });
+    list.children[i].title = tx.hash;
+  });
+}
+
+async function updateSent(required) {
+  await Promise.all(state.sent.filter((tx) => !tx.final).map(async (tx) => {
+    try {
+      const result = await api(`/transaction?hash=${tx.hash}`);
+      tx.label = confirmationLabel(result.status, result.confirmations, required);
+      tx.final = result.status === 'confirmed' && result.confirmations >= required;
+    } catch (error) {
+      // A node that cannot be reached says nothing about the transaction: keep the last label.
+      if (error.status === 404) tx.label = confirmationLabel('unknown');
+    }
+  }));
+  renderSent();
 }
 
 // Cross-checks the balance with a Merkle proof against the tip header's state root.
@@ -119,7 +155,7 @@ async function backupWallet() {
   const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 310000, hash: 'SHA-256' }, keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
   const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, state.wallet.privateKey);
   const payload = { format: 'weyachain-wallet-backup-v1', address: state.wallet.address, public_key: hex(state.wallet.publicKey), salt: hex(salt), iv: hex(iv), ciphertext: hex(ciphertext) };
-  const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })); link.download = `blockspace-${state.wallet.address.slice(0, 12)}.json`; link.click(); URL.revokeObjectURL(link.href);
+  const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })); link.download = `weyachain-${state.wallet.address.slice(0, 12)}.json`; link.click(); URL.revokeObjectURL(link.href);
   $('#wallet-status').textContent = 'Encrypted wallet backup downloaded. Store the password and file separately.';
 }
 
@@ -155,8 +191,8 @@ async function startMiner() {
   state.worker.addEventListener('message', async ({ data }) => {
     if (data.type === 'status') { if ($('#miner-state')) $('#miner-state').textContent = data.message; if ($('#hashrate')) $('#hashrate').textContent = data.detail || ''; if ($('#miner-status')) $('#miner-status').textContent = data.message; }
     if (data.type === 'found') {
-      try { const result = await api('/blocks', { method: 'POST', body: JSON.stringify(data.block) }); if ($('#miner-state')) $('#miner-state').textContent = `Block ${result.height} confirmed`; if ($('#miner-status')) $('#miner-status').textContent = 'Node verified the browser-mined block and added it to the chain.'; await refresh(); }
-      catch (error) { if ($('#miner-status')) $('#miner-status').textContent = `Aday blok reddedildi: ${error.message}`; }
+      try { const result = await api('/blocks', { method: 'POST', body: JSON.stringify(data.block) }); if ($('#miner-state')) $('#miner-state').textContent = `Block ${result.height} accepted`; if ($('#miner-status')) $('#miner-status').textContent = 'Node verified the browser-mined block and added it to the chain.'; await refresh(); }
+      catch (error) { if ($('#miner-status')) $('#miner-status').textContent = `Candidate block rejected: ${error.message}`; }
       state.mining = false; state.worker?.terminate(); state.worker = null;
       if ($('#miner')) $('#miner').classList.remove('mining'); if ($('#start-miner')) $('#start-miner').disabled = false; if ($('#stop-miner')) $('#stop-miner').disabled = true;
       if ($('#hashrate')) $('#hashrate').textContent = 'Single block attempt complete';
@@ -174,7 +210,7 @@ $('#send-form')?.addEventListener('submit', submitTransfer);
 $('#import-form')?.addEventListener('submit', importWallet);
 $('#backup-wallet')?.addEventListener('click', () => backupWallet().catch((error) => { $('#wallet-status').textContent = error.message; }));
 $('#copy-address')?.addEventListener('click', async () => { await navigator.clipboard.writeText(state.wallet.address); $('#wallet-status').textContent = 'Address copied to clipboard.'; });
-$('#lock-wallet')?.addEventListener('click', () => { state.wallet = null; $('#wallet-active').hidden = true; $('#wallet-empty').hidden = false; $('#wallet-status').textContent = 'Wallet locked; private key cleared from memory.'; });
+$('#lock-wallet')?.addEventListener('click', () => { state.wallet = null; state.sent = []; renderSent(); $('#wallet-active').hidden = true; $('#wallet-empty').hidden = false; $('#wallet-status').textContent = 'Wallet locked; private key cleared from memory.'; });
 $('#start-miner')?.addEventListener('click', startMiner); $('#stop-miner')?.addEventListener('click', stopMiner);
 $('#cpu-limit')?.addEventListener('input', (event) => { const names = ['Low', 'Medium', 'High', 'Maximum']; if ($('#cpu-label')) $('#cpu-label').textContent = names[Number(event.target.value) - 1]; if (state.mining) { stopMiner(); startMiner(); } });
 window.addEventListener('pagehide', stopMiner);

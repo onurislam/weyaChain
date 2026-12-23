@@ -15,8 +15,8 @@ use weyachain::Keypair;
 pub type PeerId = [u8; 32];
 
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
-const PROLOGUE: &[u8] = b"BLOCKCHAIN-CORE-P2P/2";
-const IDENTITY_DOMAIN: &[u8] = b"BLOCKCHAIN-CORE-P2P-IDENTITY\0";
+const PROLOGUE: &[u8] = b"WEYACHAIN-P2P/2";
+const IDENTITY_DOMAIN: &[u8] = b"WEYACHAIN-P2P-IDENTITY\0";
 /// Largest application message (JSON) a peer may send.
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Noise limits a message to 65535 bytes including the 16-byte tag.

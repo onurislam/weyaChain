@@ -159,7 +159,7 @@ pub fn run(args: &[String]) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NodeState, handle_http};
+    use crate::{NodeState, RpcAccess, handle_http};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use weyachain::Chain;
@@ -181,11 +181,20 @@ mod tests {
             decimals: 2,
         };
         let genesis = genesis_block(difficulty, vec![], &coin, params).unwrap();
-        let chain = Chain::new_with_coin("miner-test".into(), 3, genesis, coin, params).unwrap();
+        let chain = Chain::new_with_coin(
+            "miner-test".into(),
+            weyachain::PROTOCOL_VERSION,
+            genesis,
+            coin,
+            params,
+        )
+        .unwrap();
         let state = Arc::new(Mutex::new(NodeState {
             chain,
             pool: Vec::new(),
-            pool_path: None,
+            journal: None,
+            events: Default::default(),
+            view: None,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -194,7 +203,8 @@ mod tests {
             for stream in listener.incoming() {
                 let (stream, state) = (stream.unwrap(), Arc::clone(&shared));
                 std::thread::spawn(move || {
-                    let _ = handle_http(stream, state, std::path::Path::new(""));
+                    let _ =
+                        handle_http(stream, state, std::path::Path::new(""), &RpcAccess::open());
                 });
             }
         });
