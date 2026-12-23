@@ -3,7 +3,12 @@ import test from 'node:test';
 import { createMiner, createRate } from '../../apps/miner/engine.js';
 import { headerBytes, hex, sha256 } from '../../apps/shared/tx-codec.js';
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 40));
+// Hashing is the only work that the miner really waits for here, so nothing is left to happen once
+// no hash is under way for some turns of the event loop. A fixed time was too short on a slow machine.
+let hashing = 0;
+const digest = crypto.subtle.digest.bind(crypto.subtle);
+crypto.subtle.digest = async (...args) => { hashing++; try { return await digest(...args); } finally { hashing--; } };
+const settle = async () => { for (let quiet = 0; quiet < 5; quiet = hashing ? 0 : quiet + 1) await new Promise((resolve) => setImmediate(resolve)); };
 const failure = (status) => Object.assign(new Error(`status ${status}`), { status });
 
 /** A network of one chain, workers that wait for orders and timers that run on command. */
