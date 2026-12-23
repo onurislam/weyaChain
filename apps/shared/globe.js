@@ -168,6 +168,8 @@ export function createGlobe(host, { frame, interactive = false, labels = false }
   let target = null;
   let spinning = true;
   let own = null;
+  /** Whether the globe has been turned to where it starts. */
+  let placed = false;
   let points = [];
   let arcs = [];
   let pulses = [];
@@ -294,7 +296,7 @@ export function createGlobe(host, { frame, interactive = false, labels = false }
   if (interactive) {
     let from = null;
     above.classList.add('turnable');
-    above.addEventListener('pointerdown', (event) => { from = { x: event.clientX, y: event.clientY, view }; target = null; spinning = false; above.setPointerCapture(event.pointerId); });
+    above.addEventListener('pointerdown', (event) => { from = { x: event.clientX, y: event.clientY, view }; target = null; spinning = false; placed = true; above.setPointerCapture(event.pointerId); });
     above.addEventListener('pointermove', (event) => {
       if (!from) return;
       const degrees = 57 / (box.r / scale);
@@ -307,18 +309,18 @@ export function createGlobe(host, { frame, interactive = false, labels = false }
   return {
     /** Takes an answer of `/network`. */
     show({ self, nodes }) {
-      const first = own === null;
       own = clusters([self])[0] ?? null;
       points = clusters(nodes).filter((spot) => !own || spot.lat !== own.lat || spot.lon !== own.lon);
       arcs = own ? points.map((spot) => arc(own, spot)) : [];
       const start = own ?? points[0];
-      if (first && start) view = { lat: Math.max(-35, Math.min(35, start.lat * 0.6)), lon: start.lon };
+      if (!placed && start) view = { lat: Math.max(-35, Math.min(35, start.lat * 0.6)), lon: start.lon };
+      placed ||= Boolean(start);
       queue();
     },
     /** A ring that spreads from a place. */
     pulse(spot) { if (spot && spot.lat !== null) { pulses.push({ spot, start: performance.now() }); queue(); } },
     /** Turns the globe to a place and stops its own turning. */
-    turnTo(spot) { if (spot && spot.lat !== null) { spinning = false; target = { lat: Math.max(-60, Math.min(60, spot.lat)), lon: spot.lon }; queue(); } },
+    turnTo(spot) { if (spot && spot.lat !== null) { spinning = false; placed = true; target = { lat: Math.max(-60, Math.min(60, spot.lat)), lon: spot.lon }; queue(); } },
     /** For the tests in a browser. */
     get view() { return view; },
   };

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createMiner, createRate } from '../../apps/miner/engine.js';
+import { headerBytes, hex, sha256 } from '../../apps/shared/tx-codec.js';
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 40));
 const failure = (status) => Object.assign(new Error(`status ${status}`), { status });
@@ -120,4 +121,32 @@ test('the rate follows the last seconds', () => {
   assert.equal(rate(1000, 1000), 1000);
   for (let second = 2; second <= 20; second++) rate(1000 + (second - 1) * 5000, second * 1000);
   assert.equal(rate(1000 + 20 * 5000, 21000), 5000);
+});
+
+test('a find for the job before counts while it builds on the same block', async () => {
+  const world = setup();
+  world.miner.start('ab', 1);
+  await settle();
+  const [old] = world.workers[0].jobs;
+  await world.fire();
+  assert.equal(world.workers[0].jobs.length, 2, 'the job was refreshed');
+  world.workers[0].onmessage({ data: { type: 'found', id: old.id, nonce: 3 } });
+  await settle();
+  assert.deepEqual([world.posted.length, world.state.found.length], [1, 1]);
+});
+
+test('a won block whose answer got lost is not counted as lost', async () => {
+  const world = setup();
+  world.miner.start('ab', 1);
+  await settle();
+  world.answer = () => failure(0);
+  await world.find();
+  const own = hex(await sha256(headerBytes(world.posted[0].header)));
+  // The node took it and tells everyone before the block is posted again.
+  world.height = 1;
+  world.miner.onBlock({ hash: world.hash(1) });
+  await settle();
+  world.answer = () => Object.assign(failure(409), { body: { current_tip: own } });
+  await world.fire();
+  assert.deepEqual([world.state.lost, world.state.found.map((block) => block.hash)], [0, [own]]);
 });

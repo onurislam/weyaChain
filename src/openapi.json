@@ -383,10 +383,12 @@
                   "type": "object",
                   "required": [
                     "address",
+                    "tip_hash",
                     "balance",
                     "immature",
                     "nonce",
                     "next_nonce",
+                    "reserved",
                     "pending",
                     "history",
                     "next"
@@ -414,6 +416,15 @@
                       "type": "integer",
                       "minimum": 0,
                       "description": "For the next transfer, after the pending ones"
+                    },
+                    "tip_hash": {
+                      "$ref": "#/components/schemas/Hex32",
+                      "description": "The newest block; the balance is the one after it"
+                    },
+                    "reserved": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "What all pending transfers of this address will take from its balance, fees included; pending lists only the newest"
                     },
                     "pending": {
                       "type": "array",
@@ -537,7 +548,7 @@
                           "height": {
                             "type": "integer",
                             "minimum": 0,
-                            "description": "As the node last reported it"
+                            "description": "As the node last reported it, but at most one block above self: more cannot be checked"
                           },
                           "version": {
                             "oneOf": [

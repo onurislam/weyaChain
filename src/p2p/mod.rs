@@ -137,8 +137,11 @@ pub fn announce_block(block: &Block) {
         let net = Arc::clone(net);
         let block = block.clone();
         std::thread::spawn(move || {
-            *net.newest.lock().unwrap() = Some((block.header.hash(), net.own_place()));
-            net.broadcast(&Message::NewBlock { block }, None)
+            let hash = block.header.hash();
+            net.broadcast(&Message::NewBlock { block }, None);
+            // Only now: this may wait for a name server.
+            let place = net.own_place();
+            *net.newest.lock().unwrap() = Some((hash, place));
         });
     }
 }
@@ -319,7 +322,9 @@ impl Net {
                 let info = peer.info.lock().unwrap();
                 serde_json::json!({
                     "place": place,
-                    "height": info.height,
+                    // A claim. More than the next block cannot be checked, and one false number
+                    // would make every other node look far behind.
+                    "height": info.height.min(height.saturating_add(1)),
                     "version": (!info.version.is_empty()).then_some(&info.version),
                     "inbound": peer.inbound,
                     "connected_secs": peer.connected.elapsed().as_secs(),
@@ -1894,9 +1899,9 @@ mod tests {
         let conn = raw_peer(&a.net, &chain).expect("connection is accepted");
         wait_for("the peer", || a.net.peer_count() == 1);
         let ping = |height| Message::Ping { nonce: 1, height }.encode();
-        let height = || a.net.public_view(&[0; 32], 0)["nodes"][0]["height"].clone();
-        for expected in [41, 17] {
-            conn.send(&ping(expected)).unwrap();
+        let height = || a.net.public_view(&[0; 32], 50)["nodes"][0]["height"].clone();
+        for (claimed, expected) in [(41, 41), (17, 17), (u64::MAX, 51)] {
+            conn.send(&ping(claimed)).unwrap();
             wait_for("the height", || height() == expected);
         }
         let version = a.net.public_view(&[0; 32], 0)["nodes"][0]["version"].clone();

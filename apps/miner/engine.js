@@ -1,6 +1,6 @@
 // Decides what is mined: gets jobs, hands them to the workers, posts what they find. It knows
 // nothing about the page, so tests/web/miner.test.js can run it with stand-ins.
-import { hex, merkleRoot } from '../shared/tx-codec.js';
+import { headerBytes, hex, merkleRoot, sha256 } from '../shared/tx-codec.js';
 
 /** New transactions and the time enter the job at least this often. */
 const REFRESH = 30_000;
@@ -21,7 +21,11 @@ export function createMiner({ api, makeWorker, onChange, onFound = () => {}, lat
   let run = 0;
   let request = 0;
   let timer;
-  let posting = 0;
+  /** Jobs by id whose finds still count: all that build on the same block as the current one. */
+  const jobs = new Map();
+  /** The blocks that something found is being posted on top of. */
+  const posting = new Set();
+  const parentOf = (job) => hex(job.header.prev_hash);
   const change = (part) => { state = { ...state, ...part }; onChange(state); };
 
   function schedule(delay) { cancel(timer); const mine = run; timer = later(() => { if (mine === run) nextJob(); }, delay); }
@@ -35,6 +39,9 @@ export function createMiner({ api, makeWorker, onChange, onFound = () => {}, lat
       const root = await merkleRoot(answer.transactions);
       if (!current()) return;
       const job = { id: number, height: answer.header.index, header: { ...answer.header, merkle_root: [...root] }, transactions: answer.transactions };
+      // A worker may still finish a round on the job before, and a find there is as good.
+      for (const [id, old] of jobs) if (parentOf(old) !== parentOf(job)) jobs.delete(id);
+      jobs.set(job.id, job);
       change({ phase: 'mining', job, message: '' });
       for (const [index, worker] of workers.entries()) worker.postMessage({ type: 'job', id: job.id, header: job.header, start: index * SPAN + Math.floor(Math.random() * (SPAN / 2)) });
       schedule(REFRESH);
@@ -48,31 +55,43 @@ export function createMiner({ api, makeWorker, onChange, onFound = () => {}, lat
 
   async function post(job, nonce) {
     const mine = run;
-    posting = job.id;
+    const parent = parentOf(job);
+    posting.add(parent);
     const block = { header: { ...job.header, nonce }, transactions: job.transactions };
+    const won = (hash) => {
+      const entry = { height: job.height, hash, reward: job.transactions[0].amount, at: Date.now() };
+      change({ found: [entry, ...state.found] });
+      onFound(entry);
+    };
     for (let attempt = 1; ; attempt++) {
       try {
         const answer = await api.post('blocks', block);
         if (mine !== run) return;
-        const entry = { height: job.height, hash: answer.tip_hash, reward: job.transactions[0].amount, at: Date.now() };
-        change({ found: [entry, ...state.found] });
-        onFound(entry);
+        won(answer.tip_hash);
         break;
       } catch (error) {
         if (mine !== run) return;
-        // 400 and 409: another block took the place meanwhile.
+        // The place is taken: by this very block if an earlier answer got lost.
+        const taken = error.status === 409 && error.body?.current_tip;
+        const own = taken && hex(await sha256(headerBytes(block.header)));
+        if (mine !== run) return;
+        if (taken && taken === own) { won(own); break; }
         if (error.status === 400 || error.status === 409) { change({ lost: state.lost + 1 }); break; }
-        if (attempt === POST_ATTEMPTS || state.job?.height !== job.height) { change({ lost: state.lost + 1, message: error.message }); break; }
+        if (attempt === POST_ATTEMPTS) { change({ lost: state.lost + 1, message: error.message }); break; }
         await new Promise((resolve) => later(resolve, 500 * attempt));
       }
     }
-    if (mine === run) nextJob();
+    if (mine !== run) return;
+    posting.delete(parent);
+    for (const [id, old] of jobs) if (parentOf(old) === parent) jobs.delete(id);
+    nextJob();
   }
 
   function onMessage({ data }) {
     if (state.phase === 'stopped') return;
     if (data.type === 'progress') change({ hashes: state.hashes + data.hashes });
-    if (data.type === 'found' && state.job?.id === data.id && posting !== data.id) post(state.job, data.nonce);
+    const job = data.type === 'found' && jobs.get(data.id);
+    if (job && !posting.has(parentOf(job))) post(job, data.nonce);
     if (data.type === 'failed') { stop(); change({ message: data.message }); }
   }
 
@@ -90,6 +109,8 @@ export function createMiner({ api, makeWorker, onChange, onFound = () => {}, lat
   function stop() {
     run++;
     cancel(timer);
+    jobs.clear();
+    posting.clear();
     setThreads(0);
     change({ phase: 'stopped', job: null });
   }

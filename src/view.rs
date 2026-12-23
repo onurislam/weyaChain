@@ -60,15 +60,24 @@ impl View {
         self.positions().get(hash).map(|at| &self.pool[*at])
     }
 
-    /// How many pending transfers an address sent, and all that it sent or receives.
-    pub fn pending_of(&self, address: &Address) -> (u64, Vec<&Transaction>) {
+    /// How many pending transfers an address sent, what they take from its balance, and all that
+    /// it sent or receives.
+    pub fn pending_of(&self, address: &Address) -> (u64, u64, Vec<&Transaction>) {
         let touches = |tx: &&Transaction| {
             tx.as_transfer()
                 .is_some_and(|t| t.from == *address || t.to == *address)
         };
         let all: Vec<_> = self.pool.iter().filter(touches).collect();
-        let own = all.iter().filter(|tx| tx.sender() == Some(*address));
-        (own.count() as u64, all)
+        let own = all.iter().filter_map(|tx| tx.as_transfer());
+        let (count, reserved) =
+            own.filter(|t| t.from == *address)
+                .fold((0, 0_u64), |(count, sum), t| {
+                    (
+                        count + 1,
+                        sum.saturating_add(t.amount).saturating_add(t.fee),
+                    )
+                });
+        (count, reserved, all)
     }
 
     /// The transactions behind `after` (from the start without one), and the hash to continue

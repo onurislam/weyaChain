@@ -11,7 +11,7 @@ const main = $('#main');
 const { page, id } = route(location.pathname);
 document.body.classList.toggle('inner', page !== 'front');
 let onEvent = () => {};
-const { api } = await startShell('explorer', { onEvent: (event) => onEvent(event) });
+const { api, watch } = await startShell('explorer', { onEvent: (event) => onEvent(event) });
 
 $('#search').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -120,13 +120,13 @@ async function blockPage() {
   const query = classify(id);
   if (!query) return notice('No such block', 'A block has a height or a hash of 64 characters.');
   const path = `block?${query.kind}=${query.value}`;
-  const { value: block } = await load(() => api.get(`${path}&offset=0`), (error) => {
+  const { value } = await load(() => Promise.all([api.get(`${path}&offset=0`), api.get('status')]), (error) => {
     if (error.status === 410) notice('Block not kept', 'This node has deleted the transactions of old blocks to save space.');
     else notice('No such block', query.kind === 'height' ? `Block ${formatNumber(query.value)} does not exist yet, or not on this node.` : 'No block of the chain has this hash. It may have lost against a competing block.', el('a', { href: '/' }, 'See the newest blocks'));
   });
-  if (!block) return;
+  if (!value) return;
+  const [block, { coin }] = value;
   const { header } = block;
-  const { coin } = await api.get('status');
   document.title = `Block ${header.index} · WeyaChain Explorer`;
   const verdict = check('Checking this block');
   const list = table('Transactions of this block', [{ name: 'Transaction' }, { name: 'From' }, { name: 'To' }, { name: 'Amount', right: true }], []);
@@ -170,9 +170,9 @@ async function blockPage() {
 
 async function transactionPage() {
   if (classify(id)?.kind !== 'hash') return notice('No such transaction', 'A transaction has a hash of 64 characters.');
-  const { value: found } = await load(() => api.get(`transaction?hash=${id}`), () => notice('No such transaction', 'This node does not know it. It may still be on its way, or it was dropped or replaced.', el('a', { href: `/address/${id}` }, 'Look at it as an address instead')));
-  if (!found) return;
-  const status = await api.get('status');
+  const { value } = await load(() => Promise.all([api.get(`transaction?hash=${id}`), api.get('status')]), () => notice('No such transaction', 'This node does not know it. It may still be on its way, or it was dropped or replaced.', el('a', { href: `/address/${id}` }, 'Look at it as an address instead')));
+  if (!value) return;
+  const [found, status] = value;
   const tx = found.transaction;
   document.title = `${KINDS[tx?.type] ?? 'Transaction'} · WeyaChain Explorer`;
   const state = el('span', { role: 'status' });
@@ -183,7 +183,8 @@ async function transactionPage() {
   };
   update(found);
   const verdict = check('Checking this transaction');
-  main.replaceChildren(
+  // The page itself would write a missing part as "null".
+  main.replaceChildren(...[
     el('div', { class: 'title' }, el('h1', {}, KINDS[tx?.type] ?? 'Transaction'), state),
     tx ? el('p', { class: 'sum number' }, formatCoins(tx.amount, status.coin)) : null,
     verdict,
@@ -196,19 +197,20 @@ async function transactionPage() {
       ['Block', place],
       found.timestamp && ['Time', formatTime(found.timestamp)],
     ]),
-    tx?.type === 'transfer' ? el('details', {}, el('summary', {}, 'Keys and signatures'), el('pre', {}, `Ed25519 public key\n${tx.pubkey}\n\nEd25519 signature\n${tx.signature}\n\nML-DSA-44 public key (quantum-safe)\n${tx.mldsa_pubkey}\n\nML-DSA-44 signature\n${tx.mldsa_signature}`)) : null);
+    tx?.type === 'transfer' ? el('details', {}, el('summary', {}, 'Keys and signatures'), el('pre', {}, `Ed25519 public key\n${tx.pubkey}\n\nEd25519 signature\n${tx.signature}\n\nML-DSA-44 public key (quantum-safe)\n${tx.mldsa_pubkey}\n\nML-DSA-44 signature\n${tx.mldsa_signature}`)) : null,
+  ].filter(Boolean));
   if (tx) { const matches = hex(await txHash(tx)) === id.toLowerCase(); settle(verdict, matches, matches ? 'Your browser recomputed the hash from this content.' : 'The content does not belong to this hash.'); } else verdict.remove();
   if (found.status !== 'confirmed' || found.confirmations < status.confirmations_required) {
-    const stop = api.events((event) => { if (event.type !== 'transaction') return; update(event); if (event.confirmations >= status.confirmations_required) stop(); }, () => {}, id);
+    const stop = watch(id.toLowerCase(), (event) => { update(event); if (event.confirmations >= status.confirmations_required) stop(); });
   }
 }
 
 async function addressPage() {
   if (classify(id)?.kind !== 'hash') return notice('Not an address', 'An address has 64 characters (0-9, a-f).');
   const address = id.toLowerCase();
-  const { value: first } = await load(() => api.get(`address?address=${address}`), (error) => notice('Not an address', error.message));
-  if (!first) return;
-  const { coin } = await api.get('status');
+  const { value } = await load(() => Promise.all([api.get(`address?address=${address}`), api.get('status')]), (error) => notice('Not an address', error.message));
+  if (!value) return;
+  const [first, { coin }] = value;
   document.title = 'Address · WeyaChain Explorer';
   const signed = (tx) => { const out = tx.type === 'transfer' && tx.from === address; return `${out ? '−' : '+'}${formatCoins(tx.amount, coin)}`; };
   const other = (tx) => (tx.type !== 'transfer' ? party(tx, 'from') : tx.from === address ? (tx.to === address ? 'itself' : el('span', {}, 'to ', party(tx, 'to'))) : el('span', {}, 'from ', party(tx, 'from')));
@@ -218,9 +220,10 @@ async function addressPage() {
   const details = el('div');
   const message = el('p', { class: 'empty', role: 'status' });
   let next = null;
+  let reading = false;
   const more = el('button', { type: 'button', class: 'button', onclick: async () => {
     more.disabled = true;
-    try { const answer = await api.get(`address?address=${address}&before=${next}`); history.add(answer.history.map(rowOf)); next = answer.next; more.hidden = !next; } catch (error) { setText(message, error.message); message.hidden = false; }
+    try { const answer = await api.get(`address?address=${address}&before=${next}`); reading = true; history.add(answer.history.map(rowOf)); next = answer.next; more.hidden = !next; } catch (error) { setText(message, error.message); message.hidden = false; }
     more.disabled = false;
   } }, 'Older transactions');
   const draw = (answer) => {
@@ -243,10 +246,11 @@ async function addressPage() {
   let latest = JSON.stringify(first, (key, value) => (typeof value === 'bigint' ? String(value) : value));
   // Not while someone reads older pages: the list would jump back.
   onEvent = atMostEvery(1500, async () => {
+    if (reading) return;
     try {
       const answer = await api.get(`address?address=${address}`);
       const text = JSON.stringify(answer, (key, value) => (typeof value === 'bigint' ? String(value) : value));
-      if (text !== latest && history.node.querySelectorAll('tbody tr').length <= 100) { latest = text; draw(answer); }
+      if (text !== latest && !reading) { latest = text; draw(answer); }
     } catch { /* the header shows the connection */ }
   });
 }

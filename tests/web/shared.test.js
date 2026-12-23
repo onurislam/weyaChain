@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { parse, stringify } from '../../apps/shared/json.js';
 import { formatAge, formatAmount, formatDuration, formatRate, parseAmount, shortHash } from '../../apps/shared/format.js';
 import { headerBytes, meetsTarget, sha256 } from '../../apps/shared/tx-codec.js';
-import { atMostEvery } from '../../apps/shared/shell.js';
+import { atMostEvery, createLive } from '../../apps/shared/shell.js';
 import { loadSearch } from '../../apps/miner/search.js';
 
 test('numbers above 2^53 survive the way in and out', () => {
@@ -69,4 +69,32 @@ test('only the wallet has code that touches a secret', () => {
       for (const word of ['weya_account', 'weya_sign_transfer', 'signTransfer', 'weya-core', 'wallet-backup', 'mnemonic', 'privateKey']) assert.ok(!text.includes(word), `apps/${app}/${name} contains ${word}`);
     }
   }
+});
+
+test('a tab has one event stream, and none while it is hidden', () => {
+  const setup = (whileHidden) => {
+    const page = Object.assign(new EventTarget(), { hidden: false });
+    const open = [];
+    const heard = [];
+    const api = { events: (onEvent, onState, tx) => { const stream = { onEvent, tx }; open.push(stream); return () => open.splice(open.indexOf(stream), 1); } };
+    const live = createLive(api, { onEvent: (event) => heard.push(event.type), onState() {}, whileHidden, page });
+    return { open, heard, live, turn(hidden) { page.hidden = hidden; page.dispatchEvent(new Event('visibilitychange')); } };
+  };
+  const { open, heard, live, turn } = setup(false);
+  const seen = [];
+  const stop = live.watch('ab', (event) => seen.push(event.type));
+  assert.deepEqual(open.map((stream) => stream.tx), ['ab'], 'the watch replaces the stream');
+  open[0].onEvent({ type: 'block' });
+  open[0].onEvent({ type: 'transaction' });
+  assert.deepEqual([heard, seen], [['block'], ['transaction']]);
+  turn(true);
+  assert.equal(open.length, 0);
+  turn(false);
+  assert.deepEqual(open.map((stream) => stream.tx), ['ab']);
+  stop();
+  open[0].onEvent({ type: 'transaction' });
+  assert.equal(seen.length, 1);
+  const miner = setup(true);
+  miner.turn(true);
+  assert.equal(miner.open.length, 1, 'mining goes on in a hidden tab');
 });

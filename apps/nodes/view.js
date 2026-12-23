@@ -4,7 +4,9 @@ import { formatDuration, formatNumber } from '../shared/format.js';
 export const placeName = (place) => (place ? [place.city, place.country ?? place.code].filter(Boolean).join(', ') : 'Unknown place');
 
 /** The rows of the list: this node first, then the others in the order of their connection. */
-export function rows({ self, nodes }) {
+export function rows(view) {
+  // Heights are what the nodes claim; one too large for a number must not stop the page.
+  const [self, ...nodes] = [view.self, ...view.nodes].map((node) => ({ ...node, height: Number(node.height) }));
   const best = Math.max(self.height, ...nodes.map((node) => node.height));
   const progress = ({ height }) => (height >= best ? { late: false, text: 'up to date' } : { late: true, text: `${formatNumber(best - height)} ${best - height === 1 ? 'block' : 'blocks'} behind` });
   const row = (node, own) => ({

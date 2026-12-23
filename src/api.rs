@@ -209,7 +209,9 @@ pub fn address(state: &Mutex<NodeState>, path: &Path, query: &str) -> Answer {
     }
     let mut guard = state.lock().unwrap();
     let nonce = guard.chain.nonce(&address);
+    let tip = guard.chain.tip_entry().map_or([0; 32], |entry| entry.hash);
     let mut answer = json!({
+        "tip_hash": hex::encode(tip),
         "address": hex::encode(address),
         "balance": guard.chain.balance(&address),
         "immature": guard.chain.immature_balance(&address),
@@ -234,8 +236,9 @@ pub fn address(state: &Mutex<NodeState>, path: &Path, query: &str) -> Answer {
     }
     let view = View::of(&mut guard);
     drop(guard);
-    let (own, touching) = view.pending_of(&address);
+    let (own, reserved, touching) = view.pending_of(&address);
     answer["next_nonce"] = json!(nonce + own);
+    answer["reserved"] = json!(reserved);
     let newest = touching.iter().rev().take(PENDING_PER_ADDRESS);
     answer["pending"] = newest.map(|tx| summary_json(&Summary::of(tx))).collect();
     (200, answer)
@@ -480,6 +483,9 @@ mod tests {
             (&page["nonce"], &page["next_nonce"]),
             (&json!(60), &json!(62))
         );
+        assert_eq!(page["reserved"], 10, "two times amount and fee");
+        let tip = hex::encode(chain.tip_entry().unwrap().hash);
+        assert_eq!(page["tip_hash"], tip);
         assert_eq!(page["pending"][0]["nonce"], 61, "newest first");
         assert_eq!(page["history"].as_array().unwrap().len(), 50);
         assert_eq!(page["history"][0]["height"], 60);
@@ -496,7 +502,10 @@ mod tests {
         // the receiver sees the pending transfers too, without them counting for its nonce
         let (_, other) = get(&format!("address={}", "09".repeat(32)));
         assert_eq!(other["pending"].as_array().unwrap().len(), 2);
-        assert_eq!(other["next_nonce"], 0);
+        assert_eq!(
+            (&other["next_nonce"], &other["reserved"]),
+            (&json!(0), &json!(0))
+        );
         let (_, unknown) = get(&format!("address={}", "ee".repeat(32)));
         assert_eq!(
             (&unknown["balance"], &unknown["history"]),

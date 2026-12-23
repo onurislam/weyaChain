@@ -32,3 +32,9 @@ test('missing names do not leave gaps', () => {
   assert.equal(minersText([]), 'Nobody mines in a browser right now.');
   assert.equal(minersText([{ code: 'TR', country: 'Türkiye', count: 3 }, { code: null, country: null, count: 1 }]), '4 mining in a browser: Türkiye 3, unknown 1.');
 });
+
+test('a false height of any size does not stop the page', () => {
+  const list = rows({ self: view.self, nodes: [{ ...view.nodes[0], height: 18446744073709551615n }] });
+  assert.equal(list.length, 2);
+  assert.equal(list[1].progress.text, 'up to date');
+});

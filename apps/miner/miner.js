@@ -10,7 +10,7 @@ const globe = createGlobe($('#globe'), {
   frame: (width, height) => (width >= 832 ? { x: width * 0.66, y: height * 0.52, r: Math.min(width * 0.3, height * 0.43) } : { x: width / 2, y: height * 0.3, r: Math.min(width * 0.4, height * 0.165) }),
 });
 
-const { api, config } = await startShell('miner', { onEvent: (event) => { if (event.type === 'transaction') return; miner.onBlock(event); onNetworkBlock(); } });
+const { api, config } = await startShell('miner', { whileHidden: true, onEvent: (event) => { miner.onBlock(event); onNetworkBlock(); } });
 const threads = $('#threads');
 const address = $('#address');
 const cores = navigator.hardwareConcurrency || 2;
