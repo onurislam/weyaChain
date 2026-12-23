@@ -215,6 +215,45 @@ impl ChainParams {
         })
     }
 
+    /// The height whose timestamp decides, with the parent's, the target of block `index`.
+    /// `None` if the block keeps its parent's target.
+    pub fn retarget_anchor(&self, index: u64) -> Option<u64> {
+        if self.retarget_interval == 0 || !index.is_multiple_of(self.retarget_interval) {
+            return None;
+        }
+        // The genesis timestamp is a placeholder (0), so the first window starts at block 1.
+        let anchor = index.checked_sub(self.retarget_interval)?.max(1);
+        (index.checked_sub(1)? > anchor).then_some(anchor)
+    }
+
+    /// The target of the block after `parent`, given the timestamp of its
+    /// [`retarget_anchor`](Self::retarget_anchor). The span is clamped to a factor of 4 per step,
+    /// and the result is never easier than the genesis target.
+    pub fn target_after(
+        &self,
+        parent: &BlockHeader,
+        anchor_timestamp: Option<u64>,
+        genesis: Target,
+    ) -> Result<Target, ChainError> {
+        let index = parent
+            .index
+            .checked_add(1)
+            .ok_or(ChainError::ArithmeticOverflow)?;
+        let (Some(anchor), Some(started)) = (self.retarget_anchor(index), anchor_timestamp) else {
+            return Ok(parent.target);
+        };
+        let expected = (parent.index - anchor)
+            .checked_mul(self.target_block_time)
+            .ok_or(ChainError::ArithmeticOverflow)?
+            .max(1);
+        let actual = parent
+            .timestamp
+            .saturating_sub(started)
+            .clamp((expected / 4).max(1), expected.saturating_mul(4));
+        let scaled = parent.target.to_biguint() * actual / expected;
+        Ok(Target::from_biguint(&scaled).capped_at(genesis))
+    }
+
     fn validate(&self) -> Result<(), ChainError> {
         if self.max_block_transactions == 0 || !BLOCK_BYTES_RANGE.contains(&self.max_block_bytes) {
             return Err(ChainError::InvalidBlockLimit);
@@ -558,37 +597,16 @@ impl Chain {
     }
 
     /// Target the next block must carry. With a non-zero `retarget_interval` the target is
-    /// rescaled every interval by (actual / expected) timespan, clamped to a factor of 4 per
-    /// step and never easier than the genesis target.
+    /// rescaled every interval by (actual / expected) timespan.
     pub fn next_target(&self) -> Result<Target, ChainError> {
         let tip = self.tip_entry()?;
-        let interval = self.params.retarget_interval;
-        let next_index = tip
-            .header
-            .index
-            .checked_add(1)
-            .ok_or(ChainError::ArithmeticOverflow)?;
-        if interval == 0 || next_index % interval != 0 {
-            return Ok(tip.header.target);
-        }
-        // The genesis timestamp is a placeholder (0), so the first window starts at block 1.
-        let anchor = (next_index - interval).max(1);
-        let gaps = tip.header.index.saturating_sub(anchor);
-        let Some(first) = self.header(anchor).filter(|_| gaps > 0) else {
-            return Ok(tip.header.target);
-        };
-        let expected = gaps
-            .checked_mul(self.params.target_block_time)
-            .ok_or(ChainError::ArithmeticOverflow)?
-            .max(1);
-        let actual = tip
-            .header
-            .timestamp
-            .saturating_sub(first.timestamp)
-            .clamp((expected / 4).max(1), expected.saturating_mul(4));
-        let scaled = tip.header.target.to_biguint() * actual / expected;
-        let max = self.header(0).ok_or(ChainError::EmptyChain)?.target;
-        Ok(Target::from_biguint(&scaled).capped_at(max))
+        let anchor = self
+            .params
+            .retarget_anchor(tip.header.index.saturating_add(1));
+        let started = anchor.and_then(|height| self.header(height));
+        let genesis = self.header(0).ok_or(ChainError::EmptyChain)?.target;
+        self.params
+            .target_after(&tip.header, started.map(|header| header.timestamp), genesis)
     }
 
     /// Compare chains by cumulative work, then prefer the lexicographically smaller tip hash.

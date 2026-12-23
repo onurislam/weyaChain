@@ -3,12 +3,17 @@
 //!
 //! Replaces the prototype's full-snapshot TCP/JSON sync (wire v1). See `docs/PROTOCOL.md`.
 
+mod addrbook;
+mod bans;
 pub mod message;
+mod survey;
 pub mod transport;
 
 use crate::NodeState;
 use crate::places::{Place, Places};
 use crate::pool::{self, AdmitError, POOL_LIMITS};
+use addrbook::AddrBook;
+use bans::Bans;
 use message::*;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -33,7 +38,12 @@ const MAX_SYNC_HEADERS: usize = 100_000;
 /// A long download is installed and saved every this many blocks, so that it neither piles up
 /// in memory nor starts over after a crash.
 const SYNC_STAGE_BLOCKS: usize = 256;
-const MAX_ADDRBOOK: usize = 1000;
+/// Addresses one connection may add to the address book.
+const MAX_ADDRESSES_PER_PEER: usize = 100;
+/// The built-in names are asked when fewer known addresses than this work.
+const ENOUGH_ADDRESSES: usize = 3;
+const DNS_INTERVAL: Duration = Duration::from_secs(300);
+const MAX_ADDRESSES_PER_NAME: usize = 100;
 /// Messages per second a peer may sustain, and the burst it may send.
 const RATE_PER_SECOND: f64 = 100.0;
 const RATE_BURST: f64 = 200.0;
@@ -54,13 +64,15 @@ pub struct NetConfig {
     pub advertise: Option<String>,
     /// `host:port` entries (DNS names allowed) dialed at startup and when peers are missing.
     pub seeds: Vec<String>,
+    /// `host:port` names, each leading to any number of nodes.
+    pub dns_seeds: Vec<String>,
     pub max_inbound: usize,
     pub max_outbound: usize,
     /// Inbound connections allowed from one /24 (IPv4) or /48 (IPv6) network.
     pub max_per_subnet: usize,
-    pub ban_secs: u64,
     pub dial_interval: Duration,
     pub addrbook_path: Option<PathBuf>,
+    pub bans_path: Option<PathBuf>,
     /// MMDB file with the places of IP addresses.
     pub places: Option<PathBuf>,
 }
@@ -71,12 +83,13 @@ impl NetConfig {
             listen,
             advertise: None,
             seeds: Vec::new(),
+            dns_seeds: Vec::new(),
             max_inbound: 32,
             max_outbound: 8,
             max_per_subnet: 4,
-            ban_secs: 600,
             dial_interval: Duration::from_secs(5),
             addrbook_path: None,
+            bans_path: None,
             places: None,
         }
     }
@@ -114,8 +127,8 @@ pub struct Net {
     inbound_slots: Mutex<Vec<IpAddr>>,
     dialing: Mutex<HashSet<String>>,
     failures: Mutex<HashMap<String, (u32, Instant)>>,
-    bans: Mutex<HashMap<IpAddr, Instant>>,
-    addrbook: Mutex<Vec<String>>,
+    bans: Mutex<Bans>,
+    addrbook: Mutex<AddrBook>,
     shutdown: AtomicBool,
     places: Places,
     /// Where this node is, and when that was looked up.
@@ -157,7 +170,7 @@ pub fn announce_tx(tx: &Transaction) {
 pub fn peer_summaries() -> serde_json::Value {
     match NET.get() {
         Some(net) => net.summaries(),
-        None => serde_json::json!({"node_id": null, "peers": []}),
+        None => serde_json::json!({"node_id": null, "peers": [], "bans": []}),
     }
 }
 
@@ -193,8 +206,37 @@ pub fn peer_counts() -> (usize, usize) {
     (inbound, peers.len() - inbound)
 }
 
+fn unix_now() -> u64 {
+    weyachain::block::current_timestamp().unwrap_or(0)
+}
+
+fn load_json<T: serde::de::DeserializeOwned>(path: Option<&Path>) -> Option<T> {
+    let bytes = std::fs::read(path?).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            eprintln!("p2p: ignoring {}: {error}", path?.display());
+            None
+        }
+    }
+}
+
+/// Replaces the file as a whole, so that a crash never leaves half of it.
+fn save_json(path: Option<&Path>, value: &impl serde::Serialize) {
+    let Some(path) = path else { return };
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(".tmp");
+    let saved = serde_json::to_vec(value)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| std::fs::write(&temp, bytes))
+        .and_then(|()| std::fs::rename(&temp, path));
+    if let Err(error) = saved {
+        eprintln!("p2p: failed to save {}: {error}", path.display());
+    }
+}
+
 fn subnet_of(ip: IpAddr) -> Vec<u8> {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => v4.octets()[..3].to_vec(),
         IpAddr::V6(v6) => v6.octets()[..6].to_vec(),
     }
@@ -233,18 +275,8 @@ impl Net {
     ) -> std::io::Result<Arc<Net>> {
         let listener = TcpListener::bind(cfg.listen)?;
         let local_addr = listener.local_addr()?;
-        let addrbook = cfg
-            .addrbook_path
-            .as_ref()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
-            .map(|list| {
-                list.into_iter()
-                    .filter(|a| valid_addr_text(a))
-                    .take(MAX_ADDRBOOK)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let addrbook = AddrBook::load(cfg.addrbook_path.clone());
+        let bans = Bans::load(cfg.bans_path.clone(), unix_now());
         let places = Places::new(cfg.places.clone());
         let net = Arc::new(Net {
             id: identity.public(),
@@ -257,7 +289,7 @@ impl Net {
             inbound_slots: Mutex::new(Vec::new()),
             dialing: Mutex::new(HashSet::new()),
             failures: Mutex::new(HashMap::new()),
-            bans: Mutex::new(HashMap::new()),
+            bans: Mutex::new(bans),
             addrbook: Mutex::new(addrbook),
             shutdown: AtomicBool::new(false),
             places,
@@ -283,6 +315,7 @@ impl Net {
         for peer in self.peers.lock().unwrap().values() {
             peer.conn.shutdown();
         }
+        self.addrbook.lock().unwrap().save();
     }
 
     #[allow(dead_code)]
@@ -309,7 +342,8 @@ impl Net {
                 })
             })
             .collect();
-        serde_json::json!({"node_id": hex::encode(self.id), "peers": peers})
+        let bans = self.bans.lock().unwrap().list(unix_now());
+        serde_json::json!({"node_id": hex::encode(self.id), "peers": peers, "bans": bans})
     }
 
     pub fn public_view(&self, tip: &Hash, height: u64) -> serde_json::Value {
@@ -364,22 +398,7 @@ impl Net {
     // ---- connection admission --------------------------------------------------------------
 
     fn is_banned(&self, ip: IpAddr) -> bool {
-        let mut bans = self.bans.lock().unwrap();
-        match bans.get(&ip) {
-            Some(until) if *until > Instant::now() => true,
-            Some(_) => {
-                bans.remove(&ip);
-                false
-            }
-            None => false,
-        }
-    }
-
-    fn ban(&self, ip: IpAddr) {
-        self.bans
-            .lock()
-            .unwrap()
-            .insert(ip, Instant::now() + Duration::from_secs(self.cfg.ban_secs));
+        self.bans.lock().unwrap().is_banned(ip, unix_now())
     }
 
     fn admit_inbound(&self, ip: IpAddr) -> bool {
@@ -444,16 +463,23 @@ impl Net {
     }
 
     fn add_addr(&self, addr: &str) {
-        if !valid_addr_text(addr) || self.is_own_addr(addr) {
+        if !self.is_own_addr(addr) {
+            self.addrbook.lock().unwrap().add(addr, unix_now());
+        }
+    }
+
+    /// Adds every address behind the built-in names, if the known ones do not suffice.
+    fn ask_dns(&self) {
+        if self.addrbook.lock().unwrap().working() >= ENOUGH_ADDRESSES {
             return;
         }
-        let mut book = self.addrbook.lock().unwrap();
-        if book.iter().any(|known| known == addr) || book.len() >= MAX_ADDRBOOK {
-            return;
-        }
-        book.push(addr.to_owned());
-        if let Some(path) = &self.cfg.addrbook_path {
-            std::fs::write(path, serde_json::to_vec(&*book).unwrap_or_default()).ok();
+        for name in &self.cfg.dns_seeds {
+            match name.to_socket_addrs() {
+                Ok(found) => found
+                    .take(MAX_ADDRESSES_PER_NAME)
+                    .for_each(|addr| self.add_addr(&addr.to_string())),
+                Err(error) => eprintln!("p2p: cannot resolve {name}: {error}"),
+            }
         }
     }
 
@@ -468,7 +494,7 @@ impl Net {
         let dialing = self.dialing.lock().unwrap().clone();
         let failures = self.failures.lock().unwrap();
         let mut all: Vec<String> = self.cfg.seeds.clone();
-        all.extend(self.addrbook.lock().unwrap().iter().cloned());
+        all.extend(self.addrbook.lock().unwrap().sample(usize::MAX));
         let mut seen = HashSet::new();
         all.into_iter()
             .filter(|addr| seen.insert(addr.clone()))
@@ -484,10 +510,16 @@ impl Net {
     }
 
     fn dial_loop(self: Arc<Self>) {
+        let mut dns_asked: Option<Instant> = None;
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
                 break;
             }
+            if dns_asked.is_none_or(|at| at.elapsed() >= DNS_INTERVAL) {
+                dns_asked = Some(Instant::now());
+                self.ask_dns();
+            }
+            self.addrbook.lock().unwrap().save();
             let wanted = self.cfg.max_outbound.saturating_sub(self.outbound_count());
             for addr in self.dial_candidates().into_iter().take(wanted) {
                 self.dial(addr);
@@ -518,9 +550,7 @@ impl Net {
                 }
                 None => {
                     net.dialing.lock().unwrap().remove(&addr);
-                    let mut failures = net.failures.lock().unwrap();
-                    let entry = failures.entry(addr).or_insert((0, Instant::now()));
-                    *entry = (entry.0 + 1, Instant::now());
+                    net.note_dial_failure(&Some(addr));
                 }
             }
         });
@@ -577,7 +607,8 @@ impl Net {
         };
         if conn.remote == self.id {
             if let Some(addr) = &dial_addr {
-                self.addrbook.lock().unwrap().retain(|known| known != addr);
+                self.addrbook.lock().unwrap().remove(addr);
+                self.delay_dial(addr);
             }
             conn.shutdown();
             return;
@@ -617,7 +648,14 @@ impl Net {
             score: AtomicI32::new(0),
             connected: Instant::now(),
         });
+        if let Some(addr) = &dial_addr {
+            self.addrbook.lock().unwrap().worked(addr, unix_now());
+        }
         if !self.register(&peer) {
+            // Another address of a connected node: no failure, but no use trying again soon.
+            if let Some(addr) = &dial_addr {
+                self.delay_dial(addr);
+            }
             conn.shutdown();
             return;
         }
@@ -626,9 +664,6 @@ impl Net {
             .unwrap()
             .remove(dial_addr.as_deref().unwrap_or(""));
         if let Some(addr) = &their_hello.listen_addr {
-            self.add_addr(addr);
-        }
-        if let Some(addr) = &dial_addr {
             self.add_addr(addr);
         }
         {
@@ -676,6 +711,7 @@ impl Net {
             window_start: Instant::now(),
             window_bytes: 0,
             last_request: Instant::now(),
+            learned: 0,
         };
         if self.addrbook.lock().unwrap().len() < 20 {
             session.send(&Message::GetPeers);
@@ -688,10 +724,20 @@ impl Net {
 
     fn note_dial_failure(&self, dial_addr: &Option<String>) {
         if let Some(addr) = dial_addr {
-            let mut failures = self.failures.lock().unwrap();
-            let entry = failures.entry(addr.clone()).or_insert((0, Instant::now()));
-            *entry = (entry.0 + 1, Instant::now());
+            self.delay_dial(addr);
+            self.addrbook.lock().unwrap().failed(addr, unix_now());
         }
+    }
+
+    /// Lets every attempt to dial `addr` wait longer than the one before.
+    fn delay_dial(&self, addr: &str) {
+        let mut failures = self.failures.lock().unwrap();
+        // Longer than the longest wait: whoever is still wanted starts over.
+        failures.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(3_600));
+        let entry = failures
+            .entry(addr.to_owned())
+            .or_insert((0, Instant::now()));
+        *entry = (entry.0 + 1, Instant::now());
     }
 
     /// Adds the peer unless it is a duplicate. Of two connections between the same pair of
@@ -757,7 +803,8 @@ impl Net {
             &hex::encode(peer.id)[..8]
         );
         if score <= BAN_SCORE {
-            self.ban(peer.addr.ip());
+            let secs = self.bans.lock().unwrap().ban(peer.addr.ip(), unix_now());
+            eprintln!("p2p: {} is banned for {secs} s", peer.addr.ip());
             peer.conn.shutdown();
             return true;
         }
@@ -882,6 +929,8 @@ struct Session {
     window_start: Instant,
     window_bytes: usize,
     last_request: Instant,
+    /// Addresses taken from this peer.
+    learned: usize,
 }
 
 fn header_links(prev: &BlockHeader, next: &BlockHeader) -> bool {
@@ -973,15 +1022,12 @@ impl Session {
             Message::NewBlock { block } => self.on_new_block(block),
             Message::NewTx { tx } => self.on_new_tx(tx),
             Message::GetPeers => {
-                let addrs: Vec<String> = self
+                let addrs = self
                     .net
                     .addrbook
                     .lock()
                     .unwrap()
-                    .iter()
-                    .take(MAX_PEERS_PER_MESSAGE)
-                    .cloned()
-                    .collect();
+                    .sample(MAX_PEERS_PER_MESSAGE);
                 self.send(&Message::Peers { addrs });
                 Ok(())
             }
@@ -989,8 +1035,10 @@ impl Session {
                 if addrs.len() > MAX_PEERS_PER_MESSAGE {
                     return Err(fault(20, "too many peer addresses"));
                 }
-                for addr in addrs {
-                    self.net.add_addr(&addr);
+                let room = MAX_ADDRESSES_PER_PEER - self.learned;
+                for addr in addrs.iter().take(room) {
+                    self.net.add_addr(addr);
+                    self.learned += 1;
                 }
                 Ok(())
             }
@@ -1366,6 +1414,13 @@ mod tests {
     use super::*;
     use weyachain::Keypair;
     use weyachain::chain::{ChainParams, CoinMetadata, genesis_block};
+
+    /// A path in a directory of its own, without a file.
+    pub(super) fn temp_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bc-p2p-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
 
     const PARAMS: ChainParams = ChainParams {
         block_reward: 50,
@@ -1813,6 +1868,57 @@ mod tests {
         assert_eq!(a.height(), 0);
         // the address is banned now: a fresh connection never gets through the hello exchange
         assert!(raw_peer(&a.net, &chain).is_none());
+        a.net.stop();
+    }
+
+    #[test]
+    fn a_ban_survives_a_restart() {
+        let chain = base_chain("net-keepban", &Keypair::from_seed([7; 32]));
+        let path = temp_file("bans.json");
+        let mut bans = Bans::load(Some(path.clone()), unix_now());
+        bans.ban("127.0.0.1".parse().unwrap(), unix_now());
+        let a = node(chain.clone(), &[], |cfg| cfg.bans_path = Some(path));
+        assert!(raw_peer(&a.net, &chain).is_none());
+        assert_eq!(a.net.summaries()["bans"][0]["address"], "127.0.0.1");
+        a.net.stop();
+    }
+
+    #[test]
+    fn a_node_finds_peers_through_a_dns_name_and_remembers_them() {
+        let chain = base_chain("net-dns", &Keypair::from_seed([7; 32]));
+        let a = node(chain.clone(), &[], |_| {});
+        let name = format!("localhost:{}", a.net.local_addr.port());
+        let path = temp_file("peers.json");
+        let b = node(chain.clone(), &[], |cfg| {
+            cfg.dns_seeds = vec!["no.such.name.invalid:1".into(), name];
+            cfg.addrbook_path = Some(path.clone());
+        });
+        wait_for("the connection", || b.net.peer_count() == 1);
+        b.net.stop();
+        let c = node(chain, &[], |cfg| cfg.addrbook_path = Some(path));
+        wait_for("the remembered peer", || c.net.peer_count() == 1);
+        a.net.stop();
+        c.net.stop();
+    }
+
+    #[test]
+    fn one_connection_adds_a_limited_number_of_addresses() {
+        let chain = base_chain("net-addr", &Keypair::from_seed([7; 32]));
+        let a = node(chain.clone(), &[], |cfg| cfg.max_outbound = 0);
+        let conn = raw_peer(&a.net, &chain).unwrap();
+        for part in 0..4 {
+            let addrs = (0..50).map(|n| format!("host{part}-{n}:1")).collect();
+            conn.send(&Message::Peers { addrs }.encode()).unwrap();
+        }
+        let ping = Message::Ping {
+            nonce: 1,
+            height: 9,
+        };
+        conn.send(&ping.encode()).unwrap();
+        wait_for("the messages", || {
+            a.net.summaries()["peers"][0]["height"] == 9
+        });
+        assert_eq!(a.net.addrbook.lock().unwrap().len(), MAX_ADDRESSES_PER_PEER);
         a.net.stop();
     }
 

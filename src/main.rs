@@ -214,7 +214,9 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     net_config.max_inbound = cfg.max_inbound.unwrap_or(net_config.max_inbound);
     net_config.max_outbound = cfg.max_outbound.unwrap_or(net_config.max_outbound);
     net_config.max_per_subnet = cfg.max_per_subnet.unwrap_or(net_config.max_per_subnet);
-    net_config.addrbook_path = Some(peers_path(&path));
+    net_config.dns_seeds = cfg.dns_seeds.clone();
+    net_config.addrbook_path = Some(beside(&path, ".peers.json"));
+    net_config.bans_path = Some(beside(&path, ".bans.json"));
     net_config.places = cfg.places_db.clone();
     let net = p2p::Net::start(net_config, identity, Arc::clone(&state), path.clone())?;
     println!(
@@ -245,9 +247,10 @@ fn node_key_path(chain_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn peers_path(chain_path: &Path) -> PathBuf {
+/// The file next to the chain with `suffix` added to its name.
+fn beside(chain_path: &Path, suffix: &str) -> PathBuf {
     let mut name = chain_path.as_os_str().to_owned();
-    name.push(".peers.json");
+    name.push(suffix);
     PathBuf::from(name)
 }
 

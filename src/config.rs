@@ -69,6 +69,14 @@ impl Network {
         }
     }
 
+    /// Names that lead to nodes of the network, as `host:port`. The public networks get theirs
+    /// with their domain; until then `DNS_SEEDS` or `PEER_SEEDS` is needed.
+    fn dns_seeds(&self) -> &'static [&'static str] {
+        match self {
+            Network::Devnet | Network::Testnet | Network::Mainnet => &[],
+        }
+    }
+
     fn mine_endpoint_default(&self) -> bool {
         matches!(self, Network::Devnet)
     }
@@ -115,6 +123,8 @@ pub struct FileP2p {
     pub bind: Option<String>,
     pub advertise: Option<String>,
     pub seeds: Option<Vec<String>>,
+    /// Replaces the built-in names; an empty list turns them off.
+    pub dns_seeds: Option<Vec<String>>,
     pub max_inbound: Option<usize>,
     pub max_outbound: Option<usize>,
     pub max_per_subnet: Option<usize>,
@@ -153,6 +163,7 @@ pub struct NodeConfig {
     pub p2p_bind: SocketAddr,
     pub p2p_advertise: Option<String>,
     pub seeds: Vec<String>,
+    pub dns_seeds: Vec<String>,
     pub max_inbound: Option<usize>,
     pub max_outbound: Option<usize>,
     pub max_per_subnet: Option<usize>,
@@ -260,6 +271,14 @@ pub fn resolve(
     } else {
         env_seeds
     });
+    // Unlike elsewhere, an empty value counts: it turns the built-in names off.
+    let dns_seeds = match env("DNS_SEEDS") {
+        Some(names) => list(&names),
+        None => file.p2p.dns_seeds.clone().unwrap_or_else(|| {
+            let built_in = network.dns_seeds().iter();
+            built_in.map(|name| name.to_string()).collect()
+        }),
+    };
     let number = |name: &str, from_file: Option<usize>| -> R<Option<usize>> {
         match env(name).filter(|v| !v.is_empty()) {
             Some(v) => Ok(Some(
@@ -326,6 +345,7 @@ pub fn resolve(
         p2p_bind,
         p2p_advertise: pick(None, &["PEER_ADVERTISE"], file.p2p.advertise.clone()),
         seeds,
+        dns_seeds,
         max_inbound: number("PEER_MAX_INBOUND", file.p2p.max_inbound)?,
         max_outbound: number("PEER_MAX_OUTBOUND", file.p2p.max_outbound)?,
         max_per_subnet: number("PEER_MAX_PER_SUBNET", file.p2p.max_per_subnet)?,
@@ -566,6 +586,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.seeds, vec!["s:1"]);
+        let named = || Some(file(r#"{"p2p":{"dns_seeds":["f:1"]}}"#));
+        let names = |env| resolve(named(), &env_of(env), &[]).unwrap().dns_seeds;
+        assert_eq!(names(&[]), ["f:1"]);
+        assert_eq!(names(&[("DNS_SEEDS", "a:1, b:2")]), ["a:1", "b:2"]);
+        assert!(names(&[("DNS_SEEDS", "")]).is_empty());
         let c = resolve(
             None,
             &env_of(&[("PRUNING", "pruned"), ("KEEP_BLOCKS", "5000")]),
