@@ -1,6 +1,6 @@
 # Package C: joining and staying in the network
 
-Status: proposed. Date: 2026-12-23.
+Status: accepted. Date: 2026-12-23.
 
 ## Why
 
@@ -20,6 +20,7 @@ These points come from reading, not from a run. The first test of the work repro
 3. A node finds peers from DNS names built into the program, and its address book stays useful.
 4. Bans survive a restart and grow for repeat offenders.
 5. Operators and visitors see that a node is catching up, and how far it is.
+6. A container that is taken over or runs wild can do little harm to its server.
 
 ## Non-goals
 
@@ -52,7 +53,7 @@ For the length limit:
 One sync per node replaces the one per connection. Connections pass headers and blocks to it.
 
 - **Survey.** The node asks up to three peers that claim more work than it has for their headers. It checks links, timestamps (also the 120 s limit into the future), proof of work, checkpoints and the difficulty rule, which today is only checked together with the block. It keeps the total work, the few headers that the difficulty rule needs, and one hash per 2,000 headers.
-- **Choice.** The surveyed chain with the most work wins, if it beats the local chain and respects `max_reorg_depth`. After the first survey is complete the node waits at most 60 s for the others. A peer whose headers end below the work it claimed loses points.
+- **Choice.** The surveyed chain with the most work wins, if it beats the local chain and respects `max_reorg_depth`. After the first survey is complete the node waits at most 60 s for the others. If the chain is longer than `max_reorg_depth`, installing it cannot be undone, so the node also waits up to 10 s for surveys of three peers. A survey older than 60 s no longer counts as one of the three, so endless header chains cannot keep honest peers out. A peer whose headers end below the work it claimed loses points.
 - **Download.** The chosen chain is fetched in windows of 10,000 headers, which must match the hashes of the survey. A chain of up to 10,000 new headers is kept from the survey and not fetched again, so the everyday case costs nothing extra.
 - **Blocks.** Batches of 8 are handed to every connected peer that has the chain, at most two at a time per peer. Batches wait in memory until their turn, at most 64 MiB in total. Validation stays in order on one thread, and every 256 blocks are installed and saved as today.
 - **Failure.** A batch without an answer for 20 s goes to another peer. After two such batches the peer is left out of this sync and disconnected, but not banned, because slow is not hostile. An empty answer means the peer has pruned the block, and it is not asked for older ones again. A wrong or invalid block is penalised as today. If no peer is left, the node keeps what it has installed and continues with the next peer.
@@ -74,6 +75,10 @@ A limit remains: a node whose first peers are all hostile can still install a fa
 
 Bans are kept in `<data>.bans.json` with their end and their number. The first lasts 10 minutes, then 1 hour, 6 hours and 24 hours. The count starts over after 7 days without a ban. IPv6 bans cover the /64. At most 10,000 are kept. `/peers`, which needs the operator token, lists them. To lift one, stop the node and edit the file.
 
+### Containers
+
+Every service in the Compose files runs with a read-only root file system, without Linux capabilities, without a way to gain privileges, and with limits on memory and processes. Only the volumes and small temporary file systems are writable. The memory limit of the node can be set (`NODE_MEMORY`, 2 GB by default), because it grows with the chain. The images already run without root, except the one that downloads places.
+
 ## My calls
 
 The numbers above (three surveys, 10,000 headers, 64 MiB, 20 s, ban times) are starting values and constants in one place. They are not configuration options, until the testnet shows that operators need them.
@@ -86,4 +91,5 @@ The numbers above (three surveys, 10,000 headers, 64 MiB, 20 s, ban times) are s
 - Of two chains offered to an empty node, it installs the one with more work, whichever peer connects first.
 - A ban and the address book survive a restart, and old files are still read.
 - The Nodes page and `/status` show the progress during that sync.
+- The devnet and the Coolify setup pass their live tests with the container limits in place.
 - All unit, web and live tests pass, and `docs/PROTOCOL.md`, ADR-0010, `DEPLOY.md` and the roadmap describe the new behaviour.
