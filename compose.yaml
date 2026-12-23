@@ -1,8 +1,22 @@
 # The devnet: three nodes, a gateway and the four web apps, all on this machine only.
 # See docs/DEVNET.md.
+# No container can write outside its volumes and /tmp or gain privileges.
+x-locked: &locked
+  read_only: true
+  tmpfs: ["/tmp:size=16m"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 1024
 x-node: &node
+  <<: *locked
   build: .
   image: weyachain-node:local
+  mem_limit: 1g
+# nginx writes its configuration at the start.
+x-web: &web
+  <<: *locked
+  tmpfs: ["/tmp:size=16m", "/etc/nginx/conf.d:size=1m,uid=101,gid=101"]
+  mem_limit: 128m
 x-app-addresses: &app-addresses
   API_URL: http://127.0.0.1:8084/v1/
   EXPLORER_URL: http://127.0.0.1:8090/
@@ -76,21 +90,25 @@ services:
       - node
 
   explorer:
+    <<: *web
     build: { context: ., dockerfile: apps/Dockerfile, target: explorer }
     image: weyachain-explorer:local
     environment: *app-addresses
     ports: ["127.0.0.1:8090:8080"]
   wallet:
+    <<: *web
     build: { context: ., dockerfile: apps/Dockerfile, target: wallet }
     image: weyachain-wallet:local
     environment: *app-addresses
     ports: ["127.0.0.1:8091:8080"]
   web-miner:
+    <<: *web
     build: { context: ., dockerfile: apps/Dockerfile, target: miner }
     image: weyachain-web-miner:local
     environment: *app-addresses
     ports: ["127.0.0.1:8092:8080"]
   nodes:
+    <<: *web
     build: { context: ., dockerfile: apps/Dockerfile, target: nodes }
     image: weyachain-nodes:local
     environment: *app-addresses

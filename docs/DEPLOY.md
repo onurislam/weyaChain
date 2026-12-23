@@ -21,6 +21,7 @@
    | `GATEWAY_CORS_ORIGINS` | Required. Origins of all four apps, separated by commas and without a slash at the end, for example `https://explorer.example,https://wallet.example,https://miner.example,https://nodes.example` |
    | `PEER_ADVERTISE` | `host:port` under which other nodes reach this one |
    | `PEER_SEEDS` | Other nodes as `host:port`, separated by commas |
+   | `NODE_MEMORY` | `2g` by default: the memory limit of the node. Headers stay in memory, so it grows with the chain |
    | `NETWORK` | `testnet` by default |
    | `GATEWAY_ALLOW_MINING` | `1` by default, so that external and browser miners can work |
 
@@ -37,6 +38,12 @@ The gateway limits clients by the address that the proxy reports. If another pro
 The node runs in `archive` mode, because the Explorer and the Wallet show the history of an address and old blocks. It keeps every block: less than 1 GB of blocks a year while they are nearly empty, and up to 6 GB a day if every block is full. Watch the disk.
 
 The chain, the pending pool and the node's identity live in the volume `chain-data`, which survives deployments. Deleting the resource in Coolify also deletes its volumes unless you deselect that. A new resource starts with an empty volume and a new node identity.
+
+Bans are kept there too, in `chain.json.bans.json`. `GET /peers` lists them. To lift one, stop the node and remove its entry.
+
+## Containers
+
+Every container has a read-only file system except for its volumes and a small `/tmp`, no Linux capabilities, and limits on memory and processes. If the node reaches its memory limit, Docker ends and restarts it; raise `NODE_MEMORY` then.
 
 ## Places on the globe
 

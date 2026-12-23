@@ -2,6 +2,12 @@
 # (scripts/make-places.mjs), and three more nodes.
 #   docker compose -f compose.yaml -f compose.places.yaml up --build
 x-far-node: &far-node
+  read_only: true
+  tmpfs: ["/tmp:size=16m"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 1024
+  mem_limit: 1g
   image: weyachain-node:local
   depends_on: [node]
 x-far-settings: &far-settings

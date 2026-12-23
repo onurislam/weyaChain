@@ -1991,6 +1991,28 @@ mod tests {
         a.net.stop();
     }
 
+    /// Writes a devnet chain for scripts/live-sync-smoke.cjs to the directory LONG_CHAIN_DIR.
+    #[test]
+    #[ignore = "makes the data of a live test: run it in release mode"]
+    fn make_long_chain() {
+        let dir = PathBuf::from(std::env::var("LONG_CHAIN_DIR").unwrap());
+        let blocks = 100_500;
+        let genesis = concat!(env!("CARGO_MANIFEST_DIR"), "/genesis.json");
+        let genesis = weyachain::chain::GenesisConfig::from_json_file(genesis).unwrap();
+        let mut chain = genesis.build_chain().unwrap();
+        let start = unix_now() - 30 * (blocks + 1);
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 1..=blocks {
+            let mut block = crate::make_block_template(&chain, [1; 32], Vec::new()).unwrap();
+            block.header.timestamp = start + 30 * index;
+            let block = weyachain::mine_block(block.header, block.transactions).unwrap();
+            chain.add_block(block).unwrap();
+            if index % 10_000 == 0 || index == blocks {
+                crate::save_chain(&mut chain, &dir.join("chain.json")).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn a_full_peer_completes_what_a_pruned_one_could_not_serve() {
         let base = base_chain("net-mixed", &Keypair::from_seed([7; 32]));

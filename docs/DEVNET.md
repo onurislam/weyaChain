@@ -90,6 +90,14 @@ docker compose restart node-peer-2
 docker compose exec -T node-peer-2 /usr/local/bin/weyachain-node status /data/chain.json
 ```
 
+The sync of a long chain has a test of its own. An empty node that only knows a DNS name downloads 100,500 blocks from three nodes, of which one falls silent and one is killed. The first command writes the chain:
+
+```sh
+LONG_CHAIN_DIR="$PWD/target/long-chain" cargo test --release make_long_chain -- --ignored
+docker compose build node
+node scripts/live-sync-smoke.cjs
+```
+
 The P2P listener is exposed on `127.0.0.1:19090`. Raw TCP/JSON frames are no longer accepted there; the port speaks encrypted Noise.
 
 ## Storage and crash safety

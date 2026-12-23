@@ -17,7 +17,7 @@ Features come first; the large test campaigns (fuzzing, attack scenarios, load, 
 1. **Package A: public entry point** (code done, not deployed yet). TLS through Coolify, CORS, protected operator routes, a versioned API description, live updates, monitoring and a pending-pool file that is no longer rewritten for every transaction. (Phases 4 and 7)
 2. **Package B1: post-quantum signatures** (code done). Changed the transaction format and therefore the chain, so it had to land before any testnet. Includes the compact block encoding that the larger signatures need. (Phases 1 and 3)
 3. **Package B2: four separate web apps.** Explorer, wallet, web miner and nodes, each built and served on its own. (Phase 4)
-4. **Package C: node features the testnet needs.** Fast sync, persistent bans, DNS seeds and automatic pruning. (Phases 2 and 3)
+4. **Package C: node features the testnet needs** (code done). Sync of any length from several peers, lasting bans, DNS seeds, visible progress and locked-down containers. Fast sync waits for measurements from the closed testnet. (Phases 2, 3 and 7)
 5. **Package D: testnet preparation.** Faucet, signed releases, operator guide, API documentation and risk text. (Phases 4, 7 and 9)
 
 Finalising the Proposed ADRs and the capacity document (Phase 0) runs alongside and must be done before the closed testnet (Phase 8).
@@ -62,9 +62,10 @@ Finalising the Proposed ADRs and the capacity document (Phase 0) runs alongside 
 - [x] Message rate limits, bandwidth limits and an 8 MiB message cap.
 - [x] `p2p_version`, chain ID, protocol version and genesis hash checked in the handshake.
 - [ ] Fast sync from a state snapshot or checkpoint.
-- [ ] Parallel block download from several peers.
-- [ ] Persistent bans.
-- [ ] NAT traversal and DNS seeds.
+- [x] Parallel block download from several peers, for a chain of any length.
+- [x] Persistent bans that grow for repeat offenders.
+- [x] DNS seeds (`DNS_SEEDS`). The built-in names follow with the domain.
+- [ ] NAT traversal.
 - [ ] Post-quantum key exchange for peer connections (today X25519). Lower priority: peers exchange public chain data.
 - [ ] Browser connectivity (WebRTC or a WebSocket relay), as described in ADR-0010.
 
@@ -81,7 +82,7 @@ Design: [design note 0002](architecture/design/0002-storage-state-root-node.md).
 - [x] Configuration from CLI, environment and a JSON file; separate genesis and chain ID per network; the database is bound to its network.
 - [x] Database tools: `db info`, `verify`, `prune`, `migrate`, `import-json`, `backup`.
 - [x] Only headers and recent block bodies stay in memory; older bodies are read from the database.
-- [ ] Automatic pruning schedule (pruning is manual today).
+- [x] Automatic pruning: a node in `pruned` mode deletes old bodies with every save.
 - [x] One binary form for blocks and transactions in storage, P2P and the pool file (schema 2, P2P version 3).
 
 ## Phase 4: API, Light Client and Wallet
@@ -132,6 +133,7 @@ This phase starts only after consensus and economics are settled.
 - [x] CI: format, clippy, tests, WASM build, web tests and Docker build on every push and pull request.
 - [ ] Reproducible builds, signed release binaries and an SBOM.
 - [x] Metrics and alert rules (block production stalls, peer count, reorgs), with placeholder thresholds.
+- [x] Containers with a read-only file system, no capabilities and limits on memory and processes.
 - [ ] Run Prometheus with alert delivery and collect logs.
 - [ ] Seed nodes across several regions and providers.
 - [ ] Key management for seed, checkpoint-signing and release keys (backup and rotation).
