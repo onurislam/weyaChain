@@ -80,11 +80,6 @@ impl Survey {
         Ok((survey, skipped))
     }
 
-    /// Height of the newest header.
-    pub fn height(&self) -> u64 {
-        self.last.index
-    }
-
     /// Appends headers. `now` is the Unix time in seconds.
     pub fn extend(&mut self, headers: &[BlockHeader], now: u64) -> Result<(), Fault> {
         headers.iter().try_for_each(|header| self.push(header, now))
@@ -308,7 +303,11 @@ mod tests {
         }];
         let (mut survey, _) = start(&pinned).map_err(|f| f.reason).unwrap();
         assert_eq!(
-            survey.extend(&[good.clone()], NOW).err().unwrap().penalty,
+            survey
+                .extend(std::slice::from_ref(&good), NOW)
+                .err()
+                .unwrap()
+                .penalty,
             50
         );
         assert!(start(&chain(10)).is_err(), "not connected");

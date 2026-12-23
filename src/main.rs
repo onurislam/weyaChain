@@ -329,7 +329,7 @@ fn handle_http(
             let guard = state.lock().unwrap();
             json_response(
                 200,
-                &serde_json::json!({"chain_id": guard.chain.chain_id, "protocol_version": guard.chain.protocol_version, "height": guard.chain.height().unwrap_or(0), "tip_hash": hex::encode(guard.chain.tip().map(|b| b.header.hash()).unwrap_or([0;32])), "state_root": hex::encode(guard.chain.state_root()), "pending_transactions": guard.pool.len(), "coin": guard.chain.coin, "block_reward": guard.chain.params.block_reward, "min_fee": guard.chain.params.min_fee, "target_block_time": guard.chain.params.target_block_time, "coinbase_maturity": guard.chain.params.coinbase_maturity, "confirmations_required": CONFIRMATIONS_REQUIRED}),
+                &serde_json::json!({"chain_id": guard.chain.chain_id, "protocol_version": guard.chain.protocol_version, "height": guard.chain.height().unwrap_or(0), "tip_hash": hex::encode(guard.chain.tip().map(|b| b.header.hash()).unwrap_or([0;32])), "state_root": hex::encode(guard.chain.state_root()), "pending_transactions": guard.pool.len(), "coin": guard.chain.coin, "block_reward": guard.chain.params.block_reward, "min_fee": guard.chain.params.min_fee, "target_block_time": guard.chain.params.target_block_time, "coinbase_maturity": guard.chain.params.coinbase_maturity, "confirmations_required": CONFIRMATIONS_REQUIRED, "sync": p2p::sync_json(guard.chain.height().unwrap_or(0), p2p::sync_target())}),
             )
         }
         ("GET", "/block") => json_answer(api::block(&state, path, query)),
@@ -632,7 +632,12 @@ fn handle_http(
         ("GET", "/peers") => json_response(200, &p2p::peer_summaries()),
         ("GET", "/metrics") => {
             let (inbound, outbound) = p2p::peer_counts();
-            let text = metrics::node(&state.lock().unwrap(), inbound, outbound);
+            let text = metrics::node(
+                &state.lock().unwrap(),
+                inbound,
+                outbound,
+                p2p::sync_target(),
+            );
             (200, metrics::CONTENT_TYPE.to_owned(), text.into_bytes())
         }
         ("OPTIONS", _) => (204, "application/json".to_owned(), Vec::new()),
@@ -2035,7 +2040,7 @@ mod api_tests {
             events: Default::default(),
             view: None,
         };
-        let text = metrics::node(&state, 2, 5);
+        let text = metrics::node(&state, 2, 5, Some(70));
         let has = |line: &str| assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         let tip = long.tip_entry().unwrap();
         has(&format!("weya_height {}", tip.header.index));
@@ -2047,10 +2052,11 @@ mod api_tests {
         has("weya_peers{direction=\"outbound\"} 5");
         has("weya_pool_transactions 1");
         has("weya_reorgs_total 0");
+        has("weya_sync_target_height 70");
         state
             .events
             .publish(events::between(&short, &long).unwrap());
-        let text = metrics::node(&state, 0, 0);
+        let text = metrics::node(&state, 0, 0, None);
         let depth = short.reorg_depth_to(&long);
         assert!(text.contains("\nweya_reorgs_total 1\n"));
         assert!(text.contains(&format!("\nweya_last_reorg_depth {depth}\n")));

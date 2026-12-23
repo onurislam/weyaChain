@@ -500,7 +500,8 @@
                       "required": [
                         "place",
                         "height",
-                        "version"
+                        "version",
+                        "sync"
                       ],
                       "properties": {
                         "place": {
@@ -519,6 +520,9 @@
                         },
                         "version": {
                           "type": "string"
+                        },
+                        "sync": {
+                          "$ref": "#/components/schemas/Sync"
                         }
                       }
                     },
@@ -548,7 +552,7 @@
                           "height": {
                             "type": "integer",
                             "minimum": 0,
-                            "description": "As the node last reported it, but at most one block above self: more cannot be checked"
+                            "description": "As the node last reported it, but at most one block above self or the target of its sync: more cannot be checked"
                           },
                           "version": {
                             "oneOf": [
@@ -1282,7 +1286,8 @@
           "min_fee",
           "target_block_time",
           "coinbase_maturity",
-          "confirmations_required"
+          "confirmations_required",
+          "sync"
         ],
         "properties": {
           "chain_id": {
@@ -1348,6 +1353,9 @@
             "type": "integer",
             "minimum": 0,
             "description": "Confirmations after which clients show a transaction as final"
+          },
+          "sync": {
+            "$ref": "#/components/schemas/Sync"
           }
         }
       },
@@ -1920,6 +1928,33 @@
           }
         },
         "description": "Approximate, from DB-IP Lite. The position is that of the city"
+      },
+      "Sync": {
+        "description": "The progress of a running download of blocks; null if there is none",
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "height",
+              "target"
+            ],
+            "properties": {
+              "height": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Height of the chain so far"
+              },
+              "target": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Height that the download leads to"
+              }
+            }
+          },
+          {
+            "type": "null"
+          }
+        ]
       }
     },
     "responses": {
