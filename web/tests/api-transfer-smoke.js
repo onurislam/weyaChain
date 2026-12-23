@@ -1,14 +1,9 @@
 import assert from 'node:assert/strict';
-import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
+import { FAUCET_SECRET, keypair, signedTx } from '../../scripts/client.mjs';
 
 const api = process.env.BLOCKCHAIN_API || 'http://127.0.0.1:8080/api/';
-const sha = (data) => createHash('sha256').update(data).digest();
-const le = (value, bytes) => { const out = Buffer.alloc(bytes); let n = BigInt(value); for (let i = 0; i < bytes; i++) { out[i] = Number(n & 255n); n >>= 8n; } return out; };
-const base = Buffer.from('302e020100300506032b657004220420', 'hex');
-const seed = Buffer.alloc(32, 42);
-const privateKey = createPrivateKey({ key: Buffer.concat([base, seed]), format: 'der', type: 'pkcs8' });
-const publicKey = createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32);
-const from = sha(publicKey);
+const faucet = keypair(FAUCET_SECRET);
+const from = faucet.address;
 const status = await (await fetch(new URL('status', api))).json();
 const account = await (await fetch(new URL(`nonce?address=${from.toString('hex')}`, api))).json();
 const transfers = [
@@ -19,10 +14,7 @@ const transfers = [
 for (let i = 0; i < transfers.length; i++) {
   const { recipient, amount } = transfers[i];
   const before = await (await fetch(new URL(`balance?address=${recipient.toString('hex')}`, api))).json();
-  const tx = { type: 'transfer', chain_id: status.chain_id, protocol_version: status.protocol_version, from: [...from], pubkey: [...publicKey], to: [...recipient], amount, fee: status.min_fee, nonce: account.nonce + i, signature: '' };
-  const chain = Buffer.from(tx.chain_id);
-  const message = Buffer.concat([Buffer.from('WEYACHAIN-TX\0'), Buffer.from([0x01]), le(chain.length, 8), chain, le(tx.protocol_version, 4), from, publicKey, recipient, le(tx.amount, 8), le(tx.fee, 8), le(tx.nonce, 8)]);
-  tx.signature = sign(null, message, privateKey).toString('hex');
+  const tx = signedTx(faucet, { address: recipient }, amount, account.nonce + i, status);
   const accepted = await fetch(new URL('transactions', api), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(tx) });
   assert.equal(accepted.status, 202, await accepted.text());
   transfers[i].before = before.balance;

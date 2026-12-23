@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 sha2 = "0.10"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-44"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"
@@ -26,3 +27,18 @@ name = "weyachain-node"
 path = "src/main.rs"
 
 [dev-dependencies]
+
+# Signatures are unusably slow without optimisation, also in tests.
+[profile.dev.package."*"]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+# web/weya-core.wasm, see scripts/build-wasm.sh
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

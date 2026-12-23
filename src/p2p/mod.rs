@@ -17,8 +17,8 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use transport::{PeerId, SecureConn};
-use weyachain::block::BlockHeader;
-use weyachain::{Block, Chain, Keypair, Transaction};
+use weyachain::block::{BlockHeader, Hash};
+use weyachain::{Block, Chain, NodeKey, Transaction};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -97,7 +97,7 @@ pub struct Peer {
 
 pub struct Net {
     cfg: NetConfig,
-    identity: Keypair,
+    identity: NodeKey,
     pub id: PeerId,
     state: Arc<Mutex<NodeState>>,
     chain_path: PathBuf,
@@ -187,7 +187,7 @@ fn fault(penalty: i32, reason: impl Into<String>) -> Fault {
 impl Net {
     pub fn start(
         cfg: NetConfig,
-        identity: Keypair,
+        identity: NodeKey,
         state: Arc<Mutex<NodeState>>,
         chain_path: PathBuf,
     ) -> std::io::Result<Arc<Net>> {
@@ -891,17 +891,13 @@ impl Session {
 
     // -- serving requests
 
-    fn on_get_headers(&mut self, locator: Vec<String>, max: u32) -> Result<(), Fault> {
+    fn on_get_headers(&mut self, locator: Vec<Hash>, max: u32) -> Result<(), Fault> {
         if locator.len() > MAX_LOCATOR_ENTRIES {
             return Err(fault(20, "locator too long"));
         }
-        let hashes: Vec<[u8; 32]> = locator.iter().filter_map(|h| parse_hash(h)).collect();
-        if hashes.len() != locator.len() {
-            return Err(fault(10, "malformed locator hash"));
-        }
         let limit = (max as usize).clamp(1, MAX_HEADERS_PER_MESSAGE);
         let guard = self.net.state.lock().unwrap();
-        let headers = match guard.chain.find_in_locator(&hashes) {
+        let headers = match guard.chain.find_in_locator(&locator) {
             Some(height) => guard.chain.headers_after(height, limit),
             None => Vec::new(),
         };
@@ -910,20 +906,31 @@ impl Session {
         Ok(())
     }
 
-    fn on_get_blocks(&mut self, hashes: Vec<String>) -> Result<(), Fault> {
+    fn on_get_blocks(&mut self, hashes: Vec<Hash>) -> Result<(), Fault> {
         if hashes.len() > MAX_BLOCKS_PER_MESSAGE {
             return Err(fault(20, "too many blocks requested"));
         }
-        let parsed: Vec<[u8; 32]> = hashes.iter().filter_map(|h| parse_hash(h)).collect();
         let mut blocks = Vec::new();
         {
             let guard = self.net.state.lock().unwrap();
-            for height in parsed.iter().filter_map(|h| guard.chain.height_of(h)) {
-                // A body this node no longer has is left out; the peer then asks someone else.
-                blocks.extend(
-                    crate::stored_block(&guard.chain, &self.net.chain_path, height)
-                        .map_err(|e| fault(0, e))?,
-                );
+            let mut room = MAX_BLOCKS_BYTES;
+            for hash in &hashes {
+                let Some(height) = guard.chain.height_of(hash) else {
+                    break;
+                };
+                // The answer ends at a body this node no longer has. If that leaves nothing, the
+                // peer asks someone else.
+                let Some(block) = crate::stored_block(&guard.chain, &self.net.chain_path, height)
+                    .map_err(|e| fault(0, e))?
+                else {
+                    break;
+                };
+                let left = room.checked_sub(block.encoded_len());
+                if left.is_none() && !blocks.is_empty() {
+                    break;
+                }
+                room = left.unwrap_or(0);
+                blocks.push(block);
             }
         }
         self.send(&Message::Blocks { blocks });
@@ -956,16 +963,7 @@ impl Session {
         if !matches!(self.sync, Sync::Idle) {
             return;
         }
-        let locator: Vec<String> = self
-            .net
-            .state
-            .lock()
-            .unwrap()
-            .chain
-            .locator()
-            .iter()
-            .map(hex::encode)
-            .collect();
+        let locator = self.net.state.lock().unwrap().chain.locator();
         self.sync = Sync::Headers {
             ancestor: None,
             headers: Vec::new(),
@@ -1019,7 +1017,7 @@ impl Session {
             let last = collected.last().expect("non-empty").hash();
             self.pace_requests();
             self.send(&Message::GetHeaders {
-                locator: vec![hex::encode(last)],
+                locator: vec![last],
                 max: MAX_HEADERS_PER_MESSAGE as u32,
             });
             return Ok(());
@@ -1101,10 +1099,10 @@ impl Session {
     fn request_blocks(&mut self) {
         self.pace_requests();
         if let Sync::Blocks { headers, next, .. } = &self.sync {
-            let hashes: Vec<String> = headers[*next..]
+            let hashes: Vec<Hash> = headers[*next..]
                 .iter()
                 .take(MAX_BLOCKS_PER_MESSAGE)
-                .map(|h| hex::encode(h.hash()))
+                .map(BlockHeader::hash)
                 .collect();
             self.send(&Message::GetBlocks { hashes });
         }
@@ -1121,7 +1119,7 @@ impl Session {
             return Err(fault(20, "unsolicited blocks"));
         };
         let expected = (headers.len() - *next).min(MAX_BLOCKS_PER_MESSAGE);
-        if blocks.len() < expected {
+        if blocks.is_empty() {
             // A pruned peer cannot serve old bodies: give up on this sync without blaming it.
             return Err(fault(
                 0,
@@ -1248,6 +1246,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use weyachain::Keypair;
     use weyachain::chain::{ChainParams, CoinMetadata, genesis_block};
 
     const PARAMS: ChainParams = ChainParams {
@@ -1257,6 +1256,7 @@ mod tests {
         target_block_time: 30,
         retarget_interval: 0,
         max_block_transactions: 100,
+        max_block_bytes: 2 * 1024 * 1024,
         max_reorg_depth: 0,
     };
 
@@ -1314,7 +1314,13 @@ mod tests {
         cfg.dial_interval = Duration::from_millis(100);
         cfg.seeds = seeds.iter().map(|s| s.net.local_addr.to_string()).collect();
         tweak(&mut cfg);
-        let net = Net::start(cfg, Keypair::generate(), Arc::clone(&state), path).unwrap();
+        let net = Net::start(
+            cfg,
+            NodeKey::from_seed(rand::random()),
+            Arc::clone(&state),
+            path,
+        )
+        .unwrap();
         TestNode { net, state }
     }
 
@@ -1433,24 +1439,28 @@ mod tests {
     }
 
     /// Connects a peer that announces `chain` but serves its blocks only up to `limit`.
-    /// Returns once it has been asked for a block above the limit.
-    fn serve_blocks_up_to(target: &Net, chain: &Chain, limit: u64) -> SecureConn {
+    /// Every answer holds at most `per_answer` blocks. Returns once it has been asked for a block
+    /// above the limit.
+    fn serve_blocks_up_to(
+        target: &Net,
+        chain: &Chain,
+        limit: u64,
+        per_answer: usize,
+    ) -> SecureConn {
         let conn = raw_peer_with_work(target, chain, chain.cumulative_work()).unwrap();
         conn.set_idle_timeout(Duration::from_secs(20));
         loop {
             let reply = match Message::decode(&conn.recv().unwrap()).unwrap() {
                 Message::GetHeaders { locator, max } => {
-                    let locator: Vec<_> = locator.iter().filter_map(|h| parse_hash(h)).collect();
                     let from = chain.find_in_locator(&locator).unwrap();
                     Message::Headers {
                         headers: chain.headers_after(from, max as usize),
                     }
                 }
                 Message::GetBlocks { hashes } => {
-                    let heights: Vec<u64> = hashes
-                        .iter()
-                        .map(|h| chain.height_of(&parse_hash(h).unwrap()).unwrap())
-                        .collect();
+                    let mut heights: Vec<u64> =
+                        hashes.iter().map(|h| chain.height_of(h).unwrap()).collect();
+                    heights.truncate(per_answer);
                     if heights.iter().any(|height| *height > limit) {
                         return conn;
                     }
@@ -1462,6 +1472,105 @@ mod tests {
             };
             conn.send(&reply.encode()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_relayed_transfer_needs_both_signatures() {
+        let funded = Keypair::from_seed([7; 32]);
+        let chain = base_chain("net-both", &funded);
+        let a = node(chain.clone(), &[], |_| {});
+        let conn = raw_peer(&a.net, &chain).unwrap();
+        wait_for("the connection", || a.net.peer_count() == 1);
+        let version = weyachain::PROTOCOL_VERSION;
+        let good = Transaction::transfer("net-both", version, &funded, [9; 32], 1, 0, 0);
+        let transfer = good.as_transfer().unwrap();
+        let (mut ed25519, mut mldsa) = (transfer.clone(), transfer.clone());
+        ed25519.signature[0] ^= 1;
+        Arc::make_mut(&mut mldsa.mldsa_signature)[0] ^= 1;
+        for tx in [ed25519, mldsa].map(Transaction::Transfer) {
+            conn.send(&Message::NewTx { tx }.encode()).unwrap();
+        }
+        conn.send(&Message::NewTx { tx: good.clone() }.encode())
+            .unwrap();
+        wait_for("the good transfer", || {
+            !a.state.lock().unwrap().pool.is_empty()
+        });
+        assert_eq!(a.state.lock().unwrap().pool, [good]);
+        assert_eq!(a.net.summaries()["peers"][0]["score"], -40);
+        a.net.stop();
+    }
+
+    #[test]
+    fn a_sync_continues_after_an_answer_with_fewer_blocks() {
+        let funded = Keypair::from_seed([7; 32]);
+        let base = base_chain("net-partial", &funded);
+        let mut long = base.clone();
+        extend(&mut long, 20, 1);
+        let a = node(base, &[], |_| {});
+        let served = long.clone();
+        let net = Arc::clone(&a.net);
+        std::thread::spawn(move || serve_blocks_up_to(&net, &served, 1000, 3));
+        wait_for("all blocks", || {
+            a.tip() == long.tip().unwrap().header.hash()
+        });
+        a.net.stop();
+    }
+
+    /// The largest blocks: mined, saved, read from disk, sent to a peer and served as JSON.
+    #[test]
+    fn full_blocks_travel_from_the_miner_to_a_peer() {
+        use crate::store::tests::temp_db;
+        let funded = Keypair::from_seed([7; 32]);
+        let genesis_params = ChainParams {
+            max_block_transactions: 1000,
+            max_reorg_depth: 1,
+            ..PARAMS
+        };
+        let funds = vec![(funded.address(), 1_000_000)];
+        let genesis = genesis_block(0, funds, &coin(), genesis_params).unwrap();
+        let version = weyachain::PROTOCOL_VERSION;
+        let start =
+            Chain::new_with_coin("net-full".into(), version, genesis, coin(), genesis_params)
+                .unwrap();
+        let mut chain = start.clone();
+        let mut nonce = 0;
+        // One more than an answer can hold.
+        for _ in 0..4 {
+            // More than fits. Signing takes most of the test's time.
+            let transfer =
+                |n| Transaction::transfer("net-full", version, &funded, [9; 32], 1, 0, n);
+            let txs = std::thread::scope(|scope| {
+                let parts: Vec<_> = (0..4)
+                    .map(|part| {
+                        let first = nonce + 135 * part;
+                        scope.spawn(move || (first..first + 135).map(transfer).collect::<Vec<_>>())
+                    })
+                    .collect();
+                parts
+                    .into_iter()
+                    .flat_map(|part| part.join().unwrap())
+                    .collect()
+            });
+            let block = crate::make_block(&chain, [1; 32], txs).unwrap();
+            let spare = genesis_params.max_block_bytes as usize - block.encoded_len();
+            assert!(spare < block.transactions[1].encoded_len(), "{spare} spare");
+            assert!(2 * block.encoded_len() > MAX_BLOCKS_BYTES / 2);
+            let json = serde_json::to_vec(&block).unwrap();
+            assert!(json.len() < crate::http::MAX_BLOCK_BODY_BYTES);
+            nonce += block.transactions.len() as u64 - 1;
+            chain.add_block(block).unwrap();
+        }
+        let path = temp_db("net-full");
+        crate::save_chain(&mut chain, &path).unwrap();
+        let reloaded = crate::load_chain(&path, crate::store::VerifyMode::Replay).unwrap();
+        let a = node_at(reloaded, &[], path, |_| {});
+        let b = node(start, &[&a], |_| {});
+        wait_for("the full blocks to arrive", || b.tip() == a.tip());
+        assert_eq!(b.height(), 4);
+        let sent = b.state.lock().unwrap().chain.balance(&[9; 32]);
+        assert_eq!(sent, nonce);
+        a.net.stop();
+        b.net.stop();
     }
 
     #[test]
@@ -1511,7 +1620,7 @@ mod tests {
         extend_past(&mut long, 600, 1);
         let path = temp_db("net-stages");
         let a = node_at(start, &[], path.clone(), |_| {});
-        let peer = serve_blocks_up_to(&a.net, &long, 520);
+        let peer = serve_blocks_up_to(&a.net, &long, 520, usize::MAX);
         assert_eq!(a.height(), 512, "two full stages of 256 blocks");
         assert!(a.state.lock().unwrap().chain.bodies_in_memory() <= 18);
         drop(peer);
@@ -1530,7 +1639,7 @@ mod tests {
         extend_past(&mut remote, 400, 2);
         let a = node(local, &[], |_| {});
         let before = a.tip();
-        let peer = serve_blocks_up_to(&a.net, &remote, 296);
+        let peer = serve_blocks_up_to(&a.net, &remote, 296, usize::MAX);
         assert_eq!(
             a.tip(),
             before,
@@ -1550,7 +1659,7 @@ mod tests {
 
     fn raw_peer_with_work(target: &Net, chain: &Chain, work: u128) -> Option<SecureConn> {
         let stream = TcpStream::connect_timeout(&target.local_addr, Duration::from_secs(2)).ok()?;
-        let conn = transport::handshake(stream, &Keypair::generate(), true).ok()?;
+        let conn = transport::handshake(stream, &NodeKey::from_seed(rand::random()), true).ok()?;
         let hello = Hello {
             p2p_version: P2P_VERSION,
             chain_id: chain.chain_id.clone(),
@@ -1677,11 +1786,13 @@ mod tests {
         let conn = raw_peer(&a.net, &chain).unwrap();
         wait_for("the connection", || a.net.peer_count() == 1);
         let version = weyachain::PROTOCOL_VERSION;
-        for nonce in 0..100 {
-            let tx = Transaction::transfer("net-relay", version, &funded, [9; 32], 1, 0, nonce);
+        let transfer =
+            |nonce| Transaction::transfer("net-relay", version, &funded, [9; 32], 1, 0, nonce);
+        let signed: Vec<_> = (0..100).map(transfer).collect();
+        let started = Instant::now();
+        for tx in signed {
             a.net.broadcast(&Message::NewTx { tx }, None);
         }
-        let started = Instant::now();
         let mut nonces = Vec::new();
         while nonces.len() < 100 {
             if let Message::NewTx { tx } = Message::decode(&conn.recv().unwrap()).unwrap() {
@@ -1700,7 +1811,7 @@ mod tests {
         let mut long = base.clone();
         extend(&mut long, 3, 1);
         let a = node(base, &[], |_| {});
-        let conn = serve_blocks_up_to(&a.net, &long, 0);
+        let conn = serve_blocks_up_to(&a.net, &long, 0, usize::MAX);
         conn.send(&Message::Blocks { blocks: vec![] }.encode())
             .unwrap();
         let block = long.tip().unwrap();

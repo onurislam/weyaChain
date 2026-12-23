@@ -6,23 +6,26 @@
 //! effective fee; removing a last transfer never leaves a gap in anyone's nonces.
 
 use crate::{sync_parent_directory, temporary_path};
-use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use weyachain::encoding::{DecodeError, Reader, decode};
 use weyachain::{Address, Chain, ChainError, Transaction, TransferTx};
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 
 pub struct PoolLimits {
     pub total: usize,
+    /// Together, in the form of `weyachain::encoding`.
+    pub bytes: usize,
     pub per_sender: usize,
 }
 
 pub const POOL_LIMITS: PoolLimits = PoolLimits {
     total: 10_000,
+    bytes: 32 * 1024 * 1024,
     per_sender: 100,
 };
 
@@ -56,7 +59,8 @@ pub fn admit(
     if queued().filter(|other| other.from == new.from).count() >= limits.per_sender {
         return Err(AdmitError::SenderLimit);
     }
-    if pool.len() < limits.total {
+    let used: usize = pool.iter().map(Transaction::encoded_len).sum();
+    if pool.len() < limits.total && used + tx.encoded_len() <= limits.bytes {
         pool.push(tx);
         return Ok(None);
     }
@@ -77,6 +81,7 @@ pub fn admit(
             min_fee: victim.lowest_fee.saturating_add(1),
         });
     }
+    // One is enough: all transfers of a chain have the same size.
     let evicted = pool.remove(victim.last_position);
     pool.push(tx);
     Ok(Some(evicted))
@@ -165,16 +170,78 @@ fn by_sender(pool: &[Transaction]) -> HashMap<Address, Vec<(usize, &TransferTx)>
     queues
 }
 
-/// One line of the pool file.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Record<T> {
-    Add(T),
+/// One change of the pool. In the file: marker, kind, payload length, payload, checksum.
+enum Record {
+    Add(Transaction),
     /// Hash of a transaction that was pushed out by a better paying one.
-    Drop(String),
+    Drop([u8; 32]),
 }
 
-/// The pending pool on disk: one JSON record per line. Accepting a transaction only appends;
+/// Starts every record, so that reading can go on behind a damaged one.
+const MARKER: &[u8; 4] = b"WEYp";
+const ADD: u8 = 1;
+const DROP: u8 = 2;
+
+fn checksum(record: &[u8]) -> [u8; 4] {
+    let [a, b, c, d, ..] = weyachain::sha256(record);
+    [a, b, c, d]
+}
+
+fn push_record(out: &mut Vec<u8>, kind: u8, payload: impl FnOnce(&mut Vec<u8>)) {
+    let start = out.len();
+    out.extend_from_slice(MARKER);
+    out.push(kind);
+    out.extend_from_slice(&[0; 4]);
+    let body = out.len();
+    payload(out);
+    let length = (out.len() - body) as u32;
+    out[body - 4..body].copy_from_slice(&length.to_le_bytes());
+    let sum = checksum(&out[start..]);
+    out.extend_from_slice(&sum);
+}
+
+fn push_add(out: &mut Vec<u8>, tx: &Transaction) {
+    push_record(out, ADD, |out| tx.write(out));
+}
+
+/// Why there is no record at some position of the file.
+enum Unreadable {
+    /// The start of a record whose end is missing.
+    Torn,
+    Damaged,
+}
+
+/// The record at the start of `bytes` and what follows it.
+fn read_record(bytes: &[u8]) -> Result<(Record, &[u8]), Unreadable> {
+    if !bytes.starts_with(&MARKER[..bytes.len().min(MARKER.len())]) {
+        return Err(Unreadable::Damaged);
+    }
+    let mut reader = Reader::new(bytes);
+    let mut parts = || -> Result<_, DecodeError> {
+        reader.bytes(MARKER.len())?;
+        let kind = reader.u8()?;
+        let length = reader.u32()? as usize;
+        Ok((kind, reader.bytes(length)?, reader.array::<4>()?))
+    };
+    let Ok((kind, payload, sum)) = parts() else {
+        return Err(Unreadable::Torn);
+    };
+    let covered = MARKER.len() + 1 + 4 + payload.len();
+    if checksum(&bytes[..covered]) != sum {
+        return Err(Unreadable::Damaged);
+    }
+    let record = match kind {
+        ADD => decode(payload, Reader::transaction).map(Record::Add),
+        DROP => decode(payload, Reader::array).map(Record::Drop),
+        kind => Err(DecodeError::UnknownKind(kind)),
+    };
+    match record {
+        Ok(record) => Ok((record, &bytes[covered + sum.len()..])),
+        Err(_) => Err(Unreadable::Damaged),
+    }
+}
+
+/// The pending pool on disk, as a list of records. Accepting a transaction only appends;
 /// `rewrite` replaces the file with the current pool.
 #[derive(Clone)]
 pub struct Journal {
@@ -183,9 +250,8 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// Loads the pool, or converts the `legacy` file (one JSON array) if there is no journal yet.
-    /// Transactions that are no longer valid on `chain` are left out.
-    pub fn open(path: &Path, legacy: &Path, chain: &Chain) -> R<(Journal, Vec<Transaction>)> {
+    /// Loads the pool. Transactions that are no longer valid on `chain` are left out.
+    pub fn open(path: &Path, chain: &Chain) -> R<(Journal, Vec<Transaction>)> {
         let mut journal = Journal {
             path: path.to_owned(),
             records: 0,
@@ -193,20 +259,14 @@ impl Journal {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let (stored, intact) = if path.exists() {
-            journal.read()?
-        } else if legacy.exists() {
-            (serde_json::from_slice(&fs::read(legacy)?)?, false)
-        } else {
+        if !path.exists() {
             return Ok((journal, Vec::new()));
-        };
+        }
+        let (stored, intact) = journal.read()?;
         let count = stored.len();
         let pool = readmit(chain, stored, &POOL_LIMITS);
         if !intact || pool.len() < count {
             journal.rewrite(&pool)?;
-        }
-        if legacy.exists() {
-            fs::remove_file(legacy)?;
         }
         Ok((journal, pool))
     }
@@ -216,43 +276,48 @@ impl Journal {
     /// costs the affected records; the file is copied aside for inspection.
     fn read(&mut self) -> R<(Vec<Transaction>, bool)> {
         let bytes = fs::read(&self.path)?;
-        let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
         let mut live: Vec<Option<Transaction>> = Vec::new();
-        let mut positions: HashMap<String, usize> = HashMap::new();
-        let mut damaged = 0;
-        for line in bytes[..end]
-            .split(|b| *b == b'\n')
-            .filter(|l| !l.is_empty())
-        {
-            self.records += 1;
-            let Ok(record) = serde_json::from_slice(line) else {
-                damaged += 1;
-                continue;
-            };
-            match record {
-                Record::Add(tx) => {
-                    let tx: Transaction = tx;
-                    positions.insert(hex::encode(tx.hash()), live.len());
-                    live.push(Some(tx));
-                }
-                Record::Drop(hash) => {
-                    if let Some(position) = positions.remove(&hash) {
-                        live[position] = None;
+        let mut positions: HashMap<[u8; 32], usize> = HashMap::new();
+        let (mut damaged, mut torn) = (0, false);
+        let mut rest = &bytes[..];
+        while !rest.is_empty() {
+            let found = read_record(rest);
+            if let Ok((record, next)) = found {
+                self.records += 1;
+                rest = next;
+                match record {
+                    Record::Add(tx) => {
+                        positions.insert(tx.hash(), live.len());
+                        live.push(Some(tx));
+                    }
+                    Record::Drop(hash) => {
+                        if let Some(position) = positions.remove(&hash) {
+                            live[position] = None;
+                        }
                     }
                 }
+                continue;
             }
+            // Go on at the next intact record, if there is one.
+            let next = (1..rest.len())
+                .find(|at| rest[*at..].starts_with(MARKER) && read_record(&rest[*at..]).is_ok());
+            if next.is_none() && matches!(found, Err(Unreadable::Torn)) {
+                torn = true;
+            } else {
+                damaged += 1;
+            }
+            rest = next.map_or(&[], |at| &rest[at..]);
         }
         if damaged > 0 {
-            let aside = self.path.with_extension("jsonl.damaged");
+            let aside = self.path.with_extension("damaged");
             eprintln!(
-                "pool: skipped {damaged} damaged record(s) of {}, copy in {}",
+                "pool: skipped {damaged} damaged part(s) of {}, copy in {}",
                 self.path.display(),
                 aside.display()
             );
             fs::write(aside, &bytes)?;
         }
-        let intact = damaged == 0 && end == bytes.len();
-        Ok((live.into_iter().flatten().collect(), intact))
+        Ok((live.into_iter().flatten().collect(), damaged == 0 && !torn))
     }
 
     /// Records an accepted transaction and the one it pushed out. `pool` is the pool after the
@@ -266,20 +331,19 @@ impl Journal {
         if self.records >= 2 * POOL_LIMITS.total {
             return self.rewrite(pool);
         }
-        let mut lines = Vec::new();
+        let mut records = Vec::new();
         if let Some(evicted) = evicted {
-            push_line(
-                &mut lines,
-                &Record::<&Transaction>::Drop(hex::encode(evicted.hash())),
-            )?;
+            push_record(&mut records, DROP, |out| {
+                out.extend_from_slice(&evicted.hash());
+            });
         }
-        push_line(&mut lines, &Record::Add(added))?;
+        push_add(&mut records, added);
         let mut file = OpenOptions::new()
             .append(true)
             .create(true)
             .open(&self.path)?;
         let length = file.metadata()?.len();
-        if let Err(error) = file.write_all(&lines).and_then(|()| file.sync_data()) {
+        if let Err(error) = file.write_all(&records).and_then(|()| file.sync_data()) {
             // Do not leave half a record for the next append to run into.
             let _ = file.set_len(length);
             return Err(error.into());
@@ -293,14 +357,14 @@ impl Journal {
 
     /// Replaces the file with exactly `pool`.
     pub fn rewrite(&mut self, pool: &[Transaction]) -> R<()> {
-        let mut lines = Vec::new();
+        let mut records = Vec::new();
         for tx in pool {
-            push_line(&mut lines, &Record::Add(tx))?;
+            push_add(&mut records, tx);
         }
         let temp_path = temporary_path(&self.path);
         let result = (|| -> R<()> {
             let mut file = File::create(&temp_path)?;
-            file.write_all(&lines)?;
+            file.write_all(&records)?;
             file.sync_all()?;
             drop(file);
             fs::rename(&temp_path, &self.path)?;
@@ -316,12 +380,6 @@ impl Journal {
     }
 }
 
-fn push_line(lines: &mut Vec<u8>, record: &Record<&Transaction>) -> R<()> {
-    serde_json::to_writer(&mut *lines, record)?;
-    lines.push(b'\n');
-    Ok(())
-}
-
 pub fn validate_pending(
     chain: &Chain,
     pool: &[Transaction],
@@ -330,9 +388,6 @@ pub fn validate_pending(
     let Some(tx) = tx.as_transfer() else {
         return Err(ChainError::UnexpectedTransactionKind);
     };
-    if !tx.verify_signature() {
-        return Err(ChainError::InvalidSignature);
-    }
     if tx.chain_id != chain.chain_id {
         return Err(ChainError::WrongChainId);
     }
@@ -396,6 +451,10 @@ pub fn validate_pending(
         .checked_add(pending_received)
         .and_then(|value| value.checked_add(tx.amount))
         .ok_or(ChainError::ArithmeticOverflow)?;
+    // By far the most expensive check, so it comes last.
+    if !tx.verify_signature() {
+        return Err(ChainError::InvalidSignature);
+    }
     Ok(())
 }
 
@@ -404,6 +463,7 @@ pub fn validate_pending(
 /// order), so a sender's transfers still go out in nonce order.
 pub fn valid_pool_prefix(chain: &Chain, pool: &[Transaction]) -> Vec<Transaction> {
     let limit = chain.params.max_block_transactions.saturating_sub(1) as usize;
+    let mut room = chain.room_for_transfers();
     let mut queues = by_sender(pool);
     for (sender, queue) in &mut queues {
         queue.reverse(); // the next one is at the end
@@ -424,6 +484,9 @@ pub fn valid_pool_prefix(chain: &Chain, pool: &[Transaction]) -> Vec<Transaction
         let Some((_, tx)) = queues.get_mut(&sender).and_then(Vec::pop) else {
             continue;
         };
+        let Some(left) = room.checked_sub(tx.encoded_len()) else {
+            break;
+        };
         let mut balance_of = |address: Address| {
             *balances
                 .entry(address)
@@ -437,17 +500,18 @@ pub fn valid_pool_prefix(chain: &Chain, pool: &[Transaction]) -> Vec<Transaction
         // An invalid transfer holds back only its own sender.
         let Some(after) = after.filter(|_| {
             recipient.checked_add(tx.amount).is_some()
-                && tx.verify_signature()
                 && tx.chain_id == chain.chain_id
                 && tx.protocol_version == chain.protocol_version
                 && tx.fee >= chain.params.min_fee
                 && tx.amount > 0
+                && tx.verify_signature()
         }) else {
             continue;
         };
         balances.insert(tx.from, after);
         *balances.entry(tx.to).or_insert(0) += tx.amount;
         transactions.push(Transaction::Transfer(tx.clone()));
+        room = left;
         let next = queues.get(&sender).and_then(|queue| queue.last());
         if let Some((position, next)) = next
             && next.nonce == tx.nonce.saturating_add(1)
@@ -467,6 +531,7 @@ mod tests {
     const VERSION: u32 = weyachain::PROTOCOL_VERSION;
     const THREE: PoolLimits = PoolLimits {
         total: 3,
+        bytes: usize::MAX,
         per_sender: 100,
     };
 
@@ -488,6 +553,7 @@ mod tests {
             target_block_time: 30,
             retarget_interval: 0,
             max_block_transactions: 100,
+            max_block_bytes: 2 * 1024 * 1024,
             max_reorg_depth: 0,
         };
         let funds = (1..=4).map(|seed| (key(seed).address(), 1000)).collect();
@@ -572,6 +638,7 @@ mod tests {
         let chain = chain();
         let limits = PoolLimits {
             total: 10,
+            bytes: usize::MAX,
             per_sender: 2,
         };
         let mut pool = filled(&chain, &limits, &[(1, 5, 0), (1, 5, 1)]);
@@ -624,6 +691,22 @@ mod tests {
     }
 
     #[test]
+    fn pool_is_bounded_in_bytes() {
+        let chain = chain();
+        let limits = PoolLimits {
+            total: 100,
+            bytes: 2 * tx(1, 5, 0).encoded_len(),
+            per_sender: 100,
+        };
+        let mut pool = filled(&chain, &limits, &[(1, 5, 0), (2, 6, 0)]);
+        let refused = admit(&chain, &mut pool, tx(3, 5, 0), &limits);
+        assert!(matches!(refused, Err(AdmitError::Full { min_fee: 6 })));
+        let evicted = admit(&chain, &mut pool, tx(3, 7, 0), &limits).unwrap();
+        assert_eq!(evicted, Some(tx(1, 5, 0)));
+        assert_eq!(pool, [tx(2, 6, 0), tx(3, 7, 0)]);
+    }
+
+    #[test]
     fn a_full_pool_is_handled_quickly() {
         let mut pool = Vec::new();
         for nonce in 0..100 {
@@ -649,72 +732,88 @@ mod tests {
         admit(&chain, &mut pool, tx(1, 5, 1), &THREE).unwrap();
     }
 
-    /// A fresh directory with the paths of the journal and the legacy file.
-    fn files(name: &str) -> (PathBuf, PathBuf) {
+    /// The path of a pool file in a fresh directory.
+    fn file(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("weya-journal-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        (dir.join("pending.jsonl"), dir.join("pending.json"))
+        dir.join("pending.bin")
     }
 
-    fn reopened(chain: &Chain, files: &(PathBuf, PathBuf)) -> Vec<Transaction> {
-        Journal::open(&files.0, &files.1, chain).unwrap().1
+    fn reopened(chain: &Chain, file: &Path) -> Vec<Transaction> {
+        Journal::open(file, chain).unwrap().1
     }
 
     #[test]
     fn journal_survives_reopen() {
-        let (chain, files) = (chain(), files("reopen"));
-        let (mut journal, pool) = Journal::open(&files.0, &files.1, &chain).unwrap();
+        let (chain, file) = (chain(), file("reopen"));
+        let (mut journal, pool) = Journal::open(&file, &chain).unwrap();
         assert!(pool.is_empty());
         let pool = vec![tx(1, 5, 0), tx(2, 6, 0)];
         journal.append(&pool[0], None, &pool[..1]).unwrap();
         journal.append(&pool[1], None, &pool).unwrap();
-        assert_eq!(reopened(&chain, &files), pool);
+        assert_eq!(reopened(&chain, &file), pool);
         journal.rewrite(&pool[1..]).unwrap();
-        assert_eq!(reopened(&chain, &files), pool[1..]);
+        assert_eq!(reopened(&chain, &file), pool[1..]);
     }
 
     #[test]
     fn torn_last_record_is_dropped_and_next_append_is_readable() {
-        let (chain, files) = (chain(), files("torn"));
-        let (mut journal, _) = Journal::open(&files.0, &files.1, &chain).unwrap();
+        let (chain, file) = (chain(), file("torn"));
+        let (mut journal, _) = Journal::open(&file, &chain).unwrap();
         let pool = vec![tx(1, 5, 0), tx(2, 6, 0)];
         journal.append(&pool[0], None, &pool[..1]).unwrap();
         journal.append(&pool[1], None, &pool).unwrap();
-        let bytes = fs::read(&files.0).unwrap();
-        fs::write(&files.0, &bytes[..bytes.len() - 20]).unwrap();
-        let (mut journal, left) = Journal::open(&files.0, &files.1, &chain).unwrap();
+        let bytes = fs::read(&file).unwrap();
+        fs::write(&file, &bytes[..bytes.len() - 20]).unwrap();
+        let (mut journal, left) = Journal::open(&file, &chain).unwrap();
         assert_eq!(left, pool[..1]);
         let next = tx(3, 7, 0);
         journal
             .append(&next, None, &[pool[0].clone(), next.clone()])
             .unwrap();
-        assert_eq!(reopened(&chain, &files), vec![pool[0].clone(), next]);
+        assert_eq!(reopened(&chain, &file), vec![pool[0].clone(), next]);
     }
 
     #[test]
     fn damaged_records_are_skipped_and_the_file_is_kept_aside() {
-        let (chain, files) = (chain(), files("corrupt"));
-        let (mut journal, _) = Journal::open(&files.0, &files.1, &chain).unwrap();
+        let (chain, file) = (chain(), file("corrupt"));
+        let (mut journal, _) = Journal::open(&file, &chain).unwrap();
         let first = tx(1, 5, 0);
         journal
             .append(&first, None, std::slice::from_ref(&first))
             .unwrap();
         // what a power loss can leave behind: zeros instead of a record
         let mut bytes = vec![0; 50];
-        bytes.push(b'\n');
-        bytes.extend(fs::read(&files.0).unwrap());
-        fs::write(&files.0, &bytes).unwrap();
-        assert_eq!(reopened(&chain, &files), vec![first.clone()]);
-        let aside = files.0.with_extension("jsonl.damaged");
+        bytes.extend(fs::read(&file).unwrap());
+        fs::write(&file, &bytes).unwrap();
+        assert_eq!(reopened(&chain, &file), vec![first.clone()]);
+        let aside = file.with_extension("damaged");
         assert_eq!(fs::read(aside).unwrap(), bytes);
-        assert_eq!(reopened(&chain, &files), vec![first]);
+        assert_eq!(reopened(&chain, &file), vec![first]);
+    }
+
+    #[test]
+    fn any_changed_byte_costs_at_most_its_own_record() {
+        let (chain, file) = (chain(), file("flipped"));
+        let (mut journal, _) = Journal::open(&file, &chain).unwrap();
+        let pool = vec![tx(1, 5, 0), tx(2, 6, 0), tx(3, 7, 0)];
+        journal.rewrite(&pool).unwrap();
+        let intact = fs::read(&file).unwrap();
+        let record = intact.len() / 3;
+        for position in (0..12).chain([record / 2, record - 1]) {
+            let mut bytes = intact.clone();
+            bytes[record + position] ^= 0x55;
+            fs::write(&file, bytes).unwrap();
+            let left = reopened(&chain, &file);
+            assert_eq!(left, [pool[0].clone(), pool[2].clone()], "byte {position}");
+        }
     }
 
     #[test]
     fn evicted_transaction_stays_out_after_reopen() {
-        let (chain, files) = (chain(), files("evicted"));
-        let (mut journal, _) = Journal::open(&files.0, &files.1, &chain).unwrap();
+        let (chain, file) = (chain(), file("evicted"));
+        let (mut journal, _) = Journal::open(&file, &chain).unwrap();
         let (cheap, rich) = (tx(1, 5, 0), tx(2, 50, 0));
         journal
             .append(&cheap, None, std::slice::from_ref(&cheap))
@@ -722,43 +821,30 @@ mod tests {
         journal
             .append(&rich, Some(&cheap), std::slice::from_ref(&rich))
             .unwrap();
-        assert_eq!(reopened(&chain, &files), vec![rich]);
-    }
-
-    #[test]
-    fn legacy_file_is_converted_once() {
-        let (chain, files) = (chain(), files("legacy"));
-        let old = vec![tx(1, 5, 0), tx(2, 6, 0)];
-        fs::write(&files.1, serde_json::to_vec(&old).unwrap()).unwrap();
-        assert_eq!(reopened(&chain, &files), old);
-        assert!(!files.1.exists());
-        assert_eq!(reopened(&chain, &files), old);
-        // once converted, a stray old file no longer counts
-        fs::write(&files.1, b"[]").unwrap();
-        assert_eq!(reopened(&chain, &files), old);
+        assert_eq!(reopened(&chain, &file), vec![rich]);
     }
 
     #[test]
     fn long_journal_is_compacted() {
-        let (chain, files) = (chain(), files("compact"));
-        let (mut journal, _) = Journal::open(&files.0, &files.1, &chain).unwrap();
+        let (chain, file) = (chain(), file("compact"));
+        let (mut journal, _) = Journal::open(&file, &chain).unwrap();
         let only = tx(1, 5, 0);
         journal.records = 2 * POOL_LIMITS.total;
         journal
             .append(&only, None, std::slice::from_ref(&only))
             .unwrap();
         assert_eq!(journal.records, 1);
-        assert_eq!(reopened(&chain, &files), vec![only]);
+        assert_eq!(reopened(&chain, &file), vec![only]);
     }
 
     #[test]
     #[ignore = "measurement"]
     fn measure_pool_accept() {
-        let files = files("measure");
+        let file = file("measure");
         let pool: Vec<_> = (0..10_000).map(|nonce| tx(1, 5, nonce)).collect();
         let started = std::time::Instant::now();
         let mut journal = Journal {
-            path: files.0.clone(),
+            path: file.clone(),
             records: pool.len(),
         };
         journal.append(&pool[9_999], None, &pool).unwrap();

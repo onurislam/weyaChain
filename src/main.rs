@@ -4,7 +4,7 @@ use std::fs;
 #[cfg(unix)]
 use std::fs::File;
 use weyachain::block::{BlockHeader, current_timestamp, mine_block};
-use weyachain::{Address, Chain, Keypair, Transaction};
+use weyachain::{Address, Chain, Keypair, NodeKey, Transaction};
 mod config;
 mod dbcmd;
 mod events;
@@ -195,11 +195,7 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         );
         chain.set_checkpoints(checkpoints)?;
     }
-    let (journal, pool) = pool::Journal::open(
-        &pool_file(&path, "pending.jsonl"),
-        &pool_file(&path, "pending.json"),
-        &chain,
-    )?;
+    let (journal, pool) = pool::Journal::open(&pool_file(&path), &chain)?;
     let state = Arc::new(Mutex::new(NodeState {
         chain,
         pool,
@@ -251,14 +247,14 @@ fn peers_path(chain_path: &Path) -> PathBuf {
 }
 
 /// The node's network identity: a random Ed25519 seed kept in the data directory.
-fn load_or_create_node_key(path: &Path) -> Result<Keypair, Box<dyn std::error::Error>> {
+fn load_or_create_node_key(path: &Path) -> Result<NodeKey, Box<dyn std::error::Error>> {
     if let Ok(text) = fs::read_to_string(path) {
         let seed = parse_seed(text.trim())?;
-        return Ok(Keypair::from_seed(seed));
+        return Ok(NodeKey::from_seed(seed));
     }
     let seed: [u8; 32] = rand::random();
     fs::write(path, hex::encode(seed))?;
-    Ok(Keypair::from_seed(seed))
+    Ok(NodeKey::from_seed(seed))
 }
 
 fn handle_http(
@@ -365,9 +361,13 @@ fn handle_http(
                             &serde_json::json!({"address": hex::encode(address), "balance": guard.chain.balance(&address), "immature": guard.chain.immature_balance(&address)}),
                         )
                     } else {
+                        let nonce = guard.chain.nonce(&address);
+                        // Pending transfers of a sender have no gaps.
+                        let own = |tx: &&Transaction| tx.sender() == Some(address);
+                        let pending = guard.pool.iter().filter(own).count() as u64;
                         json_response(
                             200,
-                            &serde_json::json!({"address": hex::encode(address), "nonce": guard.chain.nonce(&address)}),
+                            &serde_json::json!({"address": hex::encode(address), "nonce": nonce, "next_nonce": nonce + pending}),
                         )
                     }
                 }
@@ -378,8 +378,25 @@ fn handle_http(
             }
         }
         ("GET", "/pending") => {
+            let after = query_values(query).get("after").map(|s| parse_address(s));
+            let after = match after.transpose() {
+                Ok(after) => after,
+                Err(_) => {
+                    let body = http::error_body("after must be a transaction hash (64 hex)");
+                    return respond(&mut stream, 400, "application/json", &body);
+                }
+            };
             let view = view::View::of(&mut state.lock().unwrap());
-            return respond(&mut stream, 200, "application/json", view.json());
+            match view.page(after.as_ref()) {
+                Some((page, next)) => json_response(
+                    200,
+                    &serde_json::json!({"transactions": page, "next": next.map(hex::encode)}),
+                ),
+                None => json_response(
+                    410,
+                    &serde_json::json!({"error":"that transaction is no longer pending; start over without after"}),
+                ),
+            }
         }
         ("GET", "/pool-status") => {
             let guard = state.lock().unwrap();
@@ -714,10 +731,9 @@ fn publish_tip(state: &NodeState) {
     }
 }
 
-fn pool_file(chain_path: &Path, extension: &str) -> PathBuf {
+fn pool_file(chain_path: &Path) -> PathBuf {
     let mut name = chain_path.as_os_str().to_owned();
-    name.push(".");
-    name.push(extension);
+    name.push(".pending.bin");
     PathBuf::from(name)
 }
 
@@ -791,9 +807,19 @@ fn make_block_template(
         .map_err(|e| e.to_string())?
         .checked_add(1)
         .ok_or("height overflow")?;
-    // Leave room for the coinbase within max_block_transactions.
-    let mut transactions = transactions;
-    transactions.truncate(chain.params.max_block_transactions.saturating_sub(1) as usize);
+    // Leave room for the coinbase.
+    let mut room = chain.room_for_transfers();
+    let transactions: Vec<_> = transactions
+        .into_iter()
+        .take(chain.params.max_block_transactions.saturating_sub(1) as usize)
+        .take_while(|tx| match room.checked_sub(tx.encoded_len()) {
+            Some(left) => {
+                room = left;
+                true
+            }
+            None => false,
+        })
+        .collect();
     let fees = transactions
         .iter()
         .filter_map(Transaction::as_transfer)
@@ -1225,6 +1251,7 @@ mod api_tests {
         target_block_time: 30,
         retarget_interval: 0,
         max_block_transactions: 100,
+        max_block_bytes: 2 * 1024 * 1024,
         max_reorg_depth: 0,
     };
 
@@ -1331,10 +1358,9 @@ mod api_tests {
             std::process::id(),
             hex::encode(tx.hash())
         ));
-        let legacy = path.with_extension("legacy");
-        let (mut journal, _) = pool::Journal::open(&path, &legacy, &chain).unwrap();
+        let (mut journal, _) = pool::Journal::open(&path, &chain).unwrap();
         journal.rewrite(std::slice::from_ref(&tx)).unwrap();
-        let reopened = |chain: &Chain| pool::Journal::open(&path, &legacy, chain).unwrap().1;
+        let reopened = |chain: &Chain| pool::Journal::open(&path, chain).unwrap().1;
         assert_eq!(reopened(&chain), vec![tx]);
         let empty_chain = new_chain(
             "pool-persist-empty".into(),
@@ -2137,13 +2163,13 @@ mod api_tests {
         }));
         let path = Path::new("");
         let job = format!("/mining-job?address={}", "ab".repeat(32));
+        let list = "transactions";
         let count = |target: &str, key: &str| {
             let (status, body) = call(&state, path, "GET", target);
             assert_eq!(status, 200);
-            let list = if key.is_empty() { &body } else { &body[key] };
-            list.as_array().unwrap().len()
+            body[key].as_array().unwrap().len()
         };
-        assert_eq!((count(&job, "transactions"), count("/pending", "")), (1, 0));
+        assert_eq!((count(&job, list), count("/pending", list)), (1, 0));
         let tx = Transaction::transfer("view", version, &alice, [9; 32], 5, 0, 0);
         let status = format!("/transaction?hash={}", hex::encode(tx.hash()));
         assert_eq!(call(&state, path, "GET", &status).0, 404);
@@ -2152,10 +2178,63 @@ mod api_tests {
             call_with_body(&state, path, "POST", "/transactions", Some(&body)).0,
             202
         );
-        assert_eq!((count(&job, "transactions"), count("/pending", "")), (2, 1));
+        assert_eq!((count(&job, list), count("/pending", list)), (2, 1));
         assert_eq!(call(&state, path, "GET", &status).1["status"], "pending");
         let mine = format!("/mine?address={}", "ab".repeat(32));
         assert_eq!(call(&state, path, "POST", &mine).0, 200);
-        assert_eq!((count(&job, "transactions"), count("/pending", "")), (1, 0));
+        assert_eq!((count(&job, list), count("/pending", list)), (1, 0));
+    }
+
+    #[test]
+    fn pending_is_paged_and_the_next_nonce_counts_it() {
+        let keys = [61, 62, 63].map(|seed| Keypair::from_seed([seed; 32]));
+        let version = weyachain::PROTOCOL_VERSION;
+        let funds = keys.iter().map(|key| (key.address(), 1000)).collect();
+        let genesis = genesis_block(0, funds).unwrap();
+        let mut chain = new_chain("page".into(), version, genesis).unwrap();
+        let transfer =
+            |key, nonce| Transaction::transfer("page", version, key, [9; 32], 1, 0, nonce);
+        let block = make_block(&chain, [1; 32], vec![transfer(&keys[0], 0)]).unwrap();
+        chain.add_block(block).unwrap();
+        let pool: Vec<_> = (1..=100)
+            .map(|nonce| transfer(&keys[0], nonce))
+            .chain((0..100).map(|nonce| transfer(&keys[1], nonce)))
+            .collect();
+        let state = Arc::new(Mutex::new(NodeState {
+            chain,
+            pool: pool.clone(),
+            journal: None,
+            events: Default::default(),
+            view: None,
+        }));
+        let get = |target: &str| call(&state, Path::new(""), "GET", target);
+        let mut seen = Vec::new();
+        let mut target = "/pending".to_owned();
+        for more in [true, false] {
+            let (status, page) = get(&target);
+            assert_eq!(status, 200);
+            let list: Vec<Transaction> =
+                serde_json::from_value(page["transactions"].clone()).unwrap();
+            assert_eq!(list.len(), 100);
+            seen.extend(list);
+            assert_eq!(
+                page["next"].is_string(),
+                more,
+                "a full last page has no next"
+            );
+            target = format!("/pending?after={}", page["next"].as_str().unwrap_or(""));
+        }
+        assert_eq!(seen, pool);
+        assert_eq!(get("/pending?after=xyz").0, 400);
+        assert_eq!(get(&format!("/pending?after={}", "ab".repeat(32))).0, 410);
+
+        for (key, nonce, next) in [(0, 1, 101), (1, 0, 100), (2, 0, 0)] {
+            let address = hex::encode(keys[key].address());
+            let reply = get(&format!("/nonce?address={address}")).1;
+            assert_eq!(
+                (&reply["nonce"], &reply["next_nonce"]),
+                (&nonce.into(), &next.into())
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 # ADR-0010: Native and browser peer connectivity
 
-- Status: accepted; native P2P revised 2026-12-04 (Phase 2), browser part unchanged
+- Status: accepted; native P2P revised 2026-12-04 (Phase 2), messages binary since P2P version 3 (ADR-0011), browser part unchanged
 - Date: 2026-11-30
 
 ## Context

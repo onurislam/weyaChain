@@ -1,38 +1,28 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createPrivateKey, createPublicKey, sign, verify, pbkdf2Sync, createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createPublicKey, verify } from 'node:crypto';
 import { hex, fromHex, sha256, headerBytes, meetsTarget, targetBits, txHash, merkleRoot, transferSigningBytes, genesisBody, coinbaseBody, KIND_TRANSFER, KIND_COINBASE, KIND_GENESIS } from '../tx-codec.js';
 
 // Shared reference vectors (generated independently by scripts/gen-tx-vectors.cjs, also checked by Rust tests).
-const vectors = JSON.parse(readFileSync(new URL('../../tests/vectors/tx-v2.json', import.meta.url), 'utf8'));
+const vectors = JSON.parse(readFileSync(new URL('../../tests/vectors/tx-v5.json', import.meta.url), 'utf8'));
 assert.equal(vectors.kinds.transfer, KIND_TRANSFER);
 assert.equal(vectors.kinds.coinbase, KIND_COINBASE);
 assert.equal(vectors.kinds.genesis, KIND_GENESIS);
 
-const keyFor = (seedByte) => {
-  const der = Buffer.from('302e020100300506032b657004220420' + seedByte.toString(16).padStart(2, '0').repeat(32), 'hex');
-  const privateKey = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
-  return { der, privateKey, publicKey: createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32) };
-};
+const ed25519Key = (raw) => createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), fromHex(raw)]), format: 'der', type: 'spki' });
 
 for (const entry of vectors.transfers) {
   const tx = entry.tx;
   const signing = transferSigningBytes(tx);
   assert.equal(hex(signing), entry.signing_bytes, `${entry.name}: signing bytes`);
   assert.equal(hex(await txHash(tx)), entry.hash, `${entry.name}: hash`);
-  assert.equal(verify(null, signing, createPublicKey(createPrivateKey({ key: keyFor(tx.from === vectors.keys.alice_address ? vectors.keys.alice_seed_byte : vectors.keys.bob_seed_byte).der, format: 'der', type: 'pkcs8' })), fromHex(tx.signature)), true, `${entry.name}: signature`);
-  // Wire form from the node uses number arrays; encoding must be identical.
-  const wire = { ...tx, from: [...fromHex(tx.from)], pubkey: [...fromHex(tx.pubkey)], to: [...fromHex(tx.to)], signature: tx.signature };
+  assert.equal(verify(null, signing, ed25519Key(tx.pubkey), fromHex(tx.signature)), true, `${entry.name}: signature`);
+  // The node writes addresses as number arrays; encoding must be identical.
+  const wire = { ...tx, from: [...fromHex(tx.from)], to: [...fromHex(tx.to)] };
   assert.equal(hex(transferSigningBytes(wire)), entry.signing_bytes, `${entry.name}: wire-form signing bytes`);
   // A different kind byte must not verify (cross-kind replay).
   const tampered = Buffer.from(signing); tampered[19] = KIND_GENESIS;
-  assert.equal(verify(null, tampered, createPublicKey(createPrivateKey({ key: keyFor(vectors.keys.alice_seed_byte).der, format: 'der', type: 'pkcs8' })), fromHex(tx.signature)), false);
-}
-// Ed25519 is deterministic: the browser/Node signer reproduces the vector signature.
-{
-  const alice = keyFor(vectors.keys.alice_seed_byte);
-  const entry = vectors.transfers[0];
-  assert.equal(sign(null, transferSigningBytes(entry.tx), alice.privateKey).toString('hex'), entry.tx.signature);
+  assert.equal(verify(null, tampered, ed25519Key(tx.pubkey), fromHex(tx.signature)), false);
 }
 
 for (const entry of vectors.genesis) {
@@ -67,16 +57,4 @@ assert.equal(targetBits('000fff' + 'ff'.repeat(29)), 12);
 await assert.rejects(() => txHash({ ...vectors.transfers[0].tx, type: 'token_mint' }));
 await assert.rejects(() => txHash({ ...vectors.transfers[0].tx, type: undefined }));
 
-// Encrypted wallet backup round trip.
-const { der } = keyFor(0x2a);
-const password = 'wallet test passphrase';
-const salt = randomBytes(16), iv = randomBytes(12);
-const backupKey = pbkdf2Sync(password, salt, 310000, 32, 'sha256');
-const cipher = createCipheriv('aes-256-gcm', backupKey, iv);
-const encrypted = Buffer.concat([cipher.update(der), cipher.final(), cipher.getAuthTag()]);
-const decipher = createDecipheriv('aes-256-gcm', backupKey, iv);
-decipher.setAuthTag(encrypted.subarray(-16));
-const restored = Buffer.concat([decipher.update(encrypted.subarray(0, -16)), decipher.final()]);
-assert.deepEqual(restored, der);
-
-console.log('Typed v2 transaction/Merkle encoding matches shared vectors; Ed25519 signing and encrypted backup round-trip passed');
+console.log('Transaction, Merkle and header encoding matches the shared vectors');

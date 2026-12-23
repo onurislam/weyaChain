@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Mutex;
 use std::time::Duration;
-use weyachain::Keypair;
+use weyachain::NodeKey;
 
 pub type PeerId = [u8; 32];
 
@@ -55,7 +55,7 @@ fn read_handshake(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 }
 
 /// `identity pubkey (32) || signature (64)` over `IDENTITY_DOMAIN || noise static public key`.
-fn identity_payload(identity: &Keypair, noise_static: &[u8]) -> Vec<u8> {
+fn identity_payload(identity: &NodeKey, noise_static: &[u8]) -> Vec<u8> {
     let mut message = IDENTITY_DOMAIN.to_vec();
     message.extend_from_slice(noise_static);
     let mut payload = identity.public().to_vec();
@@ -73,7 +73,7 @@ fn verify_identity(payload: &[u8], remote_noise_static: &[u8]) -> std::io::Resul
     signature.copy_from_slice(&payload[32..]);
     let mut message = IDENTITY_DOMAIN.to_vec();
     message.extend_from_slice(remote_noise_static);
-    if !weyachain::crypto::verify(&pubkey, &message, &signature) {
+    if !weyachain::crypto::verify_ed25519(&pubkey, &message, &signature) {
         return Err(invalid("peer identity signature is invalid"));
     }
     Ok(pubkey)
@@ -82,7 +82,7 @@ fn verify_identity(payload: &[u8], remote_noise_static: &[u8]) -> std::io::Resul
 /// Runs the Noise XX handshake and returns the encrypted connection to the authenticated peer.
 pub fn handshake(
     stream: TcpStream,
-    identity: &Keypair,
+    identity: &NodeKey,
     initiator: bool,
 ) -> std::io::Result<SecureConn> {
     let peer_addr = stream.peer_addr()?;
@@ -239,8 +239,8 @@ mod tests {
     fn pair() -> (SecureConn, SecureConn, PeerId, PeerId) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let server_key = Keypair::from_seed([1; 32]);
-        let client_key = Keypair::from_seed([2; 32]);
+        let server_key = NodeKey::from_seed([1; 32]);
+        let client_key = NodeKey::from_seed([2; 32]);
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             handshake(stream, &server_key, false).unwrap()
@@ -250,8 +250,8 @@ mod tests {
         (
             client,
             server,
-            Keypair::from_seed([2; 32]).public(),
-            Keypair::from_seed([1; 32]).public(),
+            NodeKey::from_seed([2; 32]).public(),
+            NodeKey::from_seed([1; 32]).public(),
         )
     }
 
@@ -322,7 +322,7 @@ mod tests {
 
     #[test]
     fn identity_signature_must_match_the_noise_key() {
-        let key = Keypair::from_seed([5; 32]);
+        let key = NodeKey::from_seed([5; 32]);
         let payload = identity_payload(&key, &[1u8; 32]);
         assert_eq!(verify_identity(&payload, &[1u8; 32]).unwrap(), key.public());
         assert!(verify_identity(&payload, &[2u8; 32]).is_err());

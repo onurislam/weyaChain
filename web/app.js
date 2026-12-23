@@ -2,10 +2,11 @@ const API = new URLSearchParams(location.search).get('api') || '/api/';
 const $ = (selector) => document.querySelector(selector);
 const state = { wallet: null, worker: null, mining: false, sent: [] };
 import { formatUnits } from './coin-format.js';
-import { hex, fromHex, concat, le, sha256 as hash, merkleRoot, transferSigningBytes, headerBytes, meetsTarget, targetBits } from './tx-codec.js';
+import { hex, fromHex, sha256 as hash, merkleRoot, headerBytes, meetsTarget, targetBits } from './tx-codec.js';
+import { loadCore } from './weya-core.js';
+import { openBackup, sealBackup } from './wallet-backup.js';
 import { verifyAccountResponse } from './state-proof.js';
 import { confirmationLabel } from './confirmations.js';
-const utf8 = new TextEncoder();
 const page = location.pathname.endsWith('/wallet.html') ? 'wallet' : location.pathname.endsWith('/mining.html') ? 'mining' : 'explorer';
 const api = async (path, options = {}) => { const base = new URL(API, location.origin); if (!base.pathname.endsWith('/')) base.pathname += '/'; const endpoint = new URL(path.replace(/^\/+/, ''), base); const response = await fetch(endpoint, { ...options, headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers } }); const data = await response.json().catch(() => ({})); if (!response.ok) throw Object.assign(new Error(data.error || `API ${response.status}`), { status: response.status }); return data; };
 function announce(message, target = $('#global-status')) { target.textContent = message; }
@@ -59,40 +60,47 @@ async function refresh() {
   }
 }
 
-async function createWallet() {
-  if (!crypto.subtle || !crypto.subtle.generateKey) throw new Error('This browser does not support WebCrypto Ed25519 keys.');
-  const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
-  const privateKey = new Uint8Array(await crypto.subtle.exportKey('pkcs8', pair.privateKey));
-  const publicKey = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
-  const address = hex(await hash(publicKey));
-  state.wallet = { pair, privateKey, publicKey, address };
+// The key and signature module, loaded when a wallet is first used.
+let loading;
+function walletCore() {
+  loading ??= loadCore().catch((error) => { loading = undefined; throw error; });
+  return loading;
+}
+
+function openWallet(secret, address, message) {
+  state.wallet = { secret, address };
   $('#wallet-empty').hidden = true; $('#wallet-active').hidden = false; $('#wallet-address').textContent = address;
+  $('#wallet-status').textContent = message;
+}
+
+async function createWallet() {
+  const core = await walletCore();
+  const secret = crypto.getRandomValues(new Uint8Array(32));
+  openWallet(secret, core.account(secret).address, 'Wallet is open in this tab. The key is never sent to the server and is locked when the tab closes.');
   await refreshWalletBalance();
-  $('#wallet-status').textContent = 'Wallet is open in this tab. The key is never sent to the server and is locked when the tab closes.';
 }
 
 async function submitTransfer(event) {
   event.preventDefault();
   const form = event.currentTarget;
   if (!form.reportValidity()) return;
+  // One at a time: the next transfer's nonce depends on this one having arrived.
+  const button = form.querySelector('[type="submit"]'); button.disabled = true;
   try {
     const status = await api('/status');
     const recipient = fromHex($('#recipient').value.trim());
     if (recipient.length !== 32) throw new Error('Recipient must be a 32-byte hex address.');
     const amount = BigInt($('#amount').value);
-    if (amount > BigInt(Number.MAX_SAFE_INTEGER) || amount <= 0n) throw new Error('This UI safely supports amounts up to 9,007,199,254,740,991 units.');
-    const tx = { type: 'transfer', chain_id: status.chain_id, protocol_version: status.protocol_version, from: [...fromHex(state.wallet.address)], pubkey: [...state.wallet.publicKey], to: [...recipient], amount: Number(amount), fee: status.min_fee, nonce: 0, signature: '' };
-    const nonceInfo = await api(`/nonce?address=${state.wallet.address}`);
-    const pending = await api('/pending');
-    tx.nonce = nonceInfo.nonce + pending.filter((item) => JSON.stringify(item.from) === JSON.stringify(tx.from)).length;
-    const signature = new Uint8Array(await crypto.subtle.sign('Ed25519', state.wallet.pair.privateKey, transferSigningBytes(tx)));
-    tx.signature = hex(signature);
-    const accepted = await api('/transactions', { method: 'POST', body: JSON.stringify(tx) });
+    if (amount <= 0n) throw new Error('Amount must be greater than zero.');
+    const { next_nonce: nonce } = await api(`/nonce?address=${state.wallet.address}`);
+    const signed = (await walletCore()).signTransfer({ secret: state.wallet.secret, chainId: status.chain_id, protocolVersion: status.protocol_version, to: recipient, amount, fee: status.min_fee, nonce });
+    const accepted = await api('/transactions', { method: 'POST', body: signed.json });
     state.sent.unshift({ hash: accepted.hash, to: hex(recipient), amount, label: confirmationLabel('pending') });
     renderSent();
     $('#wallet-status').textContent = 'Signed transaction published to the pending pool. It will be confirmed when a node miner adds it to a block.';
     form.reset(); await refresh();
   } catch (error) { $('#wallet-status').textContent = `Transfer failed: ${error.message}`; }
+  finally { button.disabled = false; }
 }
 
 async function refreshWalletBalance() {
@@ -150,11 +158,7 @@ async function proveWalletBalance(address, balance) {
 async function backupWallet() {
   const password = prompt('Enter a strong password to encrypt the backup file:');
   if (!password || password.length < 10) throw new Error('Backup password must be at least 10 characters.');
-  const salt = crypto.getRandomValues(new Uint8Array(16)); const iv = crypto.getRandomValues(new Uint8Array(12));
-  const keyMaterial = await crypto.subtle.importKey('raw', utf8.encode(password), 'PBKDF2', false, ['deriveKey']);
-  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 310000, hash: 'SHA-256' }, keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, state.wallet.privateKey);
-  const payload = { format: 'weyachain-wallet-backup-v1', address: state.wallet.address, public_key: hex(state.wallet.publicKey), salt: hex(salt), iv: hex(iv), ciphertext: hex(ciphertext) };
+  const payload = await sealBackup(state.wallet.secret, state.wallet.address, password);
   const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })); link.download = `weyachain-${state.wallet.address.slice(0, 12)}.json`; link.click(); URL.revokeObjectURL(link.href);
   $('#wallet-status').textContent = 'Encrypted wallet backup downloaded. Store the password and file separately.';
 }
@@ -164,17 +168,11 @@ async function importWallet(event) {
   const form = event.currentTarget; if (!form.reportValidity()) return;
   try {
     const file = $('#backup-file').files[0]; if (file.size > 16_384) throw new Error('Backup file is larger than expected.');
-    const payload = JSON.parse(await file.text()); if (!['weyachain-wallet-backup-v1', 'blockspace-wallet-backup-v1'].includes(payload.format)) throw new Error('Unsupported backup format.');
-    const keyMaterial = await crypto.subtle.importKey('raw', utf8.encode($('#backup-password').value), 'PBKDF2', false, ['deriveKey']);
-    const salt = fromHex(payload.salt); const iv = fromHex(payload.iv);
-    const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 310000, hash: 'SHA-256' }, keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
-    const privateBytes = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, fromHex(payload.ciphertext)));
-    const privateKey = await crypto.subtle.importKey('pkcs8', privateBytes, { name: 'Ed25519' }, true, ['sign']);
-    const publicKey = fromHex(payload.public_key); const address = hex(await hash(publicKey));
+    const payload = JSON.parse(await file.text());
+    const secret = await openBackup(payload, $('#backup-password').value);
+    const { address } = (await walletCore()).account(secret);
     if (address !== payload.address) throw new Error('Backup contents do not match the address.');
-    state.wallet = { pair: { privateKey }, privateKey: privateBytes, publicKey, address };
-    $('#wallet-empty').hidden = true; $('#wallet-active').hidden = false; $('#wallet-address').textContent = address;
-    $('#wallet-status').textContent = 'Backup opened; the key is held only in this tab.'; await refreshWalletBalance();
+    openWallet(secret, address, 'Backup opened; the key is held only in this tab.'); await refreshWalletBalance();
   } catch (error) { $('#wallet-status').textContent = `Could not open backup: ${error.message}`; }
 }
 
@@ -210,7 +208,7 @@ $('#send-form')?.addEventListener('submit', submitTransfer);
 $('#import-form')?.addEventListener('submit', importWallet);
 $('#backup-wallet')?.addEventListener('click', () => backupWallet().catch((error) => { $('#wallet-status').textContent = error.message; }));
 $('#copy-address')?.addEventListener('click', async () => { await navigator.clipboard.writeText(state.wallet.address); $('#wallet-status').textContent = 'Address copied to clipboard.'; });
-$('#lock-wallet')?.addEventListener('click', () => { state.wallet = null; state.sent = []; renderSent(); $('#wallet-active').hidden = true; $('#wallet-empty').hidden = false; $('#wallet-status').textContent = 'Wallet locked; private key cleared from memory.'; });
+$('#lock-wallet')?.addEventListener('click', () => { state.wallet?.secret.fill(0); state.wallet = null; state.sent = []; renderSent(); $('#wallet-active').hidden = true; $('#wallet-empty').hidden = false; $('#wallet-status').textContent = 'Wallet locked; private key cleared from memory.'; });
 $('#start-miner')?.addEventListener('click', startMiner); $('#stop-miner')?.addEventListener('click', stopMiner);
 $('#cpu-limit')?.addEventListener('input', (event) => { const names = ['Low', 'Medium', 'High', 'Maximum']; if ($('#cpu-label')) $('#cpu-label').textContent = names[Number(event.target.value) - 1]; if (state.mining) { stopMiner(); startMiner(); } });
 window.addEventListener('pagehide', stopMiner);

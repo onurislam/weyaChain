@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn header_vectors_match_reference() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/tx-v2.json");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/tx-v5.json");
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let arr = |x: &serde_json::Value| -> [u8; 32] {

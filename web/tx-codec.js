@@ -1,6 +1,6 @@
-// Canonical typed-transaction encoding (protocol v2). Mirrors src/transaction.rs and
-// docs/architecture/design/0001-typed-transaction.md. Shared by the browser app and Node
-// tests; web/tests/wallet-consensus.test.js checks it against tests/vectors/tx-v2.json.
+// Canonical transaction encoding (protocol version 5). Mirrors src/transaction.rs and
+// docs/PROTOCOL.md. Shared by the browser app and Node tests;
+// web/tests/wallet-consensus.test.js checks it against tests/vectors/tx-v5.json.
 export const KIND_TRANSFER = 0x01;
 export const KIND_COINBASE = 0x02;
 export const KIND_GENESIS = 0x03;
@@ -17,7 +17,7 @@ const bytes = (value) => (typeof value === 'string' ? fromHex(value) : new Uint8
 
 export function transferSigningBytes(tx) {
   const chain = utf8.encode(tx.chain_id);
-  return concat(utf8.encode('WEYACHAIN-TX\0'), Uint8Array.of(KIND_TRANSFER), le(chain.length, 8), chain, le(tx.protocol_version, 4), bytes(tx.from), bytes(tx.pubkey), bytes(tx.to), le(tx.amount, 8), le(tx.fee, 8), le(tx.nonce, 8));
+  return concat(utf8.encode('WEYACHAIN-TX\0'), Uint8Array.of(KIND_TRANSFER), le(chain.length, 8), chain, le(tx.protocol_version, 4), bytes(tx.from), bytes(tx.pubkey), bytes(tx.mldsa_pubkey), bytes(tx.to), le(tx.amount, 8), le(tx.fee, 8), le(tx.nonce, 8));
 }
 
 export const coinbaseBody = (tx) => { const chain = utf8.encode(tx.chain_id); return concat(le(chain.length, 8), chain, le(tx.protocol_version, 4), le(tx.height, 8), bytes(tx.to), le(tx.amount, 8)); };
@@ -27,7 +27,7 @@ const HASH_DOMAIN = utf8.encode('WEYACHAIN-TX-HASH\0\x01');
 
 // Unknown `type` throws: the node rejects it too, never ignores it.
 export async function txHash(tx) {
-  if (tx.type === 'transfer') return sha256(concat(transferSigningBytes(tx), HASH_DOMAIN, bytes(tx.signature)));
+  if (tx.type === 'transfer') return sha256(concat(transferSigningBytes(tx), HASH_DOMAIN, bytes(tx.signature), bytes(tx.mldsa_signature)));
   if (tx.type === 'coinbase') return sha256(concat(HASH_DOMAIN, Uint8Array.of(KIND_COINBASE), coinbaseBody(tx)));
   if (tx.type === 'genesis') return sha256(concat(HASH_DOMAIN, Uint8Array.of(KIND_GENESIS), genesisBody(tx)));
   throw new Error(`unknown transaction type: ${tx.type}`);

@@ -184,7 +184,7 @@
     "/nonce": {
       "get": {
         "operationId": "getNonce",
-        "summary": "Nonce of the next confirmed transfer",
+        "summary": "Nonce for the next transfer",
         "parameters": [
           {
             "name": "address",
@@ -205,7 +205,8 @@
                   "type": "object",
                   "required": [
                     "address",
-                    "nonce"
+                    "nonce",
+                    "next_nonce"
                   ],
                   "properties": {
                     "address": {
@@ -214,7 +215,12 @@
                     "nonce": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Pending transfers are not counted"
+                      "description": "Number of confirmed transfers"
+                    },
+                    "next_nonce": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "What the next transfer must use: pending transfers are counted"
                     }
                   }
                 }
@@ -236,17 +242,51 @@
     "/pending": {
       "get": {
         "operationId": "getPending",
-        "summary": "All pending transactions",
+        "summary": "Pending transactions, oldest first, 100 per page",
         "responses": {
           "200": {
-            "description": "Pending transactions",
+            "description": "One page",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/Transaction"
+                  "type": "object",
+                  "required": [
+                    "transactions",
+                    "next"
+                  ],
+                  "properties": {
+                    "transactions": {
+                      "type": "array",
+                      "maxItems": 100,
+                      "items": {
+                        "$ref": "#/components/schemas/Transaction"
+                      }
+                    },
+                    "next": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/Hex32"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Pass it as after to get the next page; null on the last one"
+                    }
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "410": {
+            "description": "The transaction in after is no longer pending: start over",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             }
@@ -257,7 +297,18 @@
           "502": {
             "$ref": "#/components/responses/NodeUnavailable"
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "The next value of the previous page",
+            "schema": {
+              "$ref": "#/components/schemas/Hex32"
+            }
+          }
+        ]
       }
     },
     "/pool-status": {
@@ -897,11 +948,13 @@
           "protocol_version",
           "from",
           "pubkey",
+          "mldsa_pubkey",
           "to",
           "amount",
           "fee",
           "nonce",
-          "signature"
+          "signature",
+          "mldsa_signature"
         ],
         "properties": {
           "type": {
@@ -918,7 +971,14 @@
             "$ref": "#/components/schemas/Bytes32"
           },
           "pubkey": {
-            "$ref": "#/components/schemas/Bytes32"
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "description": "Ed25519 public key"
+          },
+          "mldsa_pubkey": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{2624}$",
+            "description": "ML-DSA-44 public key"
           },
           "to": {
             "$ref": "#/components/schemas/Bytes32"
@@ -940,7 +1000,12 @@
           "signature": {
             "type": "string",
             "pattern": "^[0-9a-fA-F]{128}$",
-            "description": "Ed25519 signature as hexadecimal text"
+            "description": "Ed25519 signature"
+          },
+          "mldsa_signature": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{4840}$",
+            "description": "ML-DSA-44 signature over the same bytes"
           }
         }
       },

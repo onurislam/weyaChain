@@ -6,7 +6,7 @@ Markers: `[x]` done, `[ ]` not done yet.
 
 ## Where we are
 
-The core protocol works end to end on a local three-node devnet: typed transactions with fees and block rewards, dynamic difficulty, encrypted P2P with headers-first sync, a redb database with state roots and pruning, and a browser wallet, explorer and miner. Phases 1 to 3 are largely done.
+The core protocol works end to end on a local three-node devnet: typed transactions with fees and block rewards, quantum-resistant signatures, dynamic difficulty, encrypted P2P with headers-first sync, a redb database with state roots and pruning, and a browser wallet, explorer and miner. Phases 1 to 3 are largely done.
 
 Nothing has been deployed beyond a local machine yet. All economic and timing values in genesis are placeholders, the code has not been audited, and there is no public testnet.
 
@@ -15,7 +15,7 @@ Nothing has been deployed beyond a local machine yet. All economic and timing va
 Features come first; the large test campaigns (fuzzing, attack scenarios, load, closed testnet) follow. Unit tests are still written with each feature. The packages, in order:
 
 1. **Package A: public entry point** (code done, not deployed yet). TLS through Coolify, CORS, protected operator routes, a versioned API description, live updates, monitoring and a pending-pool file that is no longer rewritten for every transaction. (Phases 4 and 7)
-2. **Package B1: post-quantum signatures.** Changes the transaction format and therefore the chain, so it must land before any testnet. Includes the compact block encoding that the larger signatures need. (Phases 1 and 3)
+2. **Package B1: post-quantum signatures** (code done). Changed the transaction format and therefore the chain, so it had to land before any testnet. Includes the compact block encoding that the larger signatures need. (Phases 1 and 3)
 3. **Package B2: four separate web apps.** Explorer, wallet, web miner and nodes, each built and served on its own. (Phase 4)
 4. **Package C: node features the testnet needs.** Fast sync, persistent bans, DNS seeds and automatic pruning. (Phases 2 and 3)
 5. **Package D: testnet preparation.** Faucet, signed releases, operator guide, API documentation and risk text. (Phases 4, 7 and 9)
@@ -42,14 +42,14 @@ Finalising the Proposed ADRs and the capacity document (Phase 0) runs alongside 
 - [x] 256-bit target comparison; cumulative work is the sum of `2^256 / (target + 1)`.
 - [x] Dynamic difficulty adjustment (`retarget_interval`, `target_block_time`, clamped to 4x, never easier than genesis).
 - [x] Block reward, minimum fee and coinbase maturity; fees go to the miner.
-- [x] Fee-priority block templates and a per-block transaction limit (`max_block_transactions`).
+- [x] Fee-priority block templates and block limits in transactions and bytes (`max_block_transactions`, `max_block_bytes`).
 - [x] Reorg depth limit (`max_reorg_depth`) and a checkpoint file (`CHECKPOINTS`).
 - [x] Timestamp rule: strictly increasing and at most 120 s in the future, which blocks time-warp manipulation.
 - [x] `sender == recipient` is allowed and only costs the fee.
 - [x] Fee-based eviction when the pending pool is full, and a limit per sender.
 - [ ] Signed checkpoint lists (needs key management, Phase 7).
 - [ ] Hard-fork activation heights: designed in `docs/PROTOCOL.md` and ADR-0006, built when a second rule set is needed.
-- [ ] Post-quantum signatures: transfers signed with ML-DSA (FIPS 204), proposed as a hybrid with Ed25519 so that both must be broken to forge a transfer. Needs an ADR and a new protocol version.
+- [x] Post-quantum signatures: every transfer needs an Ed25519 and an ML-DSA-44 (FIPS 204) signature; ADR-0011, protocol version 5.
 - [ ] Cryptographic review of the hash and signature schemes, domain separation and malleability.
 
 ## Phase 2: Network (P2P)
@@ -82,7 +82,7 @@ Design: [design note 0002](architecture/design/0002-storage-state-root-node.md).
 - [x] Database tools: `db info`, `verify`, `prune`, `migrate`, `import-json`, `backup`.
 - [x] Only headers and recent block bodies stay in memory; older bodies are read from the database.
 - [ ] Automatic pruning schedule (pruning is manual today).
-- [ ] Binary block encoding (schema v2) for storage and P2P. Required by post-quantum signatures, which are about 38 times larger than Ed25519 ones.
+- [x] One binary form for blocks and transactions in storage, P2P and the pool file (schema 2, P2P version 3).
 
 ## Phase 4: API, Light Client and Wallet
 
@@ -98,7 +98,7 @@ Design: [design note 0002](architecture/design/0002-storage-state-root-node.md).
 - [ ] Light client: header sync in the browser so state proofs no longer trust the node's tip; proofs for past heights.
 - [ ] Wallet: HD keys and mnemonic phrases, multiple accounts, hardware wallet support.
 - [ ] Wallet security: CSP, subresource integrity, phishing protection, security review.
-- [ ] Fee estimation and nonce management (pending nonce, transaction replacement).
+- [ ] Fee estimation and transaction replacement. The API already returns the next nonce with pending transfers counted.
 - [ ] Explorer backed by an indexer (address history, transaction search, statistics). The database already writes the indexes.
 - [ ] Decide whether browser mining stays meaningful next to GPUs and ASICs, and whether a pool protocol is needed.
 - [ ] Testnet faucet service with abuse protection. The dev faucet seed is never enabled outside devnet.

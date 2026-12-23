@@ -3,7 +3,7 @@
 The local Compose environment runs one primary node and two peer nodes on the
 `weya-devnet-1` chain. The devnet starts at an 8-bit PoW target (retargets every 10 blocks toward 30 s blocks, never easier than the start)
 and pays a placeholder test-coin block reward plus transaction fees (genesis `block_reward`/`min_fee`/`coinbase_maturity`, no real value; rewards are spendable after `coinbase_maturity` blocks); it is intended for local integration testing only.
-The coin is Weya (WEYA). Coin metadata and chain parameters are committed into the genesis hash. After changing the genesis file, reset the devnet volumes; data created under the previous genesis is refused with `genesis mismatch`.
+The coin is Weya (WEYA). Coin metadata and chain parameters are committed into the genesis hash. After changing the genesis file, reset the devnet volumes; data created under the previous genesis is refused with `genesis mismatch`. The Compose volumes carry the protocol version in their names (`weya-devnet-v5-*`), so volumes of older versions stay behind untouched; remove them yourself once you no longer need them.
 
 ## Start and inspect
 
@@ -22,7 +22,7 @@ Open the Explorer at `http://127.0.0.1:8080/`, Wallet at
 node scripts/live-devnet-smoke.cjs
 ```
 
-Run it on a fresh devnet: it expects the starting difficulty. The test creates fresh Ed25519 accounts on each run, submits two signed
+Run it on a fresh devnet: it expects the starting difficulty. The test creates fresh accounts on each run, submits two signed
 transfers (faucet to Alice, then Alice to Bob), mines each into its own block,
 checks resulting balances, and verifies both peers reach the primary's height
 and tip hash. Existing chain data is preserved. Set `API_BASE` to test another
@@ -55,9 +55,9 @@ branch is returned to the pending pool after reorganization, provided it is
 still valid against the selected chain state.
 
 Each node also persists its pending pool beside its chain data, using
-`<CHAIN_DATA>.pending.jsonl` (for example `/data/chain.json.pending.jsonl`).
-An accepted transaction adds one line; the file is rewritten when a block changes
-the pool. A `.pending.json` file from an older version is converted once.
+`<CHAIN_DATA>.pending.bin` (for example `/data/chain.json.pending.bin`).
+An accepted transaction adds one record; the file is rewritten when a block changes
+the pool.
 On startup, entries are replayed in order and independently revalidated against
 the loaded chain; duplicate, invalid, over-capacity, or no-longer-funded entries
 are discarded. Pool changes from local submissions, peers, confirmations, and

@@ -1,8 +1,12 @@
-use crate::crypto::{Address, Keypair, sha256, verify};
+use crate::crypto::{
+    Address, Keypair, MLDSA_PUBLIC_BYTES, MLDSA_SIGNATURE_BYTES, address_of, sha256,
+    verify_ed25519, verify_mldsa,
+};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
-/// Protocol version spoken by this build (typed transactions).
-pub const PROTOCOL_VERSION: u32 = 4;
+/// Protocol version spoken by this build (transfers with two signatures).
+pub const PROTOCOL_VERSION: u32 = 5;
 
 pub const KIND_TRANSFER: u8 = 0x01;
 pub const KIND_COINBASE: u8 = 0x02;
@@ -12,7 +16,7 @@ const TX_DOMAIN: &[u8] = b"WEYACHAIN-TX\0";
 const TX_HASH_DOMAIN: &[u8] = b"WEYACHAIN-TX-HASH\0\x01";
 
 /// Typed transaction. JSON form is `{"type": "transfer" | "genesis", ...}`;
-/// an unknown `type` is a deserialization error.
+/// an unknown `type` is a deserialization error. Keys and signatures are hexadecimal text.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Transaction {
@@ -21,19 +25,27 @@ pub enum Transaction {
     Genesis(GenesisTx),
 }
 
+/// The two large fields are shared, because the pool is copied often.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TransferTx {
     pub chain_id: String,
     pub protocol_version: u32,
     pub from: Address,
+    /// Ed25519 public key.
+    #[serde(with = "hex_array")]
     pub pubkey: [u8; 32],
+    #[serde(with = "hex_shared")]
+    pub mldsa_pubkey: Arc<[u8; MLDSA_PUBLIC_BYTES]>,
     pub to: Address,
     pub amount: u64,
     pub fee: u64,
     pub nonce: u64,
-    #[serde(with = "hex_64")]
+    /// Ed25519 signature.
+    #[serde(with = "hex_array")]
     pub signature: [u8; 64],
+    #[serde(with = "hex_shared")]
+    pub mldsa_signature: Arc<[u8; MLDSA_SIGNATURE_BYTES]>,
 }
 
 /// Block reward. Unsigned (the block's proof of work protects it); `height` makes the
@@ -57,35 +69,42 @@ pub struct GenesisTx {
 
 impl TransferTx {
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(1536);
         buf.extend_from_slice(TX_DOMAIN);
         buf.push(KIND_TRANSFER);
+        self.write_signed_fields(&mut buf);
+        buf
+    }
+
+    /// The fields both signatures cover, also the start of the binary form (`encoding.rs`).
+    pub(crate) fn write_signed_fields(&self, buf: &mut Vec<u8>) {
         buf.extend_from_slice(&(self.chain_id.len() as u64).to_le_bytes());
         buf.extend_from_slice(self.chain_id.as_bytes());
         buf.extend_from_slice(&self.protocol_version.to_le_bytes());
         buf.extend_from_slice(&self.from);
         buf.extend_from_slice(&self.pubkey);
+        buf.extend_from_slice(&*self.mldsa_pubkey);
         buf.extend_from_slice(&self.to);
         buf.extend_from_slice(&self.amount.to_le_bytes());
         buf.extend_from_slice(&self.fee.to_le_bytes());
         buf.extend_from_slice(&self.nonce.to_le_bytes());
-        buf
     }
 
+    /// Whether both signatures were made by the owner of `from`. The cheaper one goes first.
     pub fn verify_signature(&self) -> bool {
-        if self.pubkey.iter().all(|b| *b == 0) {
+        if address_of(&self.pubkey, &self.mldsa_pubkey) != self.from {
             return false;
         }
-        if crate::crypto::address_from_pubkey(&self.pubkey) != self.from {
-            return false;
-        }
-        verify(&self.pubkey, &self.signing_bytes(), &self.signature)
+        let message = self.signing_bytes();
+        verify_ed25519(&self.pubkey, &message, &self.signature)
+            && verify_mldsa(&self.mldsa_pubkey, &message, &self.mldsa_signature)
     }
 
     pub fn hash(&self) -> [u8; 32] {
         let mut bytes = self.signing_bytes();
         bytes.extend_from_slice(TX_HASH_DOMAIN);
         bytes.extend_from_slice(&self.signature);
+        bytes.extend_from_slice(&*self.mldsa_signature);
         sha256(&bytes)
     }
 }
@@ -142,14 +161,18 @@ impl Transaction {
             chain_id: chain_id.into(),
             protocol_version,
             from: from.address(),
-            pubkey: from.public(),
+            pubkey: from.public().ed25519,
+            mldsa_pubkey: from.public().mldsa.clone(),
             to,
             amount,
             fee,
             nonce,
             signature: [0u8; 64],
+            mldsa_signature: Arc::new([0; MLDSA_SIGNATURE_BYTES]),
         };
-        tx.signature = from.sign(&tx.signing_bytes());
+        let signatures = from.sign(&tx.signing_bytes());
+        tx.signature = signatures.ed25519;
+        tx.mldsa_signature = signatures.mldsa;
         Transaction::Transfer(tx)
     }
 
@@ -218,22 +241,48 @@ impl Transaction {
     }
 }
 
-mod hex_64 {
+/// Fixed-size bytes as hexadecimal text.
+mod hex_array {
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S: Serializer>(v: &[u8; 64], s: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer, const N: usize>(v: &[u8; N], s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&hex::encode(v))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 64], D::Error> {
-        let s = String::deserialize(d)?;
-        let bytes = hex::decode(&s).map_err(serde::de::Error::custom)?;
-        if bytes.len() != 64 {
-            return Err(serde::de::Error::custom("expected 64 bytes"));
-        }
-        let mut out = [0u8; 64];
-        out.copy_from_slice(&bytes);
+    pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(
+        d: D,
+    ) -> Result<[u8; N], D::Error> {
+        let mut out = [0u8; N];
+        hex::decode_to_slice(String::deserialize(d)?, &mut out)
+            .map_err(|_| serde::de::Error::custom(format!("expected {} hex characters", 2 * N)))?;
         Ok(out)
+    }
+}
+
+mod hex_shared {
+    use serde::{Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer, const N: usize>(v: &[u8; N], s: S) -> Result<S::Ok, S::Error> {
+        super::hex_array::serialize(v, s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(
+        d: D,
+    ) -> Result<Arc<[u8; N]>, D::Error> {
+        super::hex_array::deserialize(d).map(Arc::new)
+    }
+}
+
+#[cfg(test)]
+impl Transaction {
+    /// The same transfer with one signature broken: [Ed25519, ML-DSA].
+    pub(crate) fn with_one_bad_signature(&self) -> [Transaction; 2] {
+        let tx = self.as_transfer().unwrap();
+        let (mut ed25519, mut mldsa) = (tx.clone(), tx.clone());
+        ed25519.signature[0] ^= 1;
+        Arc::make_mut(&mut mldsa.mldsa_signature)[0] ^= 1;
+        [ed25519, mldsa].map(Transaction::Transfer)
     }
 }
 
@@ -244,11 +293,11 @@ mod tests {
     use serde_json::Value;
 
     fn vectors() -> Value {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/tx-v2.json");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/tx-v5.json");
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
-    fn arr32(v: &Value) -> [u8; 32] {
+    fn arr<const N: usize>(v: &Value) -> [u8; N] {
         hex::decode(v.as_str().unwrap())
             .unwrap()
             .try_into()
@@ -264,22 +313,21 @@ mod tests {
         Transaction::Transfer(TransferTx {
             chain_id: v["chain_id"].as_str().unwrap().to_string(),
             protocol_version: v["protocol_version"].as_u64().unwrap() as u32,
-            from: arr32(&v["from"]),
-            pubkey: arr32(&v["pubkey"]),
-            to: arr32(&v["to"]),
+            from: arr(&v["from"]),
+            pubkey: arr(&v["pubkey"]),
+            mldsa_pubkey: Arc::new(arr(&v["mldsa_pubkey"])),
+            to: arr(&v["to"]),
             amount: num(&v["amount"]),
             fee: num(&v["fee"]),
             nonce: num(&v["nonce"]),
-            signature: hex::decode(v["signature"].as_str().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap(),
+            signature: arr(&v["signature"]),
+            mldsa_signature: Arc::new(arr(&v["mldsa_signature"])),
         })
     }
 
     fn genesis_from(v: &Value) -> Transaction {
         assert_eq!(v["type"], "genesis");
-        Transaction::genesis(arr32(&v["to"]), num(&v["amount"]))
+        Transaction::genesis(arr(&v["to"]), num(&v["amount"]))
     }
 
     fn coinbase_from(v: &Value) -> Transaction {
@@ -288,7 +336,7 @@ mod tests {
             v["chain_id"].as_str().unwrap(),
             v["protocol_version"].as_u64().unwrap() as u32,
             num(&v["height"]),
-            arr32(&v["to"]),
+            arr(&v["to"]),
             num(&v["amount"]),
         )
     }
@@ -340,7 +388,7 @@ mod tests {
             assert_eq!(tx.kind(), KIND_TRANSFER);
         }
 
-        // Ed25519 is deterministic: signing again with the vector keys reproduces the signature.
+        // Signing is deterministic: signing again with the vector keys reproduces the signature.
         let t = &v["transfers"][0]["tx"];
         let rebuilt = Transaction::transfer(
             t["chain_id"].as_str().unwrap(),
@@ -466,6 +514,67 @@ mod tests {
         let kind_offset = TX_DOMAIN.len();
         assert_eq!(bytes[kind_offset], KIND_TRANSFER);
         bytes[kind_offset] = KIND_GENESIS;
-        assert!(!verify(&tx.pubkey, &bytes, &tx.signature));
+        assert!(!verify_ed25519(&tx.pubkey, &bytes, &tx.signature));
+        assert!(!verify_mldsa(&tx.mldsa_pubkey, &bytes, &tx.mldsa_signature));
+    }
+
+    #[test]
+    fn each_signature_is_required() {
+        let (alice, bob) = (Keypair::from_seed([1; 32]), Keypair::from_seed([2; 32]));
+        let transfer = |key: &Keypair, nonce| match Transaction::transfer(
+            "c",
+            PROTOCOL_VERSION,
+            key,
+            [9; 32],
+            5,
+            1,
+            nonce,
+        ) {
+            Transaction::Transfer(tx) => tx,
+            _ => unreachable!(),
+        };
+        let good = transfer(&alice, 0);
+        let other = transfer(&alice, 1);
+        let foreign = transfer(&bob, 0);
+        assert!(good.verify_signature());
+        let refused = |what: &str, change: &dyn Fn(&mut TransferTx)| {
+            let mut tx = good.clone();
+            change(&mut tx);
+            assert!(!tx.verify_signature(), "{what}");
+        };
+        refused("no Ed25519 signature", &|tx| tx.signature = [0; 64]);
+        refused("no ML-DSA signature", &|tx| {
+            Arc::make_mut(&mut tx.mldsa_signature).fill(0)
+        });
+        refused("altered Ed25519 signature", &|tx| tx.signature[5] ^= 1);
+        refused("altered ML-DSA signature", &|tx| {
+            Arc::make_mut(&mut tx.mldsa_signature)[900] ^= 1
+        });
+        refused("Ed25519 signature of another transfer", &|tx| {
+            tx.signature = other.signature
+        });
+        refused("ML-DSA signature of another transfer", &|tx| {
+            tx.mldsa_signature = other.mldsa_signature.clone()
+        });
+        refused("Ed25519 key of someone else", &|tx| {
+            tx.pubkey = foreign.pubkey;
+        });
+        refused("ML-DSA key and signature of someone else", &|tx| {
+            tx.mldsa_pubkey = foreign.mldsa_pubkey.clone();
+            tx.mldsa_signature = foreign.mldsa_signature.clone();
+        });
+        refused("sender of someone else", &|tx| tx.from = foreign.from);
+        refused("different amount", &|tx| tx.amount += 1);
+    }
+
+    #[test]
+    fn json_without_the_second_signature_is_refused() {
+        let v = vectors();
+        let mut json = serde_json::to_value(transfer_from(&v["transfers"][0]["tx"])).unwrap();
+        assert_eq!(json["mldsa_pubkey"].as_str().unwrap().len(), 2624);
+        json["mldsa_signature"] = Value::from("00");
+        assert!(serde_json::from_value::<Transaction>(json.clone()).is_err());
+        json.as_object_mut().unwrap().remove("mldsa_signature");
+        assert!(serde_json::from_value::<Transaction>(json).is_err());
     }
 }
