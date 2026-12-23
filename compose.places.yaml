@@ -1,0 +1,43 @@
+# Spreads the devnet over the world: fixed private addresses, invented places for them
+# (scripts/make-places.mjs), and three more nodes.
+#   docker compose -f compose.yaml -f compose.places.yaml up --build
+x-far-node: &far-node
+  image: weyachain-node:local
+  depends_on: [node]
+x-far-settings: &far-settings
+  PEER_BIND: 0.0.0.0:9090
+  PEER_SEEDS: primary-peer:9090
+x-places: &places
+  - ./tests/vectors/places.mmdb:/places/city.mmdb:ro
+
+services:
+  node:
+    environment: { PLACES_DB: /places/city.mmdb, PEER_MAX_PER_SUBNET: "20" }
+    volumes: *places
+    networks: { default: { ipv4_address: 10.213.7.10 } }
+  node-peer:
+    networks: { default: { ipv4_address: 10.213.7.11 } }
+  node-peer-2:
+    networks: { default: { ipv4_address: 10.213.7.12 } }
+  gateway:
+    environment: { PLACES_DB: /places/city.mmdb }
+    volumes: *places
+    networks: { default: { ipv4_address: 10.213.7.20 } }
+  far-node-1:
+    <<: *far-node
+    environment: *far-settings
+    networks: { default: { ipv4_address: 10.213.7.13 } }
+  far-node-2:
+    <<: *far-node
+    environment: *far-settings
+    networks: { default: { ipv4_address: 10.213.7.14 } }
+  far-node-3:
+    <<: *far-node
+    environment: *far-settings
+    networks: { default: { ipv4_address: 10.213.7.15 } }
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.213.7.0/24

@@ -11,7 +11,7 @@
 //! | `canonical`  | height (u64) → block hash                     | block |
 //! | `accounts`   | address → balance, nonce, flags (always 3)    | state |
 //! | `tx_index`   | tx hash → height, position                    | index |
-//! | `addr_index` | address ‖ height ‖ position → tx hash         | index |
+//! | `addr_index` | address ‖ height ‖ position → summary (archive) | index |
 //!
 //! Headers and transactions are stored in the form of `weyachain::encoding`.
 //!
@@ -37,6 +37,7 @@ use weyachain::chain::ChainParams;
 use weyachain::encoding::{Reader, decode, decode_transactions, encode_transactions};
 use weyachain::headers::HeaderChain;
 use weyachain::state::{StateTree, account_value, decode_value};
+use weyachain::transaction::{KIND_COINBASE, KIND_GENESIS, KIND_TRANSFER};
 use weyachain::{Address, Block, Chain, CoinMetadata, Transaction, sha256};
 
 pub type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -295,6 +296,75 @@ fn tx_addresses(tx: &Transaction) -> Vec<Address> {
     }
 }
 
+/// What a list shows of a transaction. It is also the row of the address index, so that a
+/// history needs no block bodies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub hash: [u8; 32],
+    /// `KIND_TRANSFER`, `KIND_COINBASE` or `KIND_GENESIS`.
+    pub kind: u8,
+    /// Only transfers have a sender.
+    pub from: Address,
+    pub to: Address,
+    pub amount: u64,
+    pub fee: u64,
+    pub nonce: u64,
+}
+
+/// Number of transactions and encoded bytes.
+pub type BlockSize = (u32, usize);
+
+pub struct HistoryRow {
+    pub height: u64,
+    pub position: u32,
+    pub summary: Summary,
+}
+
+impl Summary {
+    pub fn of(tx: &Transaction) -> Summary {
+        let (kind, from, to, amount, fee, nonce) = match tx {
+            Transaction::Transfer(t) => (KIND_TRANSFER, t.from, t.to, t.amount, t.fee, t.nonce),
+            Transaction::Coinbase(c) => (KIND_COINBASE, [0; 32], c.to, c.amount, 0, 0),
+            Transaction::Genesis(g) => (KIND_GENESIS, [0; 32], g.to, g.amount, 0, 0),
+        };
+        Summary {
+            hash: tx.hash(),
+            kind,
+            from,
+            to,
+            amount,
+            fee,
+            nonce,
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = self.hash.to_vec();
+        out.push(self.kind);
+        out.extend_from_slice(&self.from);
+        out.extend_from_slice(&self.to);
+        for number in [self.amount, self.fee, self.nonce] {
+            out.extend_from_slice(&number.to_le_bytes());
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Summary> {
+        let mut reader = Reader::new(bytes);
+        let summary = Summary {
+            hash: reader.array().ok()?,
+            kind: reader.u8().ok()?,
+            from: reader.array().ok()?,
+            to: reader.array().ok()?,
+            amount: reader.u64().ok()?,
+            fee: reader.u64().ok()?,
+            nonce: reader.u64().ok()?,
+        };
+        reader.finish().ok()?;
+        Some(summary)
+    }
+}
+
 fn addr_key(address: &Address, height: u64, position: u32) -> [u8; 44] {
     let mut key = [0u8; 44];
     key[..32].copy_from_slice(address);
@@ -450,24 +520,47 @@ impl Store {
         })
     }
 
-    /// Transactions touching an address, oldest first: (height, position, tx hash).
-    #[allow(dead_code)]
-    pub fn address_history(&self, address: &Address) -> R<Vec<(u64, u32, [u8; 32])>> {
+    /// Whether this node can list the transactions of an address.
+    pub fn keeps_address_history(&self) -> bool {
+        self.options.pruning == Pruning::Archive
+    }
+
+    /// Transactions touching an address, newest first, at most `limit`. `before` is the height
+    /// and position of the last row already known.
+    pub fn address_history(
+        &self,
+        address: &Address,
+        before: Option<(u64, u32)>,
+        limit: usize,
+    ) -> R<Vec<HistoryRow>> {
         let rtx = self.db.begin_read()?;
         let table = rtx.open_table(ADDR_INDEX)?;
         let low = addr_key(address, 0, 0);
-        let high = addr_key(address, u64::MAX, u32::MAX);
+        let (height, position) = before.unwrap_or((u64::MAX, u32::MAX));
+        let high = addr_key(address, height, position);
         let mut out = Vec::new();
-        for item in table.range(&low[..]..=&high[..])? {
+        for item in table.range(&low[..]..&high[..])?.rev().take(limit) {
             let (key, value) = item?;
             let key = key.value();
-            out.push((
-                u64::from_be_bytes(key[32..40].try_into()?),
-                u32::from_be_bytes(key[40..44].try_into()?),
-                value.value().try_into().map_err(|_| "corrupt index row")?,
-            ));
+            out.push(HistoryRow {
+                height: u64::from_be_bytes(key[32..40].try_into()?),
+                position: u32::from_be_bytes(key[40..44].try_into()?),
+                summary: Summary::decode(value.value()).ok_or("corrupt index row")?,
+            });
         }
         Ok(out)
+    }
+
+    /// Number of transactions and encoded bytes of a stored body, without decoding it.
+    pub fn body_size(&self, hash: &[u8; 32]) -> R<Option<BlockSize>> {
+        let rtx = self.db.begin_read()?;
+        let table = rtx.open_table(BODIES)?;
+        let Some(body) = table.get(&hash[..])? else {
+            return Ok(None);
+        };
+        let bytes = body.value();
+        let count = bytes.first_chunk().ok_or("corrupt block body")?;
+        Ok(Some((u32::from_le_bytes(*count), bytes.len())))
     }
 
     fn save_inner(&self, chain: &Chain, fault: &Fault) -> R<()> {
@@ -579,13 +672,14 @@ impl Store {
                     let mut value = [0u8; 12];
                     value[..8].copy_from_slice(&height.to_le_bytes());
                     value[8..].copy_from_slice(&(position as u32).to_le_bytes());
-                    let tx_hash = tx.hash();
-                    tx_index.insert(&tx_hash[..], &value[..])?;
+                    let summary = Summary::of(tx);
+                    tx_index.insert(&summary.hash[..], &value[..])?;
+                    let row = summary.encode();
                     for address in tx_addresses(tx) {
                         if self.options.pruning == Pruning::Archive {
                             addr_index.insert(
                                 &addr_key(&address, height, position as u32)[..],
-                                &tx_hash[..],
+                                &row[..],
                             )?;
                         }
                         touched.insert(address);
@@ -1067,12 +1161,17 @@ static STORES: OnceLock<Mutex<HashMap<PathBuf, Arc<Store>>>> = OnceLock::new();
 
 /// The writer for a data path; opened once per process.
 pub fn shared(chain_path: &Path) -> R<Arc<Store>> {
+    open_shared(chain_path, current_options())
+}
+
+/// Like `shared`, with the options for the first call.
+pub fn open_shared(chain_path: &Path, options: StoreOptions) -> R<Arc<Store>> {
     let path = db_path(chain_path);
     let mut stores = STORES.get_or_init(Default::default).lock().unwrap();
     if let Some(store) = stores.get(&path) {
         return Ok(Arc::clone(store));
     }
-    let store = Arc::new(Store::open_with(&path, current_options())?);
+    let store = Arc::new(Store::open_with(&path, options)?);
     stores.insert(path, Arc::clone(&store));
     Ok(store)
 }
@@ -1188,13 +1287,18 @@ pub(crate) mod tests {
                 .unwrap(),
             Some((5, 1))
         );
-        let history = store.address_history(&t.from).unwrap();
+        let mut history = store.address_history(&t.from, None, 10).unwrap();
+        assert_eq!(history.len(), 10);
+        let last = history.last().map(|row| (row.height, row.position));
+        history.extend(store.address_history(&t.from, last, 10).unwrap());
         assert_eq!(history.len(), 14 + 1); // 14 transfers + the genesis allocation
-        assert!(
-            history
-                .windows(2)
-                .all(|w| (w[0].0, w[0].1) <= (w[1].0, w[1].1))
-        );
+        for row in &history {
+            let block = chain.block(row.height).unwrap();
+            let tx = &block.transactions[row.position as usize];
+            assert_eq!(row.summary, Summary::of(tx));
+        }
+        let place = |row: &HistoryRow| (row.height, row.position);
+        assert!(history.windows(2).all(|w| place(&w[0]) > place(&w[1])));
         assert_eq!(store.find_tx(&[9; 32]).unwrap(), None);
     }
 
@@ -1591,7 +1695,12 @@ pub(crate) mod tests {
                 grow(&mut chain, &funded, 1);
                 store.save(&chain).unwrap();
             }
-            assert!(!store.address_history(&funded.address()).unwrap().is_empty());
+            assert!(
+                !store
+                    .address_history(&funded.address(), None, 9)
+                    .unwrap()
+                    .is_empty()
+            );
         }
         // a node configured for another mode refuses the database (no silent conversion)
         {
@@ -1604,7 +1713,12 @@ pub(crate) mod tests {
             assert!(store.save(&chain).is_err());
             // archive → full: address index is dropped, transaction index and bodies stay
             store.set_pruning(Pruning::Full).unwrap();
-            assert!(store.address_history(&funded.address()).unwrap().is_empty());
+            assert!(
+                store
+                    .address_history(&funded.address(), None, 9)
+                    .unwrap()
+                    .is_empty()
+            );
             assert!(
                 store
                     .find_tx(&chain.block(5).unwrap().transactions[1].hash())

@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>WeyaChain Wallet</title>
+  <meta name="description" content="A wallet for WeyaChain that stays on your device.">
+  <link rel="icon" href="/shared/icon.svg">
+  <link rel="preload" href="/shared/fonts/familjen-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/shared/base.css">
+  <link rel="stylesheet" href="/wallet.css">
+  <script type="module" src="/wallet.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="bar">
+    <a class="brand" href="/"><img src="/shared/icon.svg" alt="">WeyaChain</a>
+    <nav aria-label="WeyaChain apps"></nav>
+    <p class="link" role="status">Connecting</p>
+  </header>
+  <main id="main" tabindex="-1">
+
+    <section id="welcome" class="sheet" hidden>
+      <h1>A wallet that stays on this device</h1>
+      <p>Your key is made here, encrypted with your password and never sent anywhere. Nobody can reset it for you, so you will write down 24 words as the way back.</p>
+      <div class="row"><button type="button" class="button main" data-go="words">Create a wallet</button><button type="button" class="button" data-go="restore">I have 24 words</button></div>
+      <p><button type="button" class="plain" data-go="file">Open a backup file</button></p>
+    </section>
+
+    <section id="words" class="sheet" hidden>
+      <h1>Write down these 24 words</h1>
+      <p>In this order, on paper. They are the wallet: whoever has them has your coins, and without them a lost device means lost coins.</p>
+      <ol id="word-list" class="words" translate="no"></ol>
+      <p class="warning">Only this page, on this address, ever asks for the words, and only when you restore the wallet. Support, giveaways and other sites that ask for them are theft.</p>
+      <div class="row"><button type="button" class="button main" data-go="confirm">I have written them down</button><button type="button" class="button" data-go="welcome">Cancel</button></div>
+    </section>
+
+    <section id="confirm" class="sheet" hidden>
+      <h1>Check your notes</h1>
+      <p>Type these words from the paper.</p>
+      <form id="confirm-form" autocomplete="off">
+        <div id="confirm-fields" class="fields two"></div>
+        <p class="error" role="alert"></p>
+        <div class="row"><button class="button main">Continue</button><button type="button" class="button" data-go="words">Show the words again</button></div>
+      </form>
+    </section>
+
+    <section id="restore" class="sheet" hidden>
+      <h1>Restore your wallet</h1>
+      <p>Enter the 24 words of a WeyaChain wallet, separated by spaces. Words of other coins lead to a different, empty account.</p>
+      <form id="restore-form" autocomplete="off">
+        <div class="field"><label for="restore-words">Your 24 words</label><textarea id="restore-words" rows="5" required autocapitalize="none" autocomplete="off" spellcheck="false"></textarea></div>
+        <p class="error" role="alert"></p>
+        <div class="row"><button class="button main">Continue</button><button type="button" class="button" data-go="welcome">Cancel</button></div>
+      </form>
+    </section>
+
+    <section id="file" class="sheet" hidden>
+      <h1>Open a backup file</h1>
+      <form id="file-form">
+        <div class="fields">
+          <div class="field"><label for="file-input">Backup file</label><input id="file-input" type="file" accept="application/json,.json" required></div>
+          <div class="field"><label for="file-password">Its password</label><input id="file-password" type="password" required autocomplete="current-password"></div>
+        </div>
+        <p class="error" role="alert"></p>
+        <div class="row"><button class="button main">Continue</button><button type="button" class="button" data-go="welcome">Cancel</button></div>
+      </form>
+    </section>
+
+    <section id="password" class="sheet" hidden>
+      <h1>Choose a password</h1>
+      <p>It locks the wallet on this device. You need it each time you open the wallet.</p>
+      <form id="password-form">
+        <input type="text" autocomplete="username" value="WeyaChain wallet" hidden>
+        <div class="fields">
+          <div class="field"><label for="new-password">Password</label><span id="password-hint" class="hint">At least 10 characters. Several words are easier to remember.</span><input id="new-password" type="password" required minlength="10" autocomplete="new-password" aria-describedby="password-hint"></div>
+          <div class="field"><label for="repeat-password">The same password again</label><input id="repeat-password" type="password" required autocomplete="new-password"></div>
+        </div>
+        <p class="error" role="alert"></p>
+        <div class="row"><button class="button main">Open my wallet</button></div>
+      </form>
+    </section>
+
+    <section id="locked" class="sheet" hidden>
+      <h1>Locked</h1>
+      <p id="locked-address" class="mono quiet"></p>
+      <form id="unlock-form">
+        <input type="text" autocomplete="username" value="WeyaChain wallet" hidden>
+        <div class="field"><label for="unlock-password">Password</label><input id="unlock-password" type="password" required autocomplete="current-password"></div>
+        <p class="error" role="alert"></p>
+        <div class="row"><button class="button main">Unlock</button></div>
+      </form>
+      <p><button type="button" class="plain" data-open="remove-dialog">Forgot the password?</button></p>
+    </section>
+
+    <div id="open" hidden>
+      <section class="balance" aria-labelledby="balance-title">
+        <div class="balance-head"><h1 id="balance-title">Balance</h1><button type="button" class="button" id="lock">Lock</button></div>
+        <p class="sum number"><span id="balance">…</span> <small id="symbol"></small></p>
+        <p id="balance-more" class="quiet"></p>
+        <p id="proof" class="check" role="status">Checking</p>
+        <div class="row"><button type="button" class="button main" data-panel="send">Send</button><button type="button" class="button" data-panel="receive">Receive</button></div>
+      </section>
+
+      <section id="send" class="sheet" aria-labelledby="send-title" hidden>
+        <h2 id="send-title">Send</h2>
+        <form id="send-form" autocomplete="off">
+          <div class="fields">
+            <div class="field"><label for="send-to">To</label><input id="send-to" class="mono" required spellcheck="false" autocapitalize="none" autocomplete="off" placeholder="Address, 64 characters"></div>
+            <div class="field"><label for="send-amount">Amount</label><span id="send-available" class="hint"></span><div class="with-button"><input id="send-amount" required inputmode="decimal" autocomplete="off" aria-describedby="send-available"><button type="button" class="button" id="send-all">All</button></div></div>
+            <details><summary>Fee</summary><div class="field"><label for="send-fee">Fee for the miner</label><span id="fee-hint" class="hint"></span><input id="send-fee" inputmode="decimal" autocomplete="off" aria-describedby="fee-hint"></div></details>
+          </div>
+          <p class="error" role="alert"></p>
+          <div class="row"><button class="button main">Review</button><button type="button" class="button" data-panel="">Close</button></div>
+        </form>
+      </section>
+
+      <section id="receive" class="sheet receive" aria-labelledby="receive-title" hidden>
+        <h2 id="receive-title">Receive</h2>
+        <svg id="qr" class="qr" viewBox="0 0 45 45" role="img" aria-label="QR code of your address"><rect width="45" height="45" fill="#fff"/><path fill="#0a2230"/></svg>
+        <div><p>Give this address to whoever sends you coins.</p><p><span id="address" class="mono"></span> <span id="address-copy"></span></p><p class="row"><button type="button" class="button" data-panel="">Close</button></p></div>
+      </section>
+
+      <p id="sent" class="sent" role="status" hidden></p>
+
+      <section aria-labelledby="history-title">
+        <h2 id="history-title">Activity</h2>
+        <ul id="history" class="history"></ul>
+        <p id="history-note" class="quiet"></p>
+        <button type="button" class="button" id="older" hidden>Older</button>
+      </section>
+
+      <section aria-labelledby="safety-title" class="safety">
+        <h2 id="safety-title">Way back</h2>
+        <p>If this device is lost, the 24 words bring the wallet back. The backup file does too, together with its password.</p>
+        <div class="row"><button type="button" class="button" data-open="words-dialog">Show the 24 words</button><button type="button" class="button" id="download">Save a backup file</button><button type="button" class="button" data-open="remove-dialog">Remove from this device</button></div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="review-dialog" aria-labelledby="review-title">
+    <h2 id="review-title">Send this?</h2>
+    <dl class="review"></dl>
+    <p class="quiet">A transfer cannot be taken back.</p>
+    <p class="error" role="alert"></p>
+    <div class="row"><button type="button" class="button main" id="send-now">Send</button><button type="button" class="button" data-close autofocus>Cancel</button></div>
+  </dialog>
+  <dialog id="words-dialog" aria-labelledby="words-dialog-title">
+    <h2 id="words-dialog-title">Your 24 words</h2>
+    <form id="words-form"><p>Whoever sees them can take your coins. Look around first.</p>
+      <div class="field"><label for="words-password">Password</label><input id="words-password" type="password" required autocomplete="current-password" autofocus></div>
+      <p class="error" role="alert"></p><div class="row"><button class="button main">Show them</button><button type="button" class="button" data-close>Cancel</button></div></form>
+    <div id="words-shown" hidden><ol class="words" translate="no"></ol><div class="row"><button type="button" class="button main" data-close>Done</button></div></div>
+  </dialog>
+  <dialog id="remove-dialog" aria-labelledby="remove-title">
+    <h2 id="remove-title">Remove the wallet from this device?</h2>
+    <p>You can bring it back with the 24 words or a backup file. Without them the coins are lost for good.</p>
+    <form id="remove-form"><label class="tick"><input type="checkbox" required> I have the 24 words or a backup file and its password</label>
+      <div class="row"><button type="button" class="button main" data-close autofocus>Keep it</button><button class="button">Remove it</button></div></form>
+  </dialog>
+  <footer class="foot"><span>Transfers carry two signatures, one of them safe against quantum computers.</span><a href="https://github.com/onurislam/weyaChain">Source code</a></footer>
+  <noscript>The wallet makes and uses your key in the browser and needs JavaScript.</noscript>
+</body>
+</html>

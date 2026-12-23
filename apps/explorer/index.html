@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>WeyaChain Explorer</title>
+  <meta name="description" content="Blocks, transfers and addresses of WeyaChain, live and checked in your browser.">
+  <link rel="icon" href="/shared/icon.svg">
+  <link rel="preload" href="/shared/fonts/familjen-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/shared/base.css">
+  <link rel="stylesheet" href="/explorer.css">
+  <script type="module" src="/explorer.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="bar">
+    <a class="brand" href="/"><img src="/shared/icon.svg" alt="">WeyaChain</a>
+    <nav aria-label="WeyaChain apps"></nav>
+    <p class="link" role="status">Connecting</p>
+  </header>
+  <search class="find">
+    <form id="search">
+      <label for="query">Find a block, transfer or address</label>
+      <div class="find-row">
+        <input id="query" name="query" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Height, hash or address" aria-describedby="search-error">
+        <button class="button main">Search</button>
+      </div>
+      <p id="search-error" class="error" role="alert"></p>
+    </form>
+  </search>
+  <main id="main" tabindex="-1"></main>
+  <footer class="foot"><span>Your browser checks proof of work, block links and Merkle roots itself.</span><a href="https://github.com/onurislam/weyaChain">Source code</a></footer>
+  <noscript>This explorer checks the chain in your browser and needs JavaScript.</noscript>
+</body>
+</html>

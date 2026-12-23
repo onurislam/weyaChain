@@ -164,6 +164,8 @@ pub struct NodeConfig {
     pub miner_address: Option<String>,
     /// Bearer token for the operator routes, from the environment only.
     pub operator_token: Option<String>,
+    /// MMDB file with the places of IP addresses, for the public list of nodes.
+    pub places_db: Option<PathBuf>,
 }
 
 pub fn read_file_config(path: &Path) -> R<FileConfig> {
@@ -338,6 +340,7 @@ pub fn resolve(
             file.mining.address.clone(),
         ),
         operator_token,
+        places_db: pick(None, &["PLACES_DB"], None).map(PathBuf::from),
     })
 }
 

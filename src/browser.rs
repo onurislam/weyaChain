@@ -1,4 +1,4 @@
-//! Wallet functions for the browser, called from `web/weya-core.js`.
+//! Wallet functions for the browser, called from `apps/wallet/weya-core.js`.
 //!
 //! WebAssembly functions exchange only numbers, so bytes travel through two buffers: JavaScript
 //! asks for an input buffer, fills it, calls a function and reads that many bytes of output.
@@ -36,7 +36,7 @@ pub fn sign_transfer(input: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "wallet-module"))]
 mod exports {
     use std::sync::Mutex;
 

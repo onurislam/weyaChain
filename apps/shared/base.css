@@ -1,0 +1,83 @@
+/* What makes the four apps one family: type, colours, controls. Layout belongs to each app.
+   The colours are a night flight: deep sea, city lights (--lamp), connections (--wire). */
+@font-face { font-family: 'Familjen Grotesk'; src: url('fonts/familjen-grotesk-latin.woff2') format('woff2'); font-weight: 400 700; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212; }
+@font-face { font-family: 'Familjen Grotesk'; src: url('fonts/familjen-grotesk-latin-ext.woff2') format('woff2'); font-weight: 400 700; font-display: swap; unicode-range: U+0100-0130, U+0132-0151, U+0154-02BA, U+1E00-1EFF; }
+@font-face { font-family: 'Spline Sans Mono'; src: url('fonts/spline-sans-mono-latin.woff2') format('woff2'); font-weight: 300 700; font-display: swap; }
+
+:root {
+  color-scheme: light dark;
+  --sea: light-dark(#e6eef2, #06131b);
+  --sheet: light-dark(#fafdfe, #0b1d28);
+  --lift: light-dark(#d9e5eb, #123040);
+  --line: light-dark(#bfd1da, #1d3a49);
+  --ink: light-dark(#0a2230, #e6f0f4);
+  --quiet: light-dark(#456271, #90adbb);
+  --lamp: #ffb938;
+  --on-lamp: #1f1400;
+  --glow: light-dark(#8a5a00, #ffb938);
+  --wire: light-dark(#0b6392, #6acbf5);
+  --good: light-dark(#176b43, #62d6a0);
+  --bad: light-dark(#ab2419, #ff9385);
+  --sans: 'Familjen Grotesk', system-ui, sans-serif;
+  --mono: 'Spline Sans Mono', ui-monospace, monospace;
+  --gutter: clamp(1rem, 4vw, 3rem);
+  font: 1rem/1.5 var(--sans);
+  background: var(--sea);
+  color: var(--ink);
+  accent-color: var(--lamp);
+  scrollbar-color: light-dark(#8aa3b0, #35566a) transparent;
+}
+*, ::before, ::after { box-sizing: border-box; }
+body { margin: 0; min-block-size: 100dvh; display: flex; flex-direction: column; }
+main { flex: 1; }
+h1, h2, h3 { font-weight: 600; line-height: 1.1; letter-spacing: -.02em; text-wrap: balance; margin: 0; }
+p { text-wrap: pretty; margin: 0; }
+a { color: var(--wire); text-underline-offset: .2em; text-decoration-thickness: 1px; }
+a:hover { text-decoration-thickness: 2px; }
+button, input, select { font: inherit; color: inherit; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 3px solid var(--wire); outline-offset: 2px; border-radius: 2px; }
+code, .mono { font-family: var(--mono); font-size: .92em; font-feature-settings: 'zero'; }
+.number, td, time { font-variant-numeric: tabular-nums; }
+.quiet { color: var(--quiet); }
+.skip { position: absolute; inset-inline-start: 1rem; inset-block-start: -4rem; background: var(--lamp); color: var(--on-lamp); padding: .6rem 1rem; z-index: 9; }
+.skip:focus { inset-block-start: .5rem; }
+.sr-only { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.bar { display: flex; align-items: center; gap: .5rem 1.75rem; flex-wrap: wrap; padding: .85rem var(--gutter); }
+.brand { display: flex; align-items: center; gap: .6rem; font-weight: 700; font-size: 1.2rem; letter-spacing: -.02em; color: inherit; text-decoration: none; }
+.brand img { inline-size: 1.75rem; block-size: 1.75rem; }
+.bar nav { display: flex; gap: .25rem; margin-inline-end: auto; }
+.bar nav a { color: var(--quiet); text-decoration: none; padding: .35rem .7rem; border-radius: 99px; }
+.bar nav a:hover { color: var(--ink); }
+.bar nav a[aria-current] { color: var(--ink); background: light-dark(#0a223014, #e6f0f41a); }
+@media (width < 40rem) { .bar { row-gap: .35rem; } .bar .link { order: 1; margin-inline-start: auto; } .bar nav { order: 2; inline-size: 100%; margin-inline: -.7rem; } }
+.link { display: flex; align-items: center; gap: .5rem; font-size: .9rem; color: var(--quiet); }
+.link::before { content: ''; inline-size: .55rem; block-size: .55rem; border-radius: 50%; background: var(--quiet); }
+.link[data-state=live]::before { background: var(--lamp); box-shadow: 0 0 0 .2rem color-mix(in srgb, var(--lamp) 28%, transparent); }
+.link[data-state=lost]::before { background: none; border: 2px solid var(--bad); }
+
+.button { display: inline-flex; align-items: center; justify-content: center; gap: .5rem; min-block-size: 2.75rem; padding: .5rem 1.2rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--sheet); color: var(--ink); font-weight: 600; text-decoration: none; cursor: pointer; }
+.button:hover { border-color: var(--quiet); }
+.button.main { background: var(--lamp); border-color: var(--lamp); color: var(--on-lamp); }
+.button.main:hover { background: #ffc85f; }
+.button:disabled { opacity: .55; cursor: not-allowed; }
+.plain { background: none; border: 0; padding: .25rem 0; color: var(--wire); text-decoration: underline; text-underline-offset: .2em; cursor: pointer; }
+.field { display: grid; gap: .35rem; }
+.field label { font-weight: 600; }
+.field .hint { color: var(--quiet); font-size: .92rem; }
+.field input:not([type=range], [type=checkbox]), .field textarea { inline-size: 100%; min-block-size: 2.75rem; padding: .5rem .75rem; border: 1px solid light-dark(#7f97a3, #557382); border-radius: .5rem; background: var(--sheet); font: inherit; color: inherit; }
+.error { color: var(--bad); }
+.error:empty { display: none; }
+.error::before { content: 'Error: '; font-weight: 700; }
+.copy-place { position: relative; display: inline-flex; vertical-align: middle; }
+.copy { inline-size: 1.75rem; block-size: 1.75rem; padding: 0; border: 0; border-radius: .3rem; background: none; cursor: pointer; display: inline-grid; place-items: center; color: var(--quiet); }
+.copy::before { content: ''; inline-size: .95rem; block-size: .95rem; background: currentColor; mask: url('copy.svg') center / contain no-repeat; }
+.copy:hover { color: var(--ink); }
+.tip { position: absolute; inset-block-end: 110%; inset-inline-end: 0; white-space: nowrap; font-size: .85rem; border-radius: .3rem; background: var(--ink); color: var(--sea); }
+.tip:not(:empty) { padding: .15rem .5rem; }
+.foot { padding: 2.5rem var(--gutter) 1.5rem; color: var(--quiet); font-size: .9rem; display: flex; gap: .4rem 1.5rem; flex-wrap: wrap; }
+dialog { border: 1px solid var(--line); border-radius: .9rem; background: var(--sheet); color: var(--ink); padding: 1.5rem; max-inline-size: min(32rem, 100vw - 2rem); }
+dialog:modal { overscroll-behavior: contain; }
+dialog::backdrop { background: #02090ecc; overflow: hidden; overscroll-behavior: contain; }
+@media (prefers-reduced-motion: reduce) { *, ::before, ::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; } }

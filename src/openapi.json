@@ -74,16 +74,48 @@
     "/block": {
       "get": {
         "operationId": "getBlock",
-        "summary": "A block by height",
+        "summary": "A block by height or hash, whole or in pages",
         "parameters": [
           {
             "name": "height",
             "in": "query",
-            "required": true,
-            "description": "Block height; genesis is 0",
+            "required": false,
+            "description": "Block height; genesis is 0. Either this or hash",
             "schema": {
               "type": "integer",
               "minimum": 0
+            }
+          },
+          {
+            "name": "hash",
+            "in": "query",
+            "required": false,
+            "description": "Block hash",
+            "schema": {
+              "$ref": "#/components/schemas/Hex32"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "First transaction of a page of up to 100. Without it the answer is the whole block, up to 5 MB",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "signatures",
+            "in": "query",
+            "required": false,
+            "description": "Whether transactions come with their keys and signatures (8 KiB each) or as summaries",
+            "schema": {
+              "enum": [
+                "0",
+                "1"
+              ],
+              "default": "0"
             }
           }
         ],
@@ -93,7 +125,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Block"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Block"
+                    },
+                    {
+                      "$ref": "#/components/schemas/BlockPage"
+                    }
+                  ]
                 }
               }
             }
@@ -110,6 +149,503 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/blocks": {
+      "get": {
+        "operationId": "getBlocks",
+        "summary": "Block headers, newest first, 50 per page",
+        "parameters": [
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "The next value of the previous page",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "blocks",
+                    "next"
+                  ],
+                  "properties": {
+                    "blocks": {
+                      "type": "array",
+                      "maxItems": 50,
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "header",
+                          "hash",
+                          "transactions",
+                          "size"
+                        ],
+                        "properties": {
+                          "header": {
+                            "$ref": "#/components/schemas/BlockHeader"
+                          },
+                          "hash": {
+                            "$ref": "#/components/schemas/Hex32"
+                          },
+                          "transactions": {
+                            "oneOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "Null if the node has pruned the block"
+                          },
+                          "size": {
+                            "oneOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 0
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "Encoded bytes; null if pruned"
+                          }
+                        }
+                      }
+                    },
+                    "next": {
+                      "oneOf": [
+                        {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Null on the last page"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      },
+      "post": {
+        "operationId": "submitBlock",
+        "summary": "Submit a mined block",
+        "description": "Served only if the operator enabled mining on this gateway.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Block"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The block is the new tip",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "accepted",
+                    "height",
+                    "tip_hash"
+                  ],
+                  "properties": {
+                    "accepted": {
+                      "type": "boolean"
+                    },
+                    "height": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "tip_hash": {
+                      "$ref": "#/components/schemas/Hex32"
+                    },
+                    "fork_choice": {
+                      "type": "boolean",
+                      "description": "Present if the block replaced a competing one"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "A competing block won",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error",
+                    "current_tip"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "current_tip": {
+                      "$ref": "#/components/schemas/Hex32"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/address": {
+      "get": {
+        "operationId": "getAddress",
+        "summary": "Balance, nonces, pending transfers and history of an address",
+        "parameters": [
+          {
+            "name": "address",
+            "in": "query",
+            "required": true,
+            "description": "The address",
+            "schema": {
+              "$ref": "#/components/schemas/Hex32"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "description": "The next value of the previous page",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]+-[0-9]+$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The address; one that was never used has a balance of 0",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "address",
+                    "tip_hash",
+                    "balance",
+                    "immature",
+                    "nonce",
+                    "next_nonce",
+                    "reserved",
+                    "pending",
+                    "history",
+                    "next"
+                  ],
+                  "properties": {
+                    "address": {
+                      "$ref": "#/components/schemas/Hex32"
+                    },
+                    "balance": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Smallest unit"
+                    },
+                    "immature": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Block rewards that cannot be spent yet"
+                    },
+                    "nonce": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Confirmed transfers sent"
+                    },
+                    "next_nonce": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "For the next transfer, after the pending ones"
+                    },
+                    "tip_hash": {
+                      "$ref": "#/components/schemas/Hex32",
+                      "description": "The newest block; the balance is the one after it"
+                    },
+                    "reserved": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "What all pending transfers of this address will take from its balance, fees included; pending lists only the newest"
+                    },
+                    "pending": {
+                      "type": "array",
+                      "maxItems": 50,
+                      "items": {
+                        "$ref": "#/components/schemas/TransactionSummary"
+                      }
+                    },
+                    "history": {
+                      "oneOf": [
+                        {
+                          "type": "array",
+                          "maxItems": 50,
+                          "items": {
+                            "$ref": "#/components/schemas/HistoryEntry"
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Newest first; null if the node does not run in archive mode"
+                    },
+                    "next": {
+                      "oneOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Null on the last page"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "502": {
+            "$ref": "#/components/responses/NodeUnavailable"
+          }
+        }
+      }
+    },
+    "/network": {
+      "get": {
+        "operationId": "getNetwork",
+        "summary": "The nodes connected to this one and the web miners per country",
+        "description": "Nodes appear without address, port or identifier. This is not the whole network.",
+        "responses": {
+          "200": {
+            "description": "The view of this node",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "self",
+                    "nodes",
+                    "last_block",
+                    "web_miners"
+                  ],
+                  "properties": {
+                    "self": {
+                      "type": "object",
+                      "required": [
+                        "place",
+                        "height",
+                        "version"
+                      ],
+                      "properties": {
+                        "place": {
+                          "oneOf": [
+                            {
+                              "$ref": "#/components/schemas/Place"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "height": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "version": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "nodes": {
+                      "type": "array",
+                      "description": "Oldest connection first",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "place",
+                          "height",
+                          "version",
+                          "inbound",
+                          "connected_secs"
+                        ],
+                        "properties": {
+                          "place": {
+                            "oneOf": [
+                              {
+                                "$ref": "#/components/schemas/Place"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "height": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "As the node last reported it, but at most one block above self: more cannot be checked"
+                          },
+                          "version": {
+                            "oneOf": [
+                              {
+                                "type": "string",
+                                "maxLength": 32
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "As the node claims it"
+                          },
+                          "inbound": {
+                            "type": "boolean",
+                            "description": "Whether the other side opened the connection"
+                          },
+                          "connected_secs": {
+                            "type": "integer",
+                            "minimum": 0
+                          }
+                        }
+                      }
+                    },
+                    "last_block": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "required": [
+                            "hash",
+                            "height",
+                            "place"
+                          ],
+                          "properties": {
+                            "hash": {
+                              "$ref": "#/components/schemas/Hex32"
+                            },
+                            "height": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "place": {
+                              "oneOf": [
+                                {
+                                  "$ref": "#/components/schemas/Place"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The tip and the node it was first heard from"
+                    },
+                    "web_miners": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "code",
+                          "country",
+                          "count"
+                        ],
+                        "properties": {
+                          "code": {
+                            "oneOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "country": {
+                            "oneOf": [
+                              {
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "count": {
+                            "type": "integer",
+                            "minimum": 0
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -259,7 +795,14 @@
                       "type": "array",
                       "maxItems": 100,
                       "items": {
-                        "$ref": "#/components/schemas/Transaction"
+                        "oneOf": [
+                          {
+                            "$ref": "#/components/schemas/Transaction"
+                          },
+                          {
+                            "$ref": "#/components/schemas/TransactionSummary"
+                          }
+                        ]
                       }
                     },
                     "next": {
@@ -306,6 +849,19 @@
             "description": "The next value of the previous page",
             "schema": {
               "$ref": "#/components/schemas/Hex32"
+            }
+          },
+          {
+            "name": "signatures",
+            "in": "query",
+            "required": false,
+            "description": "Whether transactions come with their keys and signatures (8 KiB each) or as summaries",
+            "schema": {
+              "enum": [
+                "0",
+                "1"
+              ],
+              "default": "1"
             }
           }
         ]
@@ -457,7 +1013,7 @@
     "/transaction": {
       "get": {
         "operationId": "getTransaction",
-        "summary": "Where a transaction stands",
+        "summary": "A transaction and where it stands",
         "parameters": [
           {
             "name": "hash",
@@ -667,93 +1223,6 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
-          },
-          "429": {
-            "$ref": "#/components/responses/TooManyRequests"
-          },
-          "502": {
-            "$ref": "#/components/responses/NodeUnavailable"
-          }
-        }
-      }
-    },
-    "/blocks": {
-      "post": {
-        "operationId": "submitBlock",
-        "summary": "Submit a mined block",
-        "description": "Served only if the operator enabled mining on this gateway.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/Block"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "The block is the new tip",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "accepted",
-                    "height",
-                    "tip_hash"
-                  ],
-                  "properties": {
-                    "accepted": {
-                      "type": "boolean"
-                    },
-                    "height": {
-                      "type": "integer",
-                      "minimum": 0
-                    },
-                    "tip_hash": {
-                      "$ref": "#/components/schemas/Hex32"
-                    },
-                    "fork_choice": {
-                      "type": "boolean",
-                      "description": "Present if the block replaced a competing one"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
-          "409": {
-            "description": "A competing block won",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "error",
-                    "current_tip"
-                  ],
-                  "properties": {
-                    "error": {
-                      "type": "string"
-                    },
-                    "current_tip": {
-                      "$ref": "#/components/schemas/Hex32"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "413": {
-            "$ref": "#/components/responses/TooLarge"
           },
           "429": {
             "$ref": "#/components/responses/TooManyRequests"
@@ -1103,6 +1572,15 @@
           "confirmations": {
             "type": "integer",
             "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Of the block, Unix seconds"
+          },
+          "transaction": {
+            "$ref": "#/components/schemas/Transaction",
+            "description": "Not in event streams"
           }
         }
       },
@@ -1238,6 +1716,210 @@
             "$ref": "#/components/schemas/Hex32"
           }
         }
+      },
+      "TransactionSummary": {
+        "type": "object",
+        "required": [
+          "hash",
+          "type",
+          "to",
+          "amount"
+        ],
+        "properties": {
+          "hash": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "type": {
+            "enum": [
+              "transfer",
+              "coinbase",
+              "genesis"
+            ]
+          },
+          "from": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "to": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "amount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Smallest unit"
+          },
+          "fee": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Smallest unit"
+          },
+          "nonce": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "description": "A transaction without keys and signatures. Only transfers have from, fee and nonce"
+      },
+      "HistoryEntry": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/TransactionSummary"
+          },
+          {
+            "type": "object",
+            "required": [
+              "height",
+              "position",
+              "timestamp"
+            ],
+            "properties": {
+              "height": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "position": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Position in the block"
+              },
+              "timestamp": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Unix seconds"
+              }
+            }
+          }
+        ]
+      },
+      "BlockPage": {
+        "type": "object",
+        "required": [
+          "header",
+          "hash",
+          "confirmations",
+          "size",
+          "total",
+          "transactions",
+          "next"
+        ],
+        "properties": {
+          "header": {
+            "$ref": "#/components/schemas/BlockHeader"
+          },
+          "hash": {
+            "$ref": "#/components/schemas/Hex32"
+          },
+          "confirmations": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Encoded bytes"
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Transactions in the block"
+          },
+          "transactions": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/TransactionSummary"
+                },
+                {
+                  "$ref": "#/components/schemas/Transaction"
+                }
+              ]
+            }
+          },
+          "transaction_hashes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Hex32"
+            },
+            "description": "All of them, only with offset 0: enough to check the Merkle root"
+          },
+          "next": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Offset of the next page"
+          }
+        }
+      },
+      "Place": {
+        "type": "object",
+        "required": [
+          "city",
+          "country",
+          "code",
+          "lat",
+          "lon"
+        ],
+        "properties": {
+          "city": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "country": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "code": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "ISO 3166 country code"
+          },
+          "lat": {
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lon": {
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "description": "Approximate, from DB-IP Lite. The position is that of the city"
       }
     },
     "responses": {

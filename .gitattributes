@@ -1,0 +1,4 @@
+*.sh text eol=lf
+*.wasm binary
+*.mmdb binary
+*.woff2 binary

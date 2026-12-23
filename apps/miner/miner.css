@@ -1,0 +1,29 @@
+/* The miner: the globe fills the window, the controls stand in front of it. Always night. */
+:root { color-scheme: dark; background: radial-gradient(ellipse at 70% 40%, #0a2433, #04101a 60%, #030b12) fixed; }
+.globe { position: fixed; inset: 0; z-index: -1; }
+.globe canvas { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; }
+main { padding: clamp(.5rem, 4vh, 3rem) var(--gutter) 1rem; display: grid; gap: 2rem; align-content: start; justify-items: start; }
+main:focus { outline: none; }
+.panel, .log { inline-size: min(25rem, 100%); }
+h1 { font-size: 1.35rem; }
+h2 { font-size: 1.1rem; }
+.rate { font-size: clamp(3.6rem, 9vw, 6.2rem); font-weight: 600; letter-spacing: -.055em; line-height: 1; margin-block: .5rem .4rem; white-space: nowrap; }
+.rate small { font-size: .3em; letter-spacing: -.01em; color: var(--lamp); }
+.state { color: var(--quiet); min-block-size: 3em; }
+form { display: grid; gap: 1.15rem; margin-block-start: .75rem; }
+.field input:not([type=range]) { background: #0b1d28d9; }
+.field .hint a { color: inherit; }
+input[type=range] { inline-size: 100%; min-block-size: 1.75rem; margin: 0; }
+.button.main { min-block-size: 3.2rem; font-size: 1.1rem; }
+.running .button.main { background: transparent; color: var(--lamp); }
+.session { margin: .6rem 0 0; }
+.session > div { display: flex; justify-content: space-between; gap: 1rem; padding: .45rem 0; border-block-end: 1px solid #24465799; }
+.session dt { color: var(--quiet); }
+.session dd { margin: 0; text-align: end; font-weight: 600; }
+.found { list-style: none; margin: 0; padding: 0; max-block-size: 14rem; overflow-y: auto; }
+.found li { display: flex; justify-content: space-between; gap: 1rem; padding: .45rem 0; border-block-end: 1px solid #24465799; }
+.found li:first-child { animation: found 1.6s ease-out; }
+@keyframes found { from { background: #ffb93866; } }
+/* The globe lies beside the controls, or behind their upper part on a narrow window. */
+@media (width < 52rem) { .panel, .log { background: linear-gradient(#04101a99, #04101ae6); border-radius: 1rem; padding: 1.1rem; backdrop-filter: blur(3px); inline-size: 100%; } main { padding-block-start: 38vh; } }
+@media (width >= 52rem) and (height >= 60rem) { main { align-content: center; } }

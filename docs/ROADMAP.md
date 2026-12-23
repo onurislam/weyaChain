@@ -74,7 +74,7 @@ Design: [design note 0002](architecture/design/0002-storage-state-root-node.md).
 
 - [x] Embedded redb database with separate block, state and index tables; one atomic write per block.
 - [x] No replay at startup; integrity checks against the stored state root and account digest. Full replay on demand (`STARTUP_VERIFY=replay`, `validate`).
-- [x] State root in every block header (sparse Merkle tree, protocol version 3) and tip-state proofs at `/api/state-proof`.
+- [x] State root in every block header (sparse Merkle tree, protocol version 3) and tip-state proofs at `/state-proof`.
 - [x] History modes `archive`, `full` and `pruned`, with `db prune`.
 - [x] Crash safety: fault injection at every write step and a `kill -9` smoke test.
 - [x] Process split into `node`, `gateway` and `miner`.
@@ -90,16 +90,19 @@ Design: [design note 0002](architecture/design/0002-storage-state-root-node.md).
 - [x] CORS policy, connection limits and token-protected operator routes for the public `gateway`.
 - [ ] TLS on a real domain. The Coolify deployment is ready (`docs/DEPLOY.md`) but not installed.
 - [x] Versioned API description (OpenAPI) and live updates for new blocks and transaction status.
-- [ ] Four separate web apps instead of one shared page set:
-  - [ ] Explorer: blocks, transactions, addresses.
-  - [ ] Wallet: keys, balance, sending. No other app touches keys.
-  - [ ] Web miner: browser mining with a world map of network connections.
-  - [ ] Nodes: which nodes are connected and from where, at country or city level. IP addresses are not shown.
+- [x] Four separate web apps instead of one shared page set (ADR-0012):
+  - [x] Explorer: blocks, transactions, addresses.
+  - [x] Wallet: keys, balance, sending. No other app touches keys.
+  - [x] Web miner: browser mining with a world map of network connections.
+  - [x] Nodes: which nodes are connected and from where, at country or city level. IP addresses are not shown.
 - [ ] Light client: header sync in the browser so state proofs no longer trust the node's tip; proofs for past heights.
-- [ ] Wallet: HD keys and mnemonic phrases, multiple accounts, hardware wallet support.
-- [ ] Wallet security: CSP, subresource integrity, phishing protection, security review.
+- [x] Wallet: 24 recovery words, encrypted storage on the device, automatic lock.
+- [ ] Wallet: multiple accounts, hardware wallet support.
+- [x] Content security policy for every app; the wallet has an origin of its own.
+- [ ] Wallet security: phishing protection, independent security review.
 - [ ] Fee estimation and transaction replacement. The API already returns the next nonce with pending transfers counted.
-- [ ] Explorer backed by an indexer (address history, transaction search, statistics). The database already writes the indexes.
+- [x] Address history and transaction search in the Explorer, from the node's own indexes.
+- [ ] Statistics over the whole chain, which would need a separate indexer.
 - [ ] Decide whether browser mining stays meaningful next to GPUs and ASICs, and whether a pool protocol is needed.
 - [ ] Testnet faucet service with abuse protection. The dev faucet seed is never enabled outside devnet.
 

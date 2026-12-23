@@ -4,7 +4,7 @@
 use crate::{NodeState, pool};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use weyachain::{Chain, Transaction};
+use weyachain::{Address, Chain, Transaction};
 
 /// Tip hash, pool size and newest pool entry. Every change of the pool alters one of them:
 /// accepted transactions go to the end, and others only leave the pool with a new tip.
@@ -56,8 +56,28 @@ impl View {
         })
     }
 
-    pub fn is_pending(&self, hash: &[u8; 32]) -> bool {
-        self.positions().contains_key(hash)
+    pub fn pending(&self, hash: &[u8; 32]) -> Option<&Transaction> {
+        self.positions().get(hash).map(|at| &self.pool[*at])
+    }
+
+    /// How many pending transfers an address sent, what they take from its balance, and all that
+    /// it sent or receives.
+    pub fn pending_of(&self, address: &Address) -> (u64, u64, Vec<&Transaction>) {
+        let touches = |tx: &&Transaction| {
+            tx.as_transfer()
+                .is_some_and(|t| t.from == *address || t.to == *address)
+        };
+        let all: Vec<_> = self.pool.iter().filter(touches).collect();
+        let own = all.iter().filter_map(|tx| tx.as_transfer());
+        let (count, reserved) =
+            own.filter(|t| t.from == *address)
+                .fold((0, 0_u64), |(count, sum), t| {
+                    (
+                        count + 1,
+                        sum.saturating_add(t.amount).saturating_add(t.fee),
+                    )
+                });
+        (count, reserved, all)
     }
 
     /// The transactions behind `after` (from the start without one), and the hash to continue

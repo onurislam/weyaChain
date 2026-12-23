@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>WeyaChain Nodes</title>
+  <meta name="description" content="The nodes of WeyaChain on the globe: where they are, how far they are and since when.">
+  <link rel="icon" href="/shared/icon.svg">
+  <link rel="preload" href="/shared/fonts/familjen-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/shared/base.css">
+  <link rel="stylesheet" href="/nodes.css">
+  <script type="module" src="/nodes.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="bar">
+    <a class="brand" href="/"><img src="/shared/icon.svg" alt="">WeyaChain</a>
+    <nav aria-label="WeyaChain apps"></nav>
+    <p class="link" role="status">Connecting</p>
+  </header>
+  <main id="main" tabindex="-1">
+    <div id="globe" class="globe"></div>
+    <section class="board" aria-labelledby="title">
+      <h1 id="title">Nodes</h1>
+      <p id="summary" class="summary" role="status">Looking for nodes</p>
+      <div class="field filter"><label for="country">Country</label><select id="country"><option value="">All countries</option></select></div>
+      <ul id="list" class="list"></ul>
+      <p id="miners" class="quiet"></p>
+      <p class="quiet small">These are the nodes connected to this one, not the whole network. Places are approximate and often wrong for rented servers.</p>
+    </section>
+  </main>
+  <footer class="foot"><a href="https://db-ip.com">IP Geolocation by DB-IP</a><a href="https://github.com/onurislam/weyaChain/blob/main/docs/DEPLOY.md">Run a node</a><a href="https://github.com/onurislam/weyaChain">Source code</a></footer>
+  <noscript>This page reads the network in your browser and needs JavaScript.</noscript>
+</body>
+</html>

@@ -4,6 +4,7 @@ pub mod chain;
 pub mod crypto;
 pub mod encoding;
 pub mod headers;
+pub mod search;
 pub mod state;
 pub mod transaction;
 

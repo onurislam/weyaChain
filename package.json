@@ -1,7 +1,7 @@
 {
-  "name": "weyachain-web",
+  "name": "weyachain-apps",
   "private": true,
-  "description": "Browser client tests for WeyaChain",
+  "description": "Tests of the WeyaChain web apps",
   "license": "AGPL-3.0-only",
   "repository": {
     "type": "git",
@@ -9,12 +9,8 @@
   },
   "type": "module",
   "scripts": {
-    "test:wallet-consensus": "node web/tests/wallet-consensus.test.js",
-    "test:wallet-module": "node web/tests/weya-core.test.js",
-    "test:wallet-backup": "node web/tests/wallet-backup.test.js",
-    "test:state-proof": "node web/tests/state-proof.test.js",
-    "test:api-transfer": "node web/tests/api-transfer-smoke.js",
-    "test": "npm run test:wallet-consensus && npm run test:wallet-module && npm run test:wallet-backup && npm run test:state-proof && node web/tests/coin-format.test.js && node web/tests/confirmations.test.js && npm run check:web",
-    "check:web": "node --check web/app.js && node --check web/weya-core.js && node --check web/wallet-backup.js && node --check web/miner-worker.js && node --check web/state-proof.js && node --check web/confirmations.js"
+    "test": "node --test \"tests/web/*.test.js\" && npm run check:apps",
+    "check:apps": "node scripts/check-apps.mjs",
+    "test:api-transfer": "node tests/web/api-transfer-smoke.js"
   }
 }

@@ -6,9 +6,11 @@ use crate::events::{self, Event, Hub};
 use crate::http::{self, Cors, ReadError, SlotGuard, Slots, error_body, write_response};
 use crate::httpc;
 use crate::metrics;
+use crate::places::{Place, Places};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -40,6 +42,8 @@ pub struct GatewayConfig {
     pub max_per_client: usize,
     /// Where to serve metrics; never the public address.
     pub metrics_listen: Option<SocketAddr>,
+    /// MMDB file with the countries of IP addresses, to count web miners per country.
+    pub places_db: Option<PathBuf>,
 }
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -101,6 +105,7 @@ pub fn config_from(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> R<G
             .map(|v| v.parse())
             .transpose()
             .map_err(|_| "gateway metrics address must be host:port")?,
+        places_db: pick("places", "PLACES_DB").map(PathBuf::from),
     })
 }
 
@@ -110,6 +115,9 @@ const PUBLIC_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/health", false),
     ("GET", "/status", false),
     ("GET", "/block", false),
+    ("GET", "/blocks", false),
+    ("GET", "/address", false),
+    ("GET", "/network", false),
     ("GET", "/balance", false),
     ("GET", "/nonce", false),
     ("GET", "/pending", false),
@@ -201,6 +209,64 @@ impl RateLimiter {
     }
 }
 
+/// A web miner asks for a new job at least every 30 seconds; after this it has left.
+const MINER_PATIENCE: Duration = Duration::from_secs(90);
+
+/// Browsers that mine right now, known only by address and only in memory. The public sees a
+/// number per country.
+struct WebMiners {
+    places: Places,
+    seen: Mutex<HashMap<IpAddr, (Instant, Option<Place>)>>,
+}
+
+impl WebMiners {
+    fn new(places_db: Option<PathBuf>) -> WebMiners {
+        WebMiners {
+            places: Places::new(places_db),
+            seen: Mutex::default(),
+        }
+    }
+
+    fn note(&self, client: IpAddr, address: IpAddr, now: Instant) {
+        let mut seen = self.seen.lock().unwrap();
+        if let Some(known) = seen.get_mut(&client) {
+            known.0 = now;
+            return;
+        }
+        Self::forget_gone(&mut seen, now);
+        if seen.len() < MAX_TRACKED_CLIENTS {
+            seen.insert(client, (now, self.places.lookup(address)));
+        }
+    }
+
+    fn forget_gone(seen: &mut HashMap<IpAddr, (Instant, Option<Place>)>, now: Instant) {
+        seen.retain(|_, (at, _)| now.saturating_duration_since(*at) < MINER_PATIENCE);
+    }
+
+    /// Miners per country, the largest number first. `code` is null where it is unknown.
+    fn per_country(&self, now: Instant) -> serde_json::Value {
+        let mut seen = self.seen.lock().unwrap();
+        Self::forget_gone(&mut seen, now);
+        let mut counts: HashMap<(Option<&String>, Option<&String>), u64> = HashMap::new();
+        for (_, place) in seen.values() {
+            let place = place.as_ref();
+            let key = (
+                place.and_then(|p| p.code.as_ref()),
+                place.and_then(|p| p.country.as_ref()),
+            );
+            *counts.entry(key).or_default() += 1;
+        }
+        let mut counts: Vec<_> = counts.into_iter().collect();
+        counts.sort_by_key(|(key, count)| (std::cmp::Reverse(*count), *key));
+        counts
+            .into_iter()
+            .map(|((code, country), count)| {
+                serde_json::json!({"code": code, "country": country, "count": count})
+            })
+            .collect()
+    }
+}
+
 /// The event streams of all clients, fed by one stream from the node.
 struct Live {
     hub: Hub,
@@ -285,7 +351,9 @@ impl TransactionWatch {
         if !matches!(response.status, 200 | 404) || response.body == self.last {
             return None;
         }
-        let status: serde_json::Value = serde_json::from_slice(&response.body).ok()?;
+        let mut status: serde_json::Value = serde_json::from_slice(&response.body).ok()?;
+        // Whoever watches a transaction knows it, and it is 8 KiB.
+        status.as_object_mut()?.remove("transaction");
         self.done = status["confirmations"].as_u64() >= Some(crate::CONFIRMATIONS_REQUIRED);
         self.last = response.body;
         Some(format!("event: transaction\ndata: {status}\n\n"))
@@ -316,15 +384,25 @@ fn client_address(request: &http::Request, peer: IpAddr, trust_proxy: bool) -> I
     peer
 }
 
-fn handle(
-    mut stream: TcpStream,
-    mut slot: SlotGuard,
-    config: &GatewayConfig,
-    limiter: &Mutex<RateLimiter>,
-    live: &Live,
-    metrics: &metrics::Gateway,
-    large: &Slots,
-) {
+/// What all connections of a gateway share.
+struct Shared {
+    config: GatewayConfig,
+    limiter: Mutex<RateLimiter>,
+    live: Live,
+    metrics: Arc<metrics::Gateway>,
+    large: Slots,
+    miners: WebMiners,
+}
+
+fn handle(mut stream: TcpStream, mut slot: SlotGuard, shared: &Shared) {
+    let Shared {
+        config,
+        limiter,
+        live,
+        metrics,
+        large,
+        miners,
+    } = shared;
     let peer = stream
         .peer_addr()
         .map(|a| a.ip())
@@ -338,6 +416,7 @@ fn handle(
     };
     let origin = read.as_ref().ok().and_then(|h| h.request.header("origin"));
     let cors = config.cors.headers(origin);
+    let from_browser = origin.is_some();
     let label = read.as_ref().map_or("other", |head| {
         let target = unversioned(&head.request.target);
         route_label(target.split('?').next().unwrap_or("/"))
@@ -371,7 +450,8 @@ fn handle(
             return;
         }
     };
-    let client = limit_key(client_address(&head.request, peer, config.trust_proxy));
+    let address = client_address(&head.request, peer, config.trust_proxy);
+    let client = limit_key(address);
     if config.trust_proxy && !slot.claim(client) {
         return refuse(stream, 429, "too many connections", retry);
     }
@@ -457,7 +537,21 @@ fn handle(
         body,
         Duration::from_secs(10),
     ) {
-        Ok(response) => reply(&mut stream, response.status, &response.body, ""),
+        Ok(mut response) => {
+            // Only browsers send an origin.
+            if route == "/mining-job" && response.status == 200 && from_browser {
+                miners.note(client, address, Instant::now());
+            }
+            if route == "/network"
+                && let Ok(mut view) = serde_json::from_slice::<serde_json::Value>(&response.body)
+                && let Some(view_fields) = view.as_object_mut()
+            {
+                let count = miners.per_country(Instant::now());
+                view_fields.insert("web_miners".to_owned(), count);
+                response.body = view.to_string().into_bytes();
+            }
+            reply(&mut stream, response.status, &response.body, "")
+        }
         Err(error) => {
             eprintln!("gateway: upstream {} failed: {error}", config.upstream);
             reply(&mut stream, 502, &error_body("node unavailable"), "")
@@ -472,6 +566,7 @@ pub fn serve(listener: TcpListener, metrics_listener: Option<TcpListener>, confi
     let live = Live::new(config.upstream.clone());
     let large = Slots::new(http::MAX_LARGE_BODIES, 1);
     let metrics = Arc::new(metrics::Gateway::default());
+    let miners = WebMiners::new(config.places_db.clone());
     if let Some(listener) = metrics_listener {
         let (metrics, slots, streams) = (Arc::clone(&metrics), slots.clone(), live.streams.clone());
         std::thread::spawn(move || {
@@ -491,8 +586,16 @@ pub fn serve(listener: TcpListener, metrics_listener: Option<TcpListener>, confi
             })
         });
     }
+    let shared = Shared {
+        config,
+        limiter,
+        live,
+        metrics,
+        large,
+        miners,
+    };
     http::serve(listener, slots, move |stream, slot| {
-        handle(stream, slot, &config, &limiter, &live, &metrics, &large)
+        handle(stream, slot, &shared)
     });
 }
 
@@ -560,6 +663,7 @@ mod tests {
             max_connections: 100,
             max_per_client: 100,
             metrics_listen: None,
+            places_db: Some(crate::places::tests::test_file()),
         };
         tweak(&mut config);
         std::thread::spawn(move || serve(listener, None, config));
@@ -584,6 +688,9 @@ mod tests {
             "/transaction",
             "/health",
             "/pool-status",
+            "/blocks",
+            "/address",
+            "/network",
         ] {
             assert!(route_allowed("GET", route, false), "{route}");
         }
@@ -823,6 +930,65 @@ mod tests {
             assert_eq!(call(&gateway, method, target, b"").0, 404, "{target}");
         }
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// One request as a browser behind a proxy sends it.
+    fn browse(addr: &str, target: &str, client: &str, origin: &str) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        write!(
+            stream,
+            "GET {target} HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: {client}\r\n{origin}Connection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        text.split_once("\r\n\r\n").unwrap().1.to_owned()
+    }
+
+    #[test]
+    fn browsers_that_mine_are_counted_per_country() {
+        let (node, _) = fake_node();
+        let gateway = start(node, |c| {
+            c.allow_mining = true;
+            c.trust_proxy = true;
+        });
+        let origin = "Origin: https://miner.example\r\n";
+        for client in ["10.213.7.12", "10.213.7.12", "10.213.7.11", "127.0.0.9"] {
+            browse(&gateway, "/v1/mining-job?address=aa", client, origin);
+        }
+        browse(&gateway, "/v1/mining-job?address=aa", "127.0.0.8", origin);
+        browse(&gateway, "/v1/mining-job?address=aa", "192.0.2.1", origin);
+        // a miner that is not a web page
+        browse(&gateway, "/v1/mining-job?address=aa", "10.213.7.13", "");
+        let body = browse(&gateway, "/v1/network", "192.0.2.9", origin);
+        let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let expected = serde_json::json!([
+            {"code": "IS", "country": "Iceland", "count": 2},
+            {"code": null, "country": null, "count": 1},
+            {"code": "BR", "country": "Brazil", "count": 1},
+            {"code": "TR", "country": "Türkiye", "count": 1},
+        ]);
+        assert_eq!(view["web_miners"], expected);
+        assert!(view["upstream_saw"].as_str().unwrap().contains("/network"));
+        assert!(
+            !body.contains("10.213") && !body.contains("127.0.0"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn a_web_miner_that_stops_asking_is_forgotten() {
+        let miners = WebMiners::new(None);
+        let start = Instant::now();
+        let ip = |last| IpAddr::from([192, 0, 2, last]);
+        miners.note(ip(1), ip(1), start);
+        miners.note(ip(2), ip(2), start);
+        let later = start + Duration::from_secs(60);
+        miners.note(ip(1), ip(1), later);
+        assert_eq!(miners.per_country(later)[0]["count"], 2);
+        let gone = start + MINER_PATIENCE;
+        assert_eq!(miners.per_country(gone)[0]["count"], 1);
+        assert_eq!(miners.seen.lock().unwrap().len(), 1);
     }
 
     #[test]

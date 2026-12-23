@@ -3,7 +3,7 @@
 // the final database agrees with the stored state. Needs the compose devnet (COMPOSE_PROJECT_NAME if
 // the project is not the default one).
 const { execFileSync } = require('node:child_process');
-const base = process.env.API_BASE || 'http://127.0.0.1:8080/api';
+const base = process.env.API_BASE || 'http://127.0.0.1:8080';
 const ROUNDS = Number(process.env.ROUNDS || 15);
 const MINER = '11'.repeat(32);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

@@ -18,9 +18,15 @@ thiserror = "2"
 num-bigint = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+maxminddb = "0.34.1"
 rand = "0.8"
 redb = "5.0.1"
 snow = "0.9"
+
+[features]
+# What each WebAssembly module exports, see scripts/build-wasm.sh.
+wallet-module = []
+search-module = []
 
 [[bin]]
 name = "weyachain-node"
@@ -34,7 +40,7 @@ opt-level = 3
 debug-assertions = false
 overflow-checks = false
 
-# web/weya-core.wasm, see scripts/build-wasm.sh
+# apps/wallet/weya-core.wasm
 [profile.wasm]
 inherits = "release"
 opt-level = "s"
@@ -42,3 +48,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# apps/miner/weya-search.wasm
+[profile.wasm-search]
+inherits = "wasm"
+opt-level = 3

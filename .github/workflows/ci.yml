@@ -45,7 +45,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Wallet vectors, state proofs, syntax checks
+      - name: Vectors, state proofs, app modules
         run: npm test
 
   docker:
@@ -56,5 +56,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Build image
         run: docker build --tag weyachain:ci .
-      - name: Browser module matches the sources
+      - name: Build the web apps
+        run: for app in explorer wallet miner nodes; do docker build --tag "weyachain-$app:ci" --file apps/Dockerfile --target "$app" .; done
+      - name: Browser modules match the sources
         run: sh scripts/build-wasm.sh --check

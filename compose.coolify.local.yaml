@@ -1,5 +1,5 @@
 # Runs compose.coolify.yaml on this machine with a devnet chain, for scripts/live-gateway-smoke.cjs:
-#   docker compose -p weya-gateway-check -f compose.coolify.yaml -f compose.coolify.local.yaml up -d --build
+#   API_URL=http://127.0.0.1:8085/v1/ docker compose -p weya-gateway-check -f compose.coolify.yaml -f compose.coolify.local.yaml up -d --build
 services:
   node:
     environment:
@@ -11,3 +11,7 @@ services:
   gateway:
     ports:
       - "127.0.0.1:8085:8080"
+  explorer: { ports: ["127.0.0.1:8095:8080"] }
+  wallet: { ports: ["127.0.0.1:8096:8080"] }
+  web-miner: { ports: ["127.0.0.1:8097:8080"] }
+  nodes: { ports: ["127.0.0.1:8098:8080"] }

@@ -1,19 +1,31 @@
+# The devnet: three nodes, a gateway and the four web apps, all on this machine only.
+# See docs/DEVNET.md.
+x-node: &node
+  build: .
+  image: weyachain-node:local
+x-app-addresses: &app-addresses
+  API_URL: http://127.0.0.1:8084/v1/
+  EXPLORER_URL: http://127.0.0.1:8090/
+  WALLET_URL: http://127.0.0.1:8091/
+  MINER_URL: http://127.0.0.1:8092/
+  NODES_URL: http://127.0.0.1:8093/
+
 services:
   node:
-    build: .
-    image: weyachain-node:local
+    <<: *node
     container_name: weyachain-node
     environment:
-      CHAIN_DATA: /data/chain.json
       DEV_FAUCET_SEED: local-test-seed-v1
+      # reachable by the other containers and, on 127.0.0.1, by this machine
       ALLOW_REMOTE_API: "1"
-      # reachable by the gateway and miner containers (not published to the host)
       RPC_BIND: 0.0.0.0:8081
       PEER_BIND: 0.0.0.0:9090
       PEER_ADVERTISE: primary-peer:9090
       PEER_SEEDS: node-peer:9090,node-peer-2:9090
+      # the wallet and the explorer show histories from this node
+      PRUNING: archive
     ports:
-      - "127.0.0.1:8080:80"
+      - "127.0.0.1:8080:8081"
       - "127.0.0.1:19090:9090"
     volumes:
       - weya-devnet-v5-node:/data
@@ -22,43 +34,35 @@ services:
         aliases:
           - primary-peer
   node-peer:
-    build: .
-    image: weyachain-node:local
+    <<: *node
     container_name: weyachain-node-peer
     ports:
-      - "127.0.0.1:8082:80"
+      - "127.0.0.1:8082:8081"
     environment:
-      CHAIN_DATA: /data/chain.json
       ALLOW_REMOTE_API: "1"
+      RPC_BIND: 0.0.0.0:8081
       PEER_BIND: 0.0.0.0:9090
       PEER_ADVERTISE: node-peer:9090
       PEER_SEEDS: primary-peer:9090
     volumes:
       - weya-devnet-v5-peer-1:/data
-    networks:
-      - default
   node-peer-2:
-    image: weyachain-node:local
+    <<: *node
     container_name: weyachain-node-peer-2
     ports:
-      - "127.0.0.1:8083:80"
+      - "127.0.0.1:8083:8081"
     environment:
-      CHAIN_DATA: /data/chain.json
       ALLOW_REMOTE_API: "1"
+      RPC_BIND: 0.0.0.0:8081
       PEER_BIND: 0.0.0.0:9090
       PEER_ADVERTISE: node-peer-2:9090
       PEER_SEEDS: primary-peer:9090
     volumes:
       - weya-devnet-v5-peer-2:/data
-    networks:
-      - default
-  # Process split (docker compose --profile split up): the gateway is the only public entry,
-  # it forwards a whitelist of routes to the node over RPC and rate-limits clients.
+  # The only public entry in a deployment: it forwards a whitelist of routes and limits clients.
   gateway:
-    image: weyachain-node:local
-    profiles: ["split"]
+    <<: *node
     container_name: weyachain-gateway
-    entrypoint: ["/usr/local/bin/weyachain-node"]
     command: ["gateway"]
     environment:
       GATEWAY_BIND: 0.0.0.0:8080
@@ -70,12 +74,33 @@ services:
       - "127.0.0.1:8084:8080"
     depends_on:
       - node
+
+  explorer:
+    build: { context: ., dockerfile: apps/Dockerfile, target: explorer }
+    image: weyachain-explorer:local
+    environment: *app-addresses
+    ports: ["127.0.0.1:8090:8080"]
+  wallet:
+    build: { context: ., dockerfile: apps/Dockerfile, target: wallet }
+    image: weyachain-wallet:local
+    environment: *app-addresses
+    ports: ["127.0.0.1:8091:8080"]
+  web-miner:
+    build: { context: ., dockerfile: apps/Dockerfile, target: miner }
+    image: weyachain-web-miner:local
+    environment: *app-addresses
+    ports: ["127.0.0.1:8092:8080"]
+  nodes:
+    build: { context: ., dockerfile: apps/Dockerfile, target: nodes }
+    image: weyachain-nodes:local
+    environment: *app-addresses
+    ports: ["127.0.0.1:8093:8080"]
+
   # docker compose --profile mining up miner: a standalone miner that only talks RPC.
   miner:
-    image: weyachain-node:local
+    <<: *node
     profiles: ["mining"]
     container_name: weyachain-miner
-    entrypoint: ["/usr/local/bin/weyachain-node"]
     command: ["miner"]
     environment:
       NODE_RPC: node:8081
