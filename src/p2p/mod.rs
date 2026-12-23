@@ -40,6 +40,8 @@ const MAX_ADDRESSES_PER_PEER: usize = 100;
 /// The built-in names are asked when fewer known addresses than this work.
 const ENOUGH_ADDRESSES: usize = 3;
 const DNS_INTERVAL: Duration = Duration::from_secs(300);
+/// Pause after no name could be resolved, for example before the network is up.
+const DNS_RETRY: Duration = Duration::from_secs(15);
 const MAX_ADDRESSES_PER_NAME: usize = 100;
 /// Messages per second a peer may sustain, and the burst it may send.
 const RATE_PER_SECOND: f64 = 100.0;
@@ -124,6 +126,8 @@ pub struct Peer {
     conn: Arc<SecureConn>,
     /// Encoded transactions for this peer, sent at a pace it accepts.
     relay: SyncSender<Arc<Vec<u8>>>,
+    /// Requests of the sync. It has one thread for all peers, which must not wait for a socket.
+    requests: Sender<Vec<u8>>,
     info: Mutex<PeerInfo>,
     score: AtomicI32,
     connected: Instant,
@@ -521,19 +525,26 @@ impl Net {
         }
     }
 
-    /// Adds every address behind the built-in names, if the known ones do not suffice.
-    fn ask_dns(&self) {
-        if self.addrbook.lock().unwrap().working() >= ENOUGH_ADDRESSES {
-            return;
+    /// Adds every address behind the built-in names, if the known ones do not suffice. Returns
+    /// how long to wait before the next time.
+    fn ask_dns(&self) -> Duration {
+        let enough = self.addrbook.lock().unwrap().working() >= ENOUGH_ADDRESSES;
+        if enough || self.cfg.dns_seeds.is_empty() {
+            return Duration::ZERO;
         }
+        let mut wait = DNS_RETRY;
         for name in &self.cfg.dns_seeds {
             match name.to_socket_addrs() {
-                Ok(found) => found
-                    .take(MAX_ADDRESSES_PER_NAME)
-                    .for_each(|addr| self.add_addr(&addr.to_string())),
+                Ok(found) => {
+                    for addr in found.take(MAX_ADDRESSES_PER_NAME) {
+                        self.add_addr(&addr.to_string());
+                        wait = DNS_INTERVAL;
+                    }
+                }
                 Err(error) => eprintln!("p2p: cannot resolve {name}: {error}"),
             }
         }
+        wait
     }
 
     fn dial_candidates(&self) -> Vec<String> {
@@ -563,14 +574,13 @@ impl Net {
     }
 
     fn dial_loop(self: Arc<Self>) {
-        let mut dns_asked: Option<Instant> = None;
+        let mut next_dns = Instant::now();
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
                 break;
             }
-            if dns_asked.is_none_or(|at| at.elapsed() >= DNS_INTERVAL) {
-                dns_asked = Some(Instant::now());
-                self.ask_dns();
+            if next_dns <= Instant::now() {
+                next_dns = Instant::now() + self.ask_dns();
             }
             self.addrbook.lock().unwrap().save();
             let wanted = self.cfg.max_outbound.saturating_sub(self.outbound_count());
@@ -686,6 +696,7 @@ impl Net {
         }
         conn.set_idle_timeout(IDLE_TIMEOUT);
         let (relay, relayed) = sync_channel::<Arc<Vec<u8>>>(MAX_RELAY_QUEUE);
+        let (requests, requested) = channel::<Vec<u8>>();
         let peer = Arc::new(Peer {
             number: self.connections.fetch_add(1, Ordering::Relaxed),
             id: conn.remote,
@@ -694,6 +705,7 @@ impl Net {
             dial_addr: dial_addr.clone(),
             conn: Arc::clone(&conn),
             relay,
+            requests,
             info: Mutex::new(PeerInfo {
                 version: plain_version(their_hello.version.as_deref()),
                 height: their_hello.height,
@@ -751,7 +763,16 @@ impl Net {
         }
         {
             let conn = Arc::clone(&conn);
-            // Ends when the peer is gone and with it the sending side of the queue.
+            // Both end when the peer is gone and with it the sending side of the queue.
+            let requester = Arc::clone(&conn);
+            std::thread::spawn(move || {
+                for bytes in requested {
+                    if requester.send(&bytes).is_err() {
+                        requester.shutdown();
+                        break;
+                    }
+                }
+            });
             std::thread::spawn(move || {
                 for bytes in relayed {
                     if conn.send(&bytes).is_err() {
@@ -1127,12 +1148,17 @@ impl Session {
                 let Some(height) = guard.chain.height_of(hash) else {
                     break;
                 };
-                // The answer ends at a body this node no longer has. If that leaves nothing, the
-                // peer asks someone else.
-                let Some(block) = crate::stored_block(&guard.chain, &self.net.chain_path, height)
-                    .map_err(|e| fault(0, e))?
-                else {
-                    break;
+                // The answer ends at a body this node no longer has or cannot read. If that leaves
+                // nothing, the peer asks someone else. It always gets an answer, because it
+                // matches answers to requests by their order.
+                let stored = crate::stored_block(&guard.chain, &self.net.chain_path, height);
+                let block = match stored {
+                    Ok(Some(block)) => block,
+                    Ok(None) => break,
+                    Err(error) => {
+                        eprintln!("p2p: cannot read block {height}: {error}");
+                        break;
+                    }
                 };
                 let left = room.checked_sub(block.encoded_len());
                 if left.is_none() && !blocks.is_empty() {
@@ -1737,6 +1763,8 @@ mod tests {
 
     enum Reply {
         Answer,
+        /// From this request on it is on the other chain.
+        Switch(Box<Chain>),
         Ignore,
         Leave,
     }
@@ -1749,10 +1777,20 @@ mod tests {
     ) {
         let conn = raw_peer_with_work(&target.net, chain, chain.cumulative_work()).unwrap();
         conn.set_idle_timeout(Duration::from_secs(20));
-        let chain = chain.clone();
+        let mut chain = chain.clone();
         std::thread::spawn(move || {
             while let Ok(bytes) = conn.recv() {
                 let message = Message::decode(&bytes).unwrap();
+                if !matches!(
+                    message,
+                    Message::GetHeaders { .. } | Message::GetBlocks { .. }
+                ) {
+                    continue;
+                }
+                let decision = decide(&message);
+                if let Reply::Switch(other) = &decision {
+                    chain = (**other).clone();
+                }
                 let reply = match &message {
                     Message::GetHeaders { locator, max } => Message::Headers {
                         headers: chain
@@ -1768,8 +1806,8 @@ mod tests {
                     },
                     _ => continue,
                 };
-                match decide(&message) {
-                    Reply::Answer => drop(conn.send(&reply.encode())),
+                match decision {
+                    Reply::Answer | Reply::Switch(_) => drop(conn.send(&reply.encode())),
                     Reply::Ignore => {}
                     Reply::Leave => return conn.shutdown(),
                 }
@@ -1847,6 +1885,100 @@ mod tests {
         assert_eq!(a.net.peer_count(), 1, "the silent peer was disconnected");
         assert_eq!(a.net.summaries()["bans"], serde_json::json!([]));
         assert_eq!(a.net.summaries()["peers"][0]["score"], 0);
+        a.net.stop();
+    }
+
+    /// Several requests are open, so whatever happens to one must not be blamed on the others.
+    #[test]
+    fn one_stall_or_one_lost_answer_costs_neither_the_connection_nor_points() {
+        let base = base_chain("net-stall", &Keypair::from_seed([7; 32]));
+        let mut long = base.clone();
+        extend_past(&mut long, 100, 1);
+        for lost in [false, true] {
+            let a = node(base.clone(), &[], patient_for(Duration::from_millis(600)));
+            let mut count = 0;
+            fake_peer(&a, &long, move |message| {
+                count += usize::from(requested(message) > 0);
+                if count == 3 && requested(message) > 0 {
+                    if lost {
+                        return Reply::Ignore;
+                    }
+                    std::thread::sleep(Duration::from_millis(900));
+                }
+                Reply::Answer
+            });
+            wait_for("the chain", || a.height() == 100);
+            assert_eq!(a.net.peer_count(), 1, "lost: {lost}");
+            assert_eq!(a.net.summaries()["peers"][0]["score"], 0, "lost: {lost}");
+            a.net.stop();
+        }
+    }
+
+    #[test]
+    fn a_peer_that_switches_its_tip_during_a_long_download_is_not_punished() {
+        let base = base_chain("net-switch", &Keypair::from_seed([7; 32]));
+        let mut long = base.clone();
+        let length = survey::WINDOW as u64 + 300;
+        extend_past(&mut long, length as usize, 1);
+        let mut other = long.rewound(length - 1).unwrap();
+        extend_past(&mut other, 1, 2);
+        let a = node(base, &[], |_| {});
+        for _ in 0..3 {
+            let mut next = Some(Box::new(other.clone()));
+            fake_peer(&a, &long, move |message| {
+                match next.take_if(|_| requested(message) > 0) {
+                    Some(other) => Reply::Switch(other),
+                    None => Reply::Answer,
+                }
+            });
+        }
+        wait_for("the other tip", || {
+            a.tip() == other.tip_entry().unwrap().hash
+        });
+        assert_eq!(a.net.peer_count(), 3);
+        assert_eq!(a.net.summaries()["bans"], serde_json::json!([]));
+        assert_eq!(a.net.summaries()["peers"][0]["score"], 0);
+        a.net.stop();
+    }
+
+    #[test]
+    fn a_new_local_tip_during_a_survey_does_not_blame_the_peer() {
+        let params = ChainParams {
+            max_reorg_depth: 5,
+            ..PARAMS
+        };
+        let genesis = genesis_block(0, Vec::new(), &coin(), params).unwrap();
+        let version = weyachain::PROTOCOL_VERSION;
+        let base =
+            Chain::new_with_coin("net-sibling".into(), version, genesis, coin(), params).unwrap();
+        let (mut first, mut sibling) = (base.clone(), base);
+        extend_past(&mut first, 1, 1);
+        extend_past(&mut sibling, 1, 2);
+        let mut long = first.clone();
+        extend_past(&mut long, 10, 1);
+        let a = node(first, &[], |cfg| {
+            cfg.timing.settle = Duration::from_millis(1_000)
+        });
+        fake_peer(&a, &long, |_| Reply::Answer);
+        std::thread::sleep(Duration::from_millis(400));
+        a.state.lock().unwrap().chain = sibling;
+        wait_for("the peer's chain", || a.height() == 11);
+        assert_eq!(a.net.summaries()["peers"][0]["score"], 0);
+        a.net.stop();
+    }
+
+    /// One hostile peer must not hold up a switch that could be undone.
+    #[test]
+    fn a_short_chain_does_not_wait_long_for_other_surveys() {
+        let base = base_chain("net-brief", &Keypair::from_seed([7; 32]));
+        let mut long = base.clone();
+        extend_past(&mut long, 5, 1);
+        let a = node(base, &[], |_| {});
+        fake_peer(&a, &long, |_| Reply::Ignore);
+        let started = Instant::now();
+        fake_peer(&a, &long, |_| Reply::Answer);
+        wait_for("the chain", || a.height() == 5);
+        assert!(started.elapsed() < Duration::from_secs(6));
         a.net.stop();
     }
 

@@ -26,6 +26,9 @@ const STAGE_BLOCKS: usize = 256;
 const FIRST_SKIP: u64 = 64;
 /// How long a chain that we may not switch to is left alone.
 const REFUSAL_PAUSE: Duration = Duration::from_secs(600);
+/// A long answer gets this much more time: it is on its way if at least so many bytes arrive per
+/// second. The largest message limits the extra time.
+const SLOWEST_BYTES_PER_SECOND: f64 = 64.0 * 1024.0;
 const IDLE_TICK: Duration = Duration::from_millis(500);
 const BUSY_TICK: Duration = Duration::from_millis(5);
 
@@ -35,6 +38,8 @@ pub struct Timing {
     pub answer: Duration,
     /// How long a complete survey waits for the others.
     pub survey: Duration,
+    /// The same if the chain is so short that a better one could still replace it.
+    pub brief: Duration,
     /// How long the node looks for more peers before it installs what it could not undo.
     pub settle: Duration,
 }
@@ -44,6 +49,7 @@ impl Default for Timing {
         Timing {
             answer: Duration::from_secs(20),
             survey: Duration::from_secs(60),
+            brief: Duration::from_secs(2),
             settle: Duration::from_secs(10),
         }
     }
@@ -89,7 +95,9 @@ struct Link {
     slow: bool,
     not_before: Option<Instant>,
     next_request: Instant,
-    last_answer: Instant,
+    /// When it began to work on its oldest open request, and how much it had sent by then.
+    busy_since: Instant,
+    bytes_then: u64,
     misses: u32,
     /// It did not have a block, so it is not asked for blocks below this height.
     skip_until: u64,
@@ -115,7 +123,6 @@ enum Wanted {
 
 struct Request {
     link: u64,
-    sent: Instant,
     wanted: Wanted,
 }
 
@@ -255,6 +262,9 @@ impl Syncer {
         let Some(link) = self.links.get_mut(&number) else {
             return;
         };
+        if !self.requests.values().any(|request| request.link == number) {
+            link.restart_clock(Instant::now());
+        }
         self.last_request += 1;
         let (id, now) = (self.last_request, Instant::now());
         let kind = match wanted {
@@ -265,15 +275,13 @@ impl Syncer {
             id,
             Request {
                 link: number,
-                sent: now,
                 wanted,
             },
         );
         link.next_request = now + REQUEST_INTERVAL;
         link.peer.expected.lock().unwrap().push_back((kind, id));
-        if link.peer.conn.send(&message.encode()).is_err() {
-            link.peer.conn.shutdown();
-        }
+        // Fails only if the connection is gone; then `Left` follows.
+        link.peer.requests.send(message.encode()).ok();
     }
 
     fn penalize(&self, number: u64, points: i32, reason: &str) {
@@ -284,18 +292,17 @@ impl Syncer {
 
     fn drop_late_requests(&mut self, now: Instant) {
         let patience = self.net.cfg.timing.answer;
-        let late: Vec<u64> = self
-            .requests
-            .iter()
-            .filter(|(_, request)| {
-                // A peer answers one request after the other.
-                let link = self.links.get(&request.link);
-                let since = link.map_or(request.sent, |link| link.last_answer.max(request.sent));
-                now.duration_since(since) > patience
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in late {
+        // A peer answers one request after the other, so only the oldest one can be late.
+        let mut oldest: HashMap<u64, u64> = HashMap::new();
+        for (id, request) in &self.requests {
+            let first = oldest.entry(request.link).or_insert(*id);
+            *first = (*first).min(*id);
+        }
+        for (number, id) in oldest {
+            let link = self.links.get(&number);
+            if link.is_some_and(|link| !link.is_late(now, patience)) {
+                continue;
+            }
             let Some(request) = self.requests.remove(&id) else {
                 continue;
             };
@@ -303,13 +310,16 @@ impl Syncer {
             let Some(link) = self.links.get_mut(&request.link) else {
                 continue;
             };
+            link.restart_clock(now);
             link.misses += 1;
             if link.misses == MAX_MISSES {
                 eprintln!(
                     "p2p: peer {} does not answer, disconnecting",
                     &hex::encode(link.peer.id)[..8]
                 );
-                self.left_out.insert(link.peer.id);
+                if self.download.is_some() {
+                    self.left_out.insert(link.peer.id);
+                }
                 self.net.note_dial_failure(&link.peer.dial_addr);
                 link.peer.conn.shutdown();
             }
@@ -360,7 +370,8 @@ impl Syncer {
                         slow: false,
                         not_before: None,
                         next_request: now,
-                        last_answer: now,
+                        busy_since: now,
+                        bytes_then: 0,
                         misses: 0,
                         skip_until: 0,
                         skip: FIRST_SKIP,
@@ -408,16 +419,39 @@ impl Syncer {
                 at,
                 blocks,
             } => {
-                if let Some(Wanted::Batch(number)) = self.answered(peer, request, at) {
+                let request = self.request_for(peer, request, &blocks);
+                let wanted = request.and_then(|request| self.answered(peer, request, at));
+                if let Some(Wanted::Batch(number)) = wanted {
                     self.on_blocks(peer, number, blocks);
                 }
             }
         }
     }
 
+    /// The open request that `blocks` answer. That is `expected`, unless an answer was lost: then
+    /// the blocks tell. `None` for blocks that nobody waits for any more.
+    fn request_for(&self, peer: u64, expected: u64, blocks: &[Block]) -> Option<u64> {
+        let (Some(download), Some(first)) = (&self.download, blocks.first()) else {
+            return Some(expected);
+        };
+        let hash = first.header.hash();
+        let batches = || download.batches.iter();
+        let waits = |batch: &&Batch| batch.hashes.get(batch.blocks.len()) == Some(&hash);
+        let open = batches().filter(waits).find_map(|batch| {
+            let request = batch.request?;
+            (self.requests.get(&request)?.link == peer).then_some(request)
+        });
+        if open.is_some() {
+            return open;
+        }
+        let late = batches().any(|batch| batch.hashes.contains(&hash))
+            || download.candidate.height_of(&hash).is_some();
+        (!late).then_some(expected)
+    }
+
     /// What the answer is for; `None` if it came too late.
     fn answered(&mut self, peer: u64, request: u64, at: Instant) -> Option<Wanted> {
-        self.links.get_mut(&peer)?.last_answer = at;
+        self.links.get_mut(&peer)?.restart_clock(at);
         self.requests.remove(&request).map(|request| request.wanted)
     }
 
@@ -597,16 +631,11 @@ impl Syncer {
             return;
         };
         let waited = now.duration_since(first);
-        let patience = self.net.cfg.timing.survey;
         let unfinished = |link: &Link| link.survey.is_some() && finished(link).is_none();
-        if self
+        let others = self
             .links
             .values()
-            .any(|link| unfinished(link) && !link.slow)
-            && waited < patience
-        {
-            return;
-        }
+            .any(|link| unfinished(link) && !link.slow);
         let guard = self.net.state.lock().unwrap();
         let chain = &guard.chain;
         let (Ok(tip), Ok(height)) = (chain.tip_entry(), chain.height()) else {
@@ -620,8 +649,13 @@ impl Syncer {
                 continue;
             };
             let shared = chain.headers.get(survey.fork).map(|entry| entry.hash);
+            if shared != Some(survey.fork_hash) {
+                // Our chain has changed below it. Its claim starts a new survey.
+                link.survey = None;
+                continue;
+            }
             let depth = height.saturating_sub(survey.fork);
-            if !ranks_above((survey.work, &survey.tip), (tip.work, &tip.hash)) || shared.is_none() {
+            if !ranks_above((survey.work, &survey.tip), (tip.work, &tip.hash)) {
                 link.drop_claims();
                 continue;
             }
@@ -649,7 +683,15 @@ impl Syncer {
         };
         let count = self.links[&number].survey_count();
         let final_choice = max_depth > 0 && count as u64 > max_depth;
-        if final_choice && complete < SURVEYS && waited < self.net.cfg.timing.settle {
+        let timing = &self.net.cfg.timing;
+        let patience = if final_choice {
+            timing.survey
+        } else {
+            timing.brief.min(timing.survey)
+        };
+        if (others && waited < patience)
+            || (final_choice && complete < SURVEYS && waited < timing.settle)
+        {
             return;
         }
         drop(guard);
@@ -683,8 +725,15 @@ impl Syncer {
 
     fn start_download(&mut self, survey: Survey, confirmed: HashSet<u64>) {
         let base = self.net.state.lock().unwrap().chain.clone();
-        let known_tip = base.headers.get(survey.fork).map(|entry| entry.hash);
-        let (Ok(candidate), Some(known_tip)) = (base.rewound(survey.fork), known_tip) else {
+        let known_tip = survey.fork_hash;
+        if base.headers.get(survey.fork).map(|entry| entry.hash) != Some(known_tip) {
+            return; // changed a moment ago; the claims start new surveys
+        }
+        self.left_out.clear();
+        for link in self.links.values_mut() {
+            link.misses = 0;
+        }
+        let Ok(candidate) = base.rewound(survey.fork) else {
             eprintln!("p2p: cannot go back to block {} for a sync", survey.fork);
             for number in confirmed {
                 if let Some(link) = self.links.get_mut(&number) {
@@ -781,9 +830,13 @@ impl Syncer {
         let linked = download.stretch.last() == Some(&headers[headers.len() - 1].hash());
         let complete = download.stretch.len() == length;
         if !linked || download.stretch.len() > length || (complete && last != expected) {
+            // Near the tip an honest peer may have switched to another block since its survey.
+            let switched = linked && complete && mark == download.count;
             download.confirmed.remove(&number);
             download.drop_stretch();
-            self.penalize(number, 100, "headers differ from its survey");
+            if !switched {
+                self.penalize(number, 100, "headers differ from its survey");
+            }
         } else if complete {
             let hashes = std::mem::take(&mut download.stretch);
             download.add_hashes(&hashes);
@@ -1050,6 +1103,19 @@ impl Link {
         self.claim = None;
         self.announced = None;
         self.survey = None;
+    }
+
+    fn restart_clock(&mut self, at: Instant) {
+        self.busy_since = at;
+        self.bytes_then = self.peer.conn.received_bytes();
+    }
+
+    /// Whether its oldest open request has waited too long.
+    fn is_late(&self, now: Instant, patience: Duration) -> bool {
+        let arrived = self.peer.conn.received_bytes() - self.bytes_then;
+        let arrived = arrived.min(transport::MAX_MESSAGE_BYTES as u64) as f64;
+        let extra = Duration::from_secs_f64(arrived / SLOWEST_BYTES_PER_SECOND);
+        now.saturating_duration_since(self.busy_since) > patience + extra
     }
 
     fn finished_survey(&self) -> Option<&Survey> {

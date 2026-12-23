@@ -53,11 +53,15 @@ impl Bans {
         Bans { path, entries }
     }
 
-    /// Bans `ip` and returns for how many seconds.
+    /// Bans `ip` and returns for how many seconds. A ban in force stays as it is: whatever else
+    /// was on its way when it began is part of the same offence.
     pub fn ban(&mut self, ip: IpAddr, now: u64) -> u64 {
         let address = covered(ip);
         self.entries
             .retain(|_, entry| entry.until.saturating_add(FORGET_SECS) > now);
+        if let Some(entry) = self.entries.get(&address).filter(|entry| entry.until > now) {
+            return entry.until - now;
+        }
         let before = self.entries.get(&address).map_or(0, |entry| entry.count);
         if before == 0 && self.entries.len() >= MAX_BANS {
             let first_to_end = self.entries.values().min_by_key(|entry| entry.until);
@@ -107,6 +111,11 @@ mod tests {
         for expected in [600, 3_600, 21_600, 86_400, 86_400] {
             assert_eq!(bans.ban(ip("192.0.2.1"), now), expected);
             assert!(bans.is_banned(ip("192.0.2.1"), now + expected - 1));
+            assert_eq!(
+                bans.ban(ip("192.0.2.1"), now + 1),
+                expected - 1,
+                "the same offence"
+            );
             now += expected;
             assert!(!bans.is_banned(ip("192.0.2.1"), now));
         }

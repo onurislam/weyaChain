@@ -8,7 +8,7 @@ use std::path::PathBuf;
 const MAX_ADDRESSES: usize = 1000;
 /// An address that never worked is dropped after this many failures.
 const MAX_FAILURES: u32 = 10;
-/// An address that worked is dropped when it has failed for this long.
+/// An address that worked is dropped when it has only failed for this long.
 const MAX_SILENCE_SECS: u64 = 30 * 24 * 3_600;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -18,8 +18,13 @@ struct Entry {
     added: u64,
     /// When it last led to a node of this network.
     worked: Option<u64>,
-    /// Failures since then.
+    /// Failures since then, and when the first of them was.
     failures: u32,
+    #[serde(default)]
+    failing_since: Option<u64>,
+    /// Whether it worked in this run and has not failed since.
+    #[serde(skip)]
+    working: bool,
 }
 
 #[derive(Default)]
@@ -48,6 +53,8 @@ impl AddrBook {
                     added: 0,
                     worked: None,
                     failures: 0,
+                    failing_since: None,
+                    working: false,
                 },
             };
             let known = entries.iter().any(|other| other.addr == entry.addr);
@@ -90,6 +97,8 @@ impl AddrBook {
             added: now,
             worked: None,
             failures: 0,
+            failing_since: None,
+            working: false,
         });
         self.changed = true;
     }
@@ -100,6 +109,8 @@ impl AddrBook {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.addr == addr) {
             entry.worked = Some(now);
             entry.failures = 0;
+            entry.failing_since = None;
+            entry.working = true;
             self.changed = true;
         }
     }
@@ -110,8 +121,11 @@ impl AddrBook {
         };
         let entry = &mut self.entries[position];
         entry.failures = entry.failures.saturating_add(1);
+        entry.working = false;
+        // Not since it last worked: that is when a connection began, which may have lasted months.
+        let since = *entry.failing_since.get_or_insert(now);
         let hopeless = match entry.worked {
-            Some(worked) => now.saturating_sub(worked) > MAX_SILENCE_SECS,
+            Some(_) => now.saturating_sub(since) > MAX_SILENCE_SECS,
             None => entry.failures >= MAX_FAILURES,
         };
         if hopeless {
@@ -130,10 +144,9 @@ impl AddrBook {
         self.entries.len()
     }
 
-    /// How many addresses worked when they were last tried.
+    /// How many addresses worked when they were last tried in this run.
     pub fn working(&self) -> usize {
-        let works = |entry: &&Entry| entry.worked.is_some() && entry.failures == 0;
-        self.entries.iter().filter(works).count()
+        self.entries.iter().filter(|entry| entry.working).count()
     }
 
     /// Up to `count` addresses in random order, those that worked first.
@@ -172,8 +185,14 @@ mod tests {
         book.failed("never:1", 200);
         book.failed("once:1", 200);
         assert_eq!(addrs(&book), ["once:1"]);
-        book.failed("once:1", 101 + MAX_SILENCE_SECS);
+        book.failed("once:1", 200 + MAX_SILENCE_SECS);
+        assert_eq!(book.len(), 1);
+        book.failed("once:1", 201 + MAX_SILENCE_SECS);
         assert_eq!(book.len(), 0);
+        // one failure after a connection of months
+        book.worked("long:1", 1_000);
+        book.failed("long:1", 1_000 + 3 * MAX_SILENCE_SECS);
+        assert_eq!(book.len(), 1);
     }
 
     #[test]
@@ -224,8 +243,13 @@ mod tests {
         book.worked("old:1", 500);
         book.save();
         let again = AddrBook::load(Some(path.clone()));
-        assert_eq!(again.entries, book.entries);
-        assert_eq!(again.working(), 1);
+        assert_eq!(again.entries[0].worked, Some(500));
+        assert_eq!(
+            (again.len(), again.working()),
+            (2, 0),
+            "nothing is proven in this run"
+        );
+        assert_eq!(book.working(), 1);
         std::fs::write(&path, "{").unwrap();
         assert_eq!(AddrBook::load(Some(path)).len(), 0);
     }

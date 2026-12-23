@@ -16,6 +16,7 @@ pub const WINDOW: usize = 10_000;
 pub struct Survey {
     /// The newest block that the chain shares with ours.
     pub fork: u64,
+    pub fork_hash: Hash,
     /// Work of the whole chain, from genesis to `last`.
     pub work: u128,
     pub last: BlockHeader,
@@ -65,6 +66,7 @@ impl Survey {
             .filter(|(height, _)| *height <= fork);
         let survey = Survey {
             fork,
+            fork_hash: entry.hash,
             work: entry.work,
             last: entry.header.clone(),
             tip: entry.hash,
