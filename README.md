@@ -4,7 +4,7 @@
 
 A proof-of-work blockchain written in Rust, with a wallet, an explorer and a miner that run in the browser. It is built around native-coin transfers: signed transactions, a block reward, dynamic difficulty, and account-state proofs that a light client can verify.
 
-> **Status: early prototype.** The local devnet works end to end. The testnet and mainnet genesis files are placeholders, the economic parameters are not final, and the code has not been audited. Do not use it to secure anything of value.
+> **Status: early prototype.** The local devnet works end to end. The testnet and mainnet genesis files are placeholders, the economic parameters are not final, and the code has not been audited. Do not use it to secure anything of value. Test coins are worth nothing; [Know the risks](docs/RISKS.md) says what else to expect.
 
 ## Features
 
@@ -46,7 +46,7 @@ If something is wrong, it says what, and keeps trying. Stop it whenever you like
 | Option | Effect |
 | --- | --- |
 | `--seeds HOST:PORT,...` | Nodes to ask first. Needed as long as the program has no built-in addresses |
-| `--public HOST:PORT` | Lets others connect to your node under this address. Forward port 19090 to it, or publish it with `-p 19090:19090` in Docker |
+| `--public HOST:PORT` | Lets others connect to your node under this address. Forward port 19090 to it, or publish it with `-p 0.0.0.0:19090:19090` in Docker |
 | `--data PATH` | Where to keep the chain. The default is `%LOCALAPPDATA%\WeyaChain` on Windows, `~/Library/Application Support/WeyaChain` on macOS and `~/.local/share/weyachain` on Linux |
 
 `weyachain-node help` lists the rest. With Docker, options go at the end of the `docker run` line.
@@ -55,7 +55,7 @@ If something is wrong, it says what, and keeps trying. Stop it whenever you like
 
 **Check a download.** Every release has a file `SHA256SUMS`, and GitHub signs a statement that the files were built from this repository: `gh attestation verify <file> --repo onurislam/weyaChain`.
 
-To run a seed node on a server, see [docs/DEPLOY.md](docs/DEPLOY.md#a-seed-node).
+To keep a node running for long, read the [operator guide](docs/OPERATOR.md). To run a seed node on a server, see [docs/DEPLOY.md](docs/DEPLOY.md#a-seed-node).
 
 ## Quick start (local devnet)
 
@@ -118,12 +118,17 @@ The transaction and state-root encodings are pinned by independent reference vec
 | `apps/` | The web apps `explorer`, `wallet`, `miner` and `nodes`, and what they share (plain JavaScript) |
 | `networks/`, `genesis.json` | Genesis files for testnet, mainnet and the local devnet |
 | `tests/vectors/` | Reference test vectors for the encodings |
+| `examples/` | A program that uses the API |
 | `scripts/` | Vector generators, live smoke tests and the packing of releases |
 | `ops/` | Prometheus scrape example and alert rules |
 | `docs/` | [Roadmap](docs/ROADMAP.md), [protocol notes](docs/PROTOCOL.md), [devnet guide](docs/DEVNET.md), [architecture decisions and design notes](docs/architecture/README.md) |
 
 ## Documentation
 
+- [Operator guide](docs/OPERATOR.md): hardware, updates, backup, and what to do when a node is stuck.
+- [Using the API](docs/API.md): addresses, balances and transfers from your own program, with an [example](examples/transfer.mjs).
+- [Know the risks](docs/RISKS.md): what the test network does not promise.
+- [Deployment](docs/DEPLOY.md): a public server with gateway, faucet and apps, and seed nodes.
 - [Protocol](docs/PROTOCOL.md): encodings, state root, P2P, storage, networks.
 - [Roadmap](docs/ROADMAP.md): the phases from prototype to public network.
 - [Architecture](docs/architecture/README.md): decision records and design notes.
