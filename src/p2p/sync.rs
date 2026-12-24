@@ -90,6 +90,8 @@ struct Link {
     /// Work and tip of its chain, as it says.
     claim: Option<(u128, Hash)>,
     announced: Option<Hash>,
+    /// Work and tip of a chain it has that could not be downloaded or was refused.
+    missed: Option<(u128, Hash)>,
     survey: Option<Running>,
     /// Its survey took too long before, so nobody waits for it again.
     slow: bool,
@@ -248,10 +250,28 @@ pub fn run(net: Arc<Net>, events: Receiver<Event>) {
             Err(RecvTimeoutError::Disconnected) => return,
         }
         more = syncer.step(Instant::now());
+        syncer.publish_looks(Instant::now());
     }
 }
 
 impl Syncer {
+    /// Tells `Net::health` what is known about the chain of each peer.
+    fn publish_looks(&mut self, now: Instant) {
+        if self.links.values().any(|link| link.missed.is_some()) {
+            let guard = self.net.state.lock().unwrap();
+            if let Ok(tip) = guard.chain.tip_entry() {
+                for link in self.links.values_mut() {
+                    link.missed = link
+                        .missed
+                        .filter(|(work, hash)| ranks_above((*work, hash), (tip.work, &tip.hash)));
+                }
+            }
+        }
+        for link in self.links.values() {
+            *link.peer.look.lock().unwrap() = link.look(now);
+        }
+    }
+
     fn busy(&self) -> bool {
         self.download.is_some() || self.links.values().any(|link| link.survey.is_some())
     }
@@ -331,6 +351,7 @@ impl Syncer {
         match request.wanted {
             Wanted::Survey => {
                 if let Some(link) = self.links.get_mut(&request.link) {
+                    link.missed = link.claim;
                     link.drop_claims();
                 }
             }
@@ -366,6 +387,7 @@ impl Syncer {
                         peer,
                         claim: Some((work, tip)),
                         announced: None,
+                        missed: None,
                         survey: None,
                         slow: false,
                         not_before: None,
@@ -666,6 +688,7 @@ impl Syncer {
                      right chain.",
                     &hex::encode(link.peer.id)[..8]
                 );
+                link.missed = Some((survey.work, survey.tip));
                 link.drop_claims();
                 link.not_before = Some(now + REFUSAL_PAUSE);
                 continue;
@@ -1067,6 +1090,7 @@ impl Syncer {
                 info.tip = hex::encode(download.tip);
             } else if refused || !download.installed {
                 // Without this, the same attempt would start again at once.
+                link.missed = link.claim;
                 link.drop_claims();
             }
             if refused {
@@ -1096,6 +1120,17 @@ impl Syncer {
 impl Link {
     fn has_claims(&self) -> bool {
         self.claim.is_some() || self.announced.is_some()
+    }
+
+    fn look(&self, now: Instant) -> Look {
+        let paused = self.not_before.is_some_and(|at| at > now);
+        if self.survey.is_some() || (self.has_claims() && !paused) {
+            Look::Open
+        } else if self.missed.is_some() {
+            Look::Missed
+        } else {
+            Look::Done
+        }
     }
 
     /// Until the peer announces something new, its chain is of no interest.

@@ -120,7 +120,7 @@ node scripts/live-split-smoke.cjs                   # whitelist, 404s, 429 flood
 
 ## Configuration, networks, pruning
 
-Settings come from CLI flags, then environment, then a JSON file (`--config` / `CONFIG_FILE`; sections `p2p`, `rpc`, `storage`, `mining`). `NETWORK=devnet|testnet|mainnet` selects ports, genesis and chain ID; testnet and mainnet genesis are embedded and hash-pinned. `PRUNING=archive|full|pruned` with `KEEP_BLOCKS`. Database tools: `weyachain-node db info|verify|prune|migrate|import-json --from chain.json|backup --to PATH` (`--data PATH`; `prune`, `migrate`, `import-json` need the node stopped).
+Settings come from CLI flags, then environment, then a JSON file (`--config` / `CONFIG_FILE`; sections `p2p`, `rpc`, `storage`, `mining`). `NETWORK=testnet|mainnet|devnet` selects ports, genesis and chain ID; the default is the testnet, so the Compose files name the devnet. Testnet and mainnet genesis are embedded and hash-pinned. Without `--data`, `CHAIN_DATA` or `DATA_DIR` the chain is kept in the user's own folder, one directory per network; the image keeps it in `/data`. `PRUNING=archive|full|pruned` with `KEEP_BLOCKS`. Database tools: `weyachain-node db info|verify|prune|migrate|import-json --from chain.json|backup --to PATH` (`--data PATH`; `prune`, `migrate`, `import-json` need the node stopped).
 
 ## Stop
 

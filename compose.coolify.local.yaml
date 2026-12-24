@@ -4,7 +4,6 @@ services:
   node:
     environment:
       NETWORK: devnet
-      GENESIS_CONFIG: /app/genesis.json
       OPERATOR_TOKEN: local-check-token-0123456789abcdef
     ports: !override
       - "127.0.0.1:19190:9090"

@@ -5,7 +5,7 @@
 | Port | Reachable from | Purpose |
 | --- | --- | --- |
 | 443 on five domains | everyone | The API (port 8080 of `gateway`) and the four apps (port 8080 each) |
-| 9090 (`P2P_PORT`) | everyone | Peer connections. Raw TCP, so it bypasses the proxy and must be open in the firewall |
+| 19090 (`P2P_PORT`) | everyone, over IPv4 | Peer connections. Raw TCP, so it bypasses the proxy and must be open in the firewall |
 | 8081 on `node` | containers only | Node RPC |
 | 9100 on `gateway` | containers only | Gateway metrics |
 
@@ -19,9 +19,10 @@
    | `API_URL` | Required. The public API with its version and a slash at the end, for example `https://api.example/v1/` |
    | `EXPLORER_URL`, `WALLET_URL`, `MINER_URL`, `NODES_URL` | Addresses of the apps, for the links between them. An app without an address is left out of the menu |
    | `GATEWAY_CORS_ORIGINS` | Required. Origins of all four apps, separated by commas and without a slash at the end, for example `https://explorer.example,https://wallet.example,https://miner.example,https://nodes.example` |
-   | `PEER_ADVERTISE` | `host:port` under which other nodes reach this one |
+   | `PEER_ADVERTISE` | `host:port` under which other nodes reach this one, with port 19090. Without it, others learn no address of this node and the Nodes app shows no place for it |
    | `PEER_SEEDS` | Other nodes as `host:port`, separated by commas |
    | `NODE_MEMORY` | `2g` by default: the memory limit of the node. Headers stay in memory, so it grows with the chain |
+   | `PEER_MAX_INBOUND` | `200` by default: how many nodes can be connected to this one |
    | `NETWORK` | `testnet` by default |
    | `GATEWAY_ALLOW_MINING` | `1` by default, so that external and browser miners can work |
 
@@ -32,6 +33,36 @@
 Each app needs a domain of its own. The browser keeps the encrypted wallet per origin, so no other app may be served from the wallet's domain.
 
 The gateway limits clients by the address that the proxy reports. If another proxy such as a CDN sits in front of Coolify, configure Coolify's proxy to trust it. Otherwise all visitors share one limit.
+
+## A seed node
+
+New nodes ask seed nodes first, so a network needs a few that are always there. Each belongs on a server of its own, if possible with different providers: three on one machine fail together. `compose.seed.yaml` runs a node and nothing else. On a server with Docker and a fixed address:
+
+```sh
+PUBLIC_ADDRESS=seed1.example:19090 docker compose -f compose.seed.yaml up -d
+```
+
+| Variable | Value |
+| --- | --- |
+| `PUBLIC_ADDRESS` | Required. The address of this server as `host:port` |
+| `PEER_SEEDS` | The other seed nodes as `host:port`, separated by commas |
+| `NODE_MEMORY` | `2g` by default: the memory limit of the node |
+| `PEER_MAX_INBOUND` | `200` by default: how many nodes can be connected to this one. Nodes at home accept no connections, so each takes a place on up to eight public nodes. When the places run out, add seed nodes or raise the number, and with it `pids_limit` in the file: a connection takes four threads. At most four come from one /24 network |
+| `IMAGE` | Another image, for example one you built with `docker build -t weyachain-node .` before the first release |
+
+Put them into a file `.env` next to the Compose file, and `docker compose` finds them every time. Open TCP port 19090 in the firewall. All nodes of the testnet use this port, because the seed nodes behind one DNS name must share it. It is published for IPv4 only: Docker forwards IPv6 in a way that gives all peers the same address, and the limits per address would hit all of them. The node keeps every block but no address index, and its API can be reached only inside the container.
+
+Until the testnet is open, give the addresses to the people who take part; they start with `--seeds`. For the open testnet, enter the names in `dns_seeds` in `src/config.rs` and make a release.
+
+## Releases
+
+1. Set the version in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and merge that.
+2. Tag the commit on `main` with `v<version>` and push the tag. The workflow `Release` builds the programs and the image, tries each on its own system and publishes them with checksums and attestations. It stops if tag and version differ.
+3. After the first release only: GitHub creates the image as private. Make it public in the settings of the package, or `docker run` is refused for everybody else.
+
+To try everything without publishing, start the workflow by hand from the Actions page.
+
+A release fixes the genesis of the testnet for everybody who downloads it. Changing `networks/testnet.json` afterwards means a new network, `weya-testnet-2`.
 
 ## Data
 
@@ -49,7 +80,7 @@ Every container has a read-only file system except for its volumes and a small `
 
 The `places` service downloads two free databases from [DB-IP](https://db-ip.com/db/lite.php) (CC BY 4.0) once a month and puts them into the volume `places`: cities for the node, countries for the gateway. They take about 130 MB on disk, and the node holds its 125 MB in memory. Lookups happen on the server; no address of a peer or visitor is sent to anyone.
 
-The public API names the city of a node and only the country of a web miner. It never contains an IP address. To run without places, remove the service; the apps then say "Unknown place".
+The public API names the city of a node that announces an address. Of the others, which may stand in somebody's home, and of web miners it names only the country. It never contains an IP address. To run without places, remove the service; the apps then say "Unknown place".
 
 ## Operator routes and monitoring
 

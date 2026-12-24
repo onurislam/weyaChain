@@ -96,8 +96,51 @@ impl NetConfig {
     }
 }
 
+/// Why no other node is connected. What comes later tells more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Problem {
+    /// No address was ever known.
+    NoAddress,
+    /// A name could not be looked up.
+    Unresolved,
+    /// Nobody answered.
+    Unreachable,
+    /// Somebody answered and closed the connection at once: full, or this node is banned.
+    HungUp,
+    /// Somebody answered who runs another network or version.
+    OtherNetwork,
+}
+
+/// What the sync knows about the chain that a peer claims.
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    /// It has not seen all of it yet.
+    Open,
+    /// It is better than ours, but could not be downloaded or was refused.
+    Missed,
+    /// It has nothing for us.
+    Done,
+}
+
+/// How this node is connected, for the person who started it.
+#[derive(Clone, Debug)]
+pub struct Health {
+    pub peers: usize,
+    pub height: u64,
+    /// The checked height that a running download leads to.
+    pub target: Option<u64>,
+    /// Whether a peer claims a chain that the sync has not looked at yet.
+    pub checking: bool,
+    /// Whether a peer has a better chain that could not be downloaded or was refused.
+    pub missed: bool,
+    /// What was wrong if there is no peer.
+    pub problem: Problem,
+}
+
 #[derive(Default)]
 struct PeerInfo {
+    /// Whether it announces an address, as servers do.
+    public: bool,
     version: String,
     height: u64,
     tip: String,
@@ -130,6 +173,7 @@ pub struct Peer {
     requests: Sender<Vec<u8>>,
     info: Mutex<PeerInfo>,
     score: AtomicI32,
+    look: Mutex<Look>,
     connected: Instant,
     /// Requests of the sync that it has not answered, oldest first.
     expected: Mutex<VecDeque<(Answer, u64)>>,
@@ -166,6 +210,8 @@ pub struct Net {
     /// The newest block that arrived alone, and where it came from.
     newest: Mutex<Option<(Hash, Option<Place>)>>,
     connections: AtomicU64,
+    /// What went wrong since the last connection.
+    problem: Mutex<Option<Problem>>,
     sync: Sender<sync::Event>,
     /// The height that a running sync leads to. Its headers have been checked.
     sync_target: Mutex<Option<u64>>,
@@ -289,16 +335,19 @@ fn subnet_of(ip: IpAddr) -> Vec<u8> {
     }
 }
 
-fn valid_addr_text(addr: &str) -> bool {
+pub(crate) fn valid_addr_text(addr: &str) -> bool {
     let Some((host, port)) = addr.rsplit_once(':') else {
         return false;
     };
+    // Without brackets, the end of an IPv6 address would pass for a port.
+    let bracketed = host.starts_with('[') && host.ends_with(']');
     !host.is_empty()
+        && (bracketed || !host.contains([':', '[', ']']))
         && host.len() <= 253
         && port.parse::<u16>().is_ok_and(|p| p != 0)
         && host
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':'))
 }
 
 struct Fault {
@@ -344,6 +393,7 @@ impl Net {
             own_place: Mutex::new(None),
             newest: Mutex::new(None),
             connections: AtomicU64::new(0),
+            problem: Mutex::new(None),
             sync,
             sync_target: Mutex::new(None),
         });
@@ -378,6 +428,41 @@ impl Net {
         self.peers.lock().unwrap().len()
     }
 
+    pub fn health(&self) -> Health {
+        let (peers, checking, missed) = {
+            let peers = self.peers.lock().unwrap();
+            let any = |look| {
+                peers
+                    .values()
+                    .any(|peer| *peer.look.lock().unwrap() == look)
+            };
+            (peers.len(), any(Look::Open), any(Look::Missed))
+        };
+        let height = self.height();
+        let known = !self.cfg.seeds.is_empty()
+            || !self.cfg.dns_seeds.is_empty()
+            || self.addrbook.lock().unwrap().len() > 0;
+        let nothing_yet = if known {
+            Problem::Unreachable
+        } else {
+            Problem::NoAddress
+        };
+        Health {
+            peers,
+            height,
+            target: *self.sync_target.lock().unwrap(),
+            checking,
+            missed,
+            problem: self.problem.lock().unwrap().unwrap_or(nothing_yet),
+        }
+    }
+
+    /// Remembers what went wrong with an attempt to connect.
+    fn note_problem(&self, problem: Problem) {
+        let mut worst = self.problem.lock().unwrap();
+        *worst = Some(worst.map_or(problem, |known| known.max(problem)));
+    }
+
     pub fn summaries(&self) -> serde_json::Value {
         let peers: Vec<_> = self
             .peers
@@ -409,7 +494,7 @@ impl Net {
         let nodes: Vec<_> = peers
             .iter()
             .map(|peer| {
-                let place = self.places.lookup(peer.addr.ip());
+                let place = self.place_of(peer);
                 let info = peer.info.lock().unwrap();
                 serde_json::json!({
                     "place": place,
@@ -431,6 +516,13 @@ impl Net {
             "nodes": nodes,
             "last_block": last_block,
         })
+    }
+
+    /// Where a peer is, as anybody may know it.
+    fn place_of(&self, peer: &Peer) -> Option<Place> {
+        let place = self.places.lookup(peer.addr.ip())?;
+        let public = peer.info.lock().unwrap().public;
+        Some(if public { place } else { place.country_only() })
     }
 
     /// The place of the address this node advertises.
@@ -541,7 +633,10 @@ impl Net {
                         wait = DNS_INTERVAL;
                     }
                 }
-                Err(error) => eprintln!("p2p: cannot resolve {name}: {error}"),
+                Err(error) => {
+                    self.note_problem(Problem::Unresolved);
+                    eprintln!("p2p: cannot resolve {name}: {error}");
+                }
             }
         }
         wait
@@ -598,7 +693,13 @@ impl Net {
         }
         let net = Arc::clone(self);
         std::thread::spawn(move || {
-            let stream = addr.to_socket_addrs().ok().and_then(|mut resolved| {
+            let resolved = addr.to_socket_addrs().ok();
+            let failure = if resolved.is_some() {
+                Problem::Unreachable
+            } else {
+                Problem::Unresolved
+            };
+            let stream = resolved.and_then(|mut resolved| {
                 resolved.find_map(|sock| {
                     if net.is_banned(sock.ip()) {
                         return None;
@@ -612,6 +713,7 @@ impl Net {
                     net.run_connection(stream, false, Some(addr));
                 }
                 None => {
+                    net.note_problem(failure);
                     net.dialing.lock().unwrap().remove(&addr);
                     net.note_dial_failure(&Some(addr));
                 }
@@ -663,6 +765,9 @@ impl Net {
         let conn = match transport::handshake(stream, &self.identity, !inbound) {
             Ok(conn) => Arc::new(conn),
             Err(error) => {
+                if dial_addr.is_some() {
+                    self.note_problem(Problem::HungUp);
+                }
                 self.note_dial_failure(&dial_addr);
                 eprintln!("p2p: handshake with {remote_addr} failed: {error}");
                 return;
@@ -680,9 +785,16 @@ impl Net {
             return;
         }
         conn.set_idle_timeout(HELLO_TIMEOUT);
-        let their_hello = match conn.recv().ok().and_then(|b| Message::decode(&b).ok()) {
-            Some(Message::Hello(hello)) => hello,
-            _ => {
+        let their_hello = match conn.recv().map(|bytes| Message::decode(&bytes)) {
+            Ok(Ok(Message::Hello(hello))) => hello,
+            answer => {
+                if dial_addr.is_some() {
+                    self.note_problem(match answer {
+                        // Perhaps the greeting of a version to come.
+                        Ok(_) => Problem::OtherNetwork,
+                        Err(_) => Problem::HungUp,
+                    });
+                }
                 eprintln!("p2p: {remote_addr} did not open with a hello");
                 conn.shutdown();
                 return;
@@ -690,6 +802,9 @@ impl Net {
         };
         if let Err(reason) = self.check_hello(&their_hello) {
             eprintln!("p2p: dropping {remote_addr}: {reason}");
+            if dial_addr.is_some() {
+                self.note_problem(Problem::OtherNetwork);
+            }
             self.note_dial_failure(&dial_addr);
             conn.shutdown();
             return;
@@ -707,11 +822,13 @@ impl Net {
             relay,
             requests,
             info: Mutex::new(PeerInfo {
+                public: their_hello.listen_addr.is_some(),
                 version: plain_version(their_hello.version.as_deref()),
                 height: their_hello.height,
                 tip: their_hello.tip_hash.clone(),
             }),
             score: AtomicI32::new(0),
+            look: Mutex::new(Look::Open),
             connected: Instant::now(),
             expected: Mutex::new(VecDeque::new()),
             received: Mutex::new(Received {
@@ -842,6 +959,7 @@ impl Net {
             }
             existing.conn.shutdown();
         }
+        *self.problem.lock().unwrap() = None;
         peers.insert(peer.id, Arc::clone(peer));
         true
     }
@@ -1205,7 +1323,7 @@ impl Session {
             crate::drop_used(&mut guard).ok();
             drop(guard);
             self.update_peer_tip(&block);
-            let place = self.net.places.lookup(self.peer.addr.ip());
+            let place = self.net.place_of(&self.peer);
             *self.net.newest.lock().unwrap() = Some((hash, place));
             // The sender would otherwise not learn that this node has the block too.
             let height = block.header.index;
@@ -1828,10 +1946,12 @@ mod tests {
 
     #[test]
     fn blocks_come_from_several_peers_and_none_is_requested_twice() {
-        let base = base_chain("net-many", &Keypair::from_seed([7; 32]));
+        let mut base = base_chain("net-many", &Keypair::from_seed([7; 32]));
+        // The node could not undo so long a chain, so it waits until all three are connected.
+        base.params.max_reorg_depth = 100;
         let mut long = base.clone();
         extend_past(&mut long, 1_000, 1);
-        let a = node(base, &[], |_| {});
+        let a = node(base, &[], |cfg| cfg.timing.settle = Duration::from_secs(10));
         let asked = Arc::new(Mutex::new(Vec::new()));
         for number in 0..3 {
             let asked = Arc::clone(&asked);
@@ -2052,6 +2172,7 @@ mod tests {
         assert_eq!(a.height(), 6);
         assert_eq!(asked.load(Ordering::Relaxed), 1, "surveyed once");
         assert_eq!(a.net.summaries()["peers"][0]["score"], 0);
+        assert!(a.net.health().missed);
         a.net.stop();
     }
 
@@ -2146,6 +2267,154 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_that_does_not_show_its_chain_leaves_the_node_behind() {
+        let base = base_chain("net-mute", &Keypair::from_seed([7; 32]));
+        let mut long = base.clone();
+        extend_past(&mut long, 50, 1);
+        let a = node(base, &[], |cfg| {
+            cfg.timing.answer = Duration::from_millis(300)
+        });
+        let _conn = raw_peer_with_work(&a.net, &long, long.cumulative_work()).unwrap();
+        wait_for("the end of the patience", || {
+            let health = a.net.health();
+            health.peers == 1 && !health.checking
+        });
+        assert!(a.net.health().missed);
+        a.net.stop();
+    }
+
+    #[test]
+    fn a_short_chain_is_not_up_to_date_while_a_longer_one_is_surveyed() {
+        let base = base_chain("net-slow", &Keypair::from_seed([7; 32]));
+        let (mut short, mut long) = (base.clone(), base.clone());
+        extend_past(&mut short, 5, 1);
+        extend_past(&mut long, 1_200, 2);
+        let a = node(base, &[], |cfg| {
+            cfg.timing.brief = Duration::from_millis(100)
+        });
+        fake_peer(&a, &long, |message| {
+            if matches!(message, Message::GetHeaders { .. }) {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            Reply::Answer
+        });
+        fake_peer(&a, &short, |_| Reply::Answer);
+        wait_for("the short chain", || a.height() == 5);
+        while a.height() == 5 {
+            let health = a.net.health();
+            assert!(
+                health.height > 5 || health.checking || health.target.is_some(),
+                "{health:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        wait_for("the long chain", || a.height() == 1_200);
+        a.net.stop();
+    }
+
+    #[test]
+    fn a_full_node_is_not_mistaken_for_a_firewall() {
+        let chain = base_chain("net-full", &Keypair::from_seed([7; 32]));
+        let full = node(chain.clone(), &[], |cfg| cfg.max_inbound = 0);
+        let b = node(chain, &[&full], |_| {});
+        wait_for("the refusal", || b.net.health().problem == Problem::HungUp);
+        full.net.stop();
+        b.net.stop();
+    }
+
+    #[test]
+    fn addresses_have_a_port_and_ipv6_needs_brackets() {
+        for good in [
+            "a.example:1",
+            "10.0.0.1:19090",
+            "[2001:db8::5]:1",
+            "node_peer:9090",
+        ] {
+            assert!(valid_addr_text(good), "{good}");
+        }
+        for bad in ["2001:db8::5", "a", "a:0", ":1", "[::1:1", "a b:1", "a:b:1"] {
+            assert!(!valid_addr_text(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_node_without_peers_knows_the_reason() {
+        let chain = base_chain("net-why", &Keypair::from_seed([7; 32]));
+        let problem = |seeds: Vec<String>| {
+            let a = node(chain.clone(), &[], |cfg| cfg.seeds = seeds);
+            std::thread::sleep(Duration::from_millis(100));
+            a
+        };
+        let nobody = problem(Vec::new());
+        assert_eq!(nobody.net.health().problem, Problem::NoAddress);
+        assert_eq!(nobody.net.health().peers, 0);
+        nobody.net.stop();
+
+        let nameless = problem(vec!["no.such.name.invalid:1".into()]);
+        wait_for("the name to fail", || {
+            nameless.net.health().problem == Problem::Unresolved
+        });
+        nameless.net.stop();
+
+        // a port that was free a moment ago, next to the name
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+        let closed = problem(vec![
+            free.unwrap().to_string(),
+            "no.such.name.invalid:1".into(),
+        ]);
+        wait_for("the port to be closed", || {
+            closed.net.health().problem == Problem::Unreachable
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(closed.net.health().problem, Problem::Unreachable);
+        closed.net.stop();
+
+        let other = node(
+            base_chain("net-foreign", &Keypair::from_seed([7; 32])),
+            &[],
+            |_| {},
+        );
+        let stranger = problem(vec![other.net.local_addr.to_string()]);
+        wait_for("the other network", || {
+            stranger.net.health().problem == Problem::OtherNetwork
+        });
+        assert_eq!(other.net.health().problem, Problem::NoAddress);
+        other.net.stop();
+        stranger.net.stop();
+    }
+
+    #[test]
+    fn a_new_peer_counts_as_unexamined_until_the_sync_has_looked_at_its_chain() {
+        let base = base_chain("net-look", &Keypair::from_seed([7; 32]));
+        let mut long = base.clone();
+        extend_past(&mut long, 50, 1);
+        let a = node(base.clone(), &[], |_| {});
+        let conn = raw_peer_with_work(&a.net, &long, long.cumulative_work()).unwrap();
+        // it does not answer the request for its headers
+        for _ in 0..20 {
+            let health = a.net.health();
+            assert!(health.peers == 0 || health.checking);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(a.net.health().peers, 1);
+        conn.shutdown();
+        wait_for("the peer to leave", || a.net.health().peers == 0);
+        fake_peer(&a, &long, |_| Reply::Answer);
+        wait_for("the end of the sync", || {
+            let health = a.net.health();
+            health.peers == 1 && !health.checking && health.target.is_none()
+        });
+        assert_eq!(a.net.health().height, 50);
+        // one with nothing new
+        fake_peer(&a, &long, |_| Reply::Answer);
+        wait_for("both", || {
+            let health = a.net.health();
+            health.peers == 2 && !health.checking
+        });
+        a.net.stop();
+    }
+
+    #[test]
     fn a_full_peer_completes_what_a_pruned_one_could_not_serve() {
         let base = base_chain("net-mixed", &Keypair::from_seed([7; 32]));
         let mut long = base.clone();
@@ -2163,12 +2432,21 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(800));
         assert_eq!(a.height(), 0);
+        let health = a.net.health();
+        assert!(
+            health.missed && !health.checking,
+            "it is not up to date: {health:?}"
+        );
         assert!(
             asked.load(Ordering::Relaxed) < 40,
             "it is not asked over and over"
         );
         fake_peer(&a, &long, |_| Reply::Answer);
         wait_for("the whole chain", || a.height() == 200);
+        wait_for("nothing to be missed", || {
+            let health = a.net.health();
+            !health.missed && !health.checking
+        });
         let summary = a.net.summaries();
         let mut scores = summary["peers"]
             .as_array()
@@ -2228,11 +2506,13 @@ mod tests {
         });
         let view = a.net.public_view(&hash, 1);
         assert_eq!(view["self"]["place"]["city"], "Reykjavik");
-        assert_eq!(view["nodes"][0]["place"]["code"], "IS");
+        // it announces no address: a computer at home
+        let country = serde_json::json!({"city": null, "country": "Iceland", "code": "IS", "lat": null, "lon": null});
+        assert_eq!(view["nodes"][0]["place"], country);
         assert_eq!(view["nodes"][0]["height"], 1);
         assert_eq!(view["nodes"][0]["inbound"], true);
         assert_eq!(view["nodes"][0]["version"], VERSION);
-        assert_eq!(view["last_block"]["place"]["city"], "Reykjavik");
+        assert_eq!(view["last_block"]["place"], country);
         assert_eq!(
             a.net.public_view(&[1; 32], 2)["last_block"],
             serde_json::Value::Null
@@ -2251,6 +2531,33 @@ mod tests {
             b.net.public_view(&hash, 1)["nodes"][0]["place"],
             serde_json::Value::Null
         );
+        a.net.stop();
+        b.net.stop();
+    }
+
+    #[test]
+    fn a_node_that_announces_an_address_is_shown_with_its_city() {
+        let chain = base_chain("net-city", &Keypair::from_seed([7; 32]));
+        let with_places = |cfg: &mut NetConfig| {
+            cfg.places = Some(crate::places::tests::test_file());
+        };
+        let a = node(chain.clone(), &[], with_places);
+        let b = node(chain.clone(), &[&a], |cfg| {
+            cfg.advertise = Some("127.0.0.1:9999".into());
+        });
+        wait_for("the connection", || a.net.peer_count() == 1);
+        let mut longer = chain.clone();
+        extend(&mut longer, 1, 1);
+        let block = longer.tip().unwrap();
+        let hash = block.header.hash();
+        b.state.lock().unwrap().chain = longer;
+        b.net.broadcast(&Message::NewBlock { block }, &[]);
+        wait_for("the block", || a.height() == 1);
+        let view = a.net.public_view(&hash, 1);
+        assert_eq!(view["nodes"][0]["place"]["city"], "Reykjavik");
+        assert_eq!(view["last_block"]["place"]["city"], "Reykjavik");
+        // itself, without an address
+        assert_eq!(view["self"]["place"], serde_json::Value::Null);
         a.net.stop();
         b.net.stop();
     }

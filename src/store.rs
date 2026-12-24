@@ -25,8 +25,8 @@
 //! block from genesis and compares the resulting state with the stored one.
 
 use redb::{
-    Builder, ConcurrencyMode, Database, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    TableDefinition,
+    Builder, ConcurrencyMode, Database, DatabaseError, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, TableDefinition,
 };
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -432,9 +432,15 @@ impl Store {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let db = builder()
-            .create(path)
-            .map_err(|e| format!("cannot open chain database {}: {e}", path.display()))?;
+        let db = builder().create(path).map_err(|e| match e {
+            DatabaseError::DatabaseAlreadyOpen => {
+                format!(
+                    "another node is already running on this data: {}",
+                    path.display()
+                )
+            }
+            e => format!("cannot open chain database {}: {e}", path.display()),
+        })?;
         Ok(Store { db, options })
     }
 
@@ -1399,6 +1405,14 @@ pub(crate) mod tests {
                 store.save(&chain).unwrap();
             }
         }
+        // the database of a running node
+        let running = Store::open(&path).unwrap();
+        let error = Store::open(&path).map(drop).unwrap_err().to_string();
+        assert!(
+            error.starts_with("another node is already running"),
+            "{error}"
+        );
+        drop(running);
         // garbage instead of a database
         let garbage = temp_db("garbage");
         std::fs::write(&garbage, vec![0xAB; 10_000]).unwrap();

@@ -3,7 +3,7 @@
 //! a node is running, `prune`, `migrate` and `import-json` need the node stopped.
 
 use crate::store::{self, Pruning, R, Store, StoreOptions, VerifyMode};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use weyachain::Chain;
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -12,17 +12,12 @@ fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(|pair| pair[1].as_str())
 }
 
-fn target_path(args: &[String]) -> PathBuf {
-    arg(args, "data").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var("CHAIN_DATA").unwrap_or_else(|_| "/data/chain.json".to_owned()))
-    })
-}
-
 pub fn run(args: &[String]) -> R<()> {
     let Some((sub, rest)) = args.split_first() else {
         return Err("usage: db info|verify|prune|migrate|import-json|backup [--data PATH]".into());
     };
-    let path = target_path(rest);
+    let config = crate::config::load(rest)?;
+    let path = config.chain_data;
     match sub.as_str() {
         "info" => {
             let info = store::read_info(&path)?;
@@ -78,7 +73,7 @@ pub fn run(args: &[String]) -> R<()> {
         }
         "import-json" => {
             let from = arg(rest, "from").ok_or("db import-json needs --from <chain.json>")?;
-            let summary = import_json(Path::new(from), &path)?;
+            let summary = import_json(Path::new(from), &path, config.network.name())?;
             println!("{summary}");
             Ok(())
         }
@@ -99,7 +94,7 @@ pub fn run(args: &[String]) -> R<()> {
 /// Converts a legacy `chain.json` snapshot into a database: the snapshot is replay-validated
 /// (every block, signature and state root), written in one go, then re-read and compared. The
 /// source file is not modified. Refuses to overwrite an existing database.
-pub fn import_json(from: &Path, to: &Path) -> R<String> {
+pub fn import_json(from: &Path, to: &Path, network: &str) -> R<String> {
     let target = store::db_path(to);
     if target.exists() {
         return Err(format!("{} already exists; refusing to overwrite", target.display()).into());
@@ -110,7 +105,11 @@ pub fn import_json(from: &Path, to: &Path) -> R<String> {
     let chain = Chain::from_json(&text)?;
     let tip = chain.tip()?.header.hash();
     let result = (|| -> R<()> {
-        let store = Store::open_with(&target, StoreOptions::default())?;
+        let options = StoreOptions {
+            network: network.to_owned(),
+            ..StoreOptions::default()
+        };
+        let store = Store::open_with(&target, options)?;
         store.save(&chain)?;
         let back = store.load(VerifyMode::Replay)?;
         if back.tip()?.header.hash() != tip || back.state_root() != chain.state_root() {
@@ -134,6 +133,7 @@ pub fn import_json(from: &Path, to: &Path) -> R<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use weyachain::chain::{ChainParams, CoinMetadata, genesis_block};
     use weyachain::{Keypair, Transaction};
 
@@ -195,7 +195,7 @@ mod tests {
         std::fs::write(&json_path, chain.to_json().unwrap()).unwrap();
         let before = std::fs::read(&json_path).unwrap();
 
-        let summary = import_json(&json_path, &json_path).unwrap();
+        let summary = import_json(&json_path, &json_path, "devnet").unwrap();
         assert!(summary.contains("Imported 26 blocks"), "{summary}");
         assert_eq!(
             std::fs::read(&json_path).unwrap(),
@@ -228,7 +228,9 @@ mod tests {
         assert_eq!(info.tip_height, 25);
         assert!(info.tx_index_rows >= 25);
         // importing again is refused, the existing database is not touched
-        let error = import_json(&json_path, &json_path).unwrap_err().to_string();
+        let error = import_json(&json_path, &json_path, "devnet")
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("already exists"), "{error}");
     }
 
@@ -241,20 +243,20 @@ mod tests {
         value["balances"][0][1] = serde_json::json!(999_999_999u64);
         let tampered = dir.join("tampered.json");
         std::fs::write(&tampered, value.to_string()).unwrap();
-        assert!(import_json(&tampered, &tampered).is_err());
+        assert!(import_json(&tampered, &tampered, "devnet").is_err());
         assert!(!store::exists(&tampered));
         // not JSON at all, and a missing file
         let garbage = dir.join("garbage.json");
         std::fs::write(&garbage, "{{{").unwrap();
-        assert!(import_json(&garbage, &garbage).is_err());
+        assert!(import_json(&garbage, &garbage, "devnet").is_err());
         assert!(!store::exists(&garbage));
-        assert!(import_json(&dir.join("absent.json"), &dir.join("absent.json")).is_err());
+        assert!(import_json(&dir.join("absent.json"), &dir.join("absent.json"), "devnet").is_err());
         // a snapshot of the old protocol (v2, no state root) is refused with a clear error
         let mut old: serde_json::Value = serde_json::from_str(&chain.to_json().unwrap()).unwrap();
         old["protocol_version"] = serde_json::json!(2);
         let legacy = dir.join("legacy.json");
         std::fs::write(&legacy, old.to_string()).unwrap();
-        assert!(import_json(&legacy, &legacy).is_err());
+        assert!(import_json(&legacy, &legacy, "devnet").is_err());
         assert!(!store::exists(&legacy));
     }
 

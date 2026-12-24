@@ -32,6 +32,9 @@ export function countries(list) {
   return [...found.values()].sort((a, b) => a.country.localeCompare(b.country));
 }
 
+/** A place on the globe in this country, if one of its nodes has one. Nodes at home have none. */
+export const placeIn = (list, code) => list.find((row) => row.code === code && row.place.lat !== null)?.place ?? null;
+
 export function minersText(miners = []) {
   if (!miners.length) return 'Nobody mines in a browser right now.';
   const total = miners.reduce((sum, item) => sum + item.count, 0);

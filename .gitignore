@@ -1,6 +1,7 @@
 # build output
 /target
 /pkg
+/dist
 node_modules/
 
 # local node data (chain databases, node keys, peer books, pending pools)

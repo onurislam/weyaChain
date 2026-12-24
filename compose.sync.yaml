@@ -12,6 +12,7 @@ x-node: &node
 x-seed: &seed
   <<: *node
   environment:
+    NETWORK: devnet
     PEER_BIND: 0.0.0.0:9090
   networks: { default: { aliases: [seeds] } }
 
@@ -25,6 +26,7 @@ services:
       DNS_SEEDS: seeds:9090
       ALLOW_REMOTE_API: "1"
       RPC_BIND: 0.0.0.0:8081
+      NETWORK: devnet
       PEER_BIND: 0.0.0.0:9090
     ports: ["127.0.0.1:8086:8081"]
     volumes: ["newcomer:/data"]

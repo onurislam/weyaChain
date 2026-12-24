@@ -11,6 +11,7 @@ x-far-node: &far-node
   image: weyachain-node:local
   depends_on: [node]
 x-far-settings: &far-settings
+  NETWORK: devnet
   PEER_BIND: 0.0.0.0:9090
   PEER_SEEDS: primary-peer:9090
 x-places: &places
@@ -31,15 +32,15 @@ services:
     networks: { default: { ipv4_address: 10.213.7.20 } }
   far-node-1:
     <<: *far-node
-    environment: *far-settings
+    environment: { <<: *far-settings, PEER_ADVERTISE: "far-node-1:9090" }
     networks: { default: { ipv4_address: 10.213.7.13 } }
   far-node-2:
     <<: *far-node
-    environment: *far-settings
+    environment: { <<: *far-settings, PEER_ADVERTISE: "far-node-2:9090" }
     networks: { default: { ipv4_address: 10.213.7.14 } }
   far-node-3:
     <<: *far-node
-    environment: *far-settings
+    environment: { <<: *far-settings, PEER_ADVERTISE: "far-node-3:9090" }
     networks: { default: { ipv4_address: 10.213.7.15 } }
 
 networks:

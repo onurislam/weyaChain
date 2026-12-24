@@ -1,7 +1,7 @@
 import { $, el, setText } from '../shared/dom.js';
 import { createGlobe } from '../shared/globe.js';
 import { atMostEvery, startShell, untilDone } from '../shared/shell.js';
-import { countries, minersText, rows, summary } from './view.js';
+import { countries, minersText, placeIn, rows, summary } from './view.js';
 
 const globe = createGlobe($('#globe'), { interactive: true, labels: true, frame: (width, height) => ({ x: width / 2, y: height / 2, r: Math.min(width, height) * 0.42 }) });
 let refresh = () => {};
@@ -39,7 +39,7 @@ function draw() {
   list.replaceChildren(...visible.map(drawRow));
   if (focused >= 0) list.children[focused]?.firstElementChild.focus({ preventScroll: true });
 }
-filter.addEventListener('change', () => { draw(); const first = rows(view).find((row) => row.code === filter.value); if (first) globe.turnTo(first.place); });
+filter.addEventListener('change', () => { draw(); globe.turnTo(placeIn(rows(view), filter.value)); });
 
 async function load() {
   view = await api.get('network');
