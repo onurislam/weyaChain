@@ -22,6 +22,7 @@
    | `PEER_ADVERTISE` | `host:port` under which other nodes reach this one, with port 19090. Without it, others learn no address of this node and the Nodes app shows no place for it |
    | `PEER_SEEDS` | Other nodes as `host:port`, separated by commas |
    | `NODE_MEMORY` | `2g` by default: the memory limit of the node. Headers stay in memory, so it grows with the chain |
+   | `PEER_MAX_INBOUND` | `200` by default: how many nodes can be connected to this one |
    | `NETWORK` | `testnet` by default |
    | `GATEWAY_ALLOW_MINING` | `1` by default, so that external and browser miners can work |
 
@@ -46,6 +47,7 @@ PUBLIC_ADDRESS=seed1.example:19090 docker compose -f compose.seed.yaml up -d
 | `PUBLIC_ADDRESS` | Required. The address of this server as `host:port` |
 | `PEER_SEEDS` | The other seed nodes as `host:port`, separated by commas |
 | `NODE_MEMORY` | `2g` by default: the memory limit of the node |
+| `PEER_MAX_INBOUND` | `200` by default: how many nodes can be connected to this one. Nodes at home accept no connections, so each takes a place on up to eight public nodes. When the places run out, add seed nodes or raise the number, and with it `pids_limit` in the file: a connection takes four threads. At most four come from one /24 network |
 | `IMAGE` | Another image, for example one you built with `docker build -t weyachain-node .` before the first release |
 
 Put them into a file `.env` next to the Compose file, and `docker compose` finds them every time. Open TCP port 19090 in the firewall. All nodes of the testnet use this port, because the seed nodes behind one DNS name must share it. It is published for IPv4 only: Docker forwards IPv6 in a way that gives all peers the same address, and the limits per address would hit all of them. The node keeps every block but no address index, and its API can be reached only inside the container.

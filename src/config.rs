@@ -236,6 +236,15 @@ pub fn check_options(args: &[String]) -> R<()> {
         if pair.len() < 2 {
             return Err(format!("{} needs a value; {HELP}", pair[0]).into());
         }
+        if args
+            .iter()
+            .step_by(2)
+            .filter(|name| **name == pair[0])
+            .count()
+            > 1
+        {
+            return Err(format!("{} is given twice; {HELP}", pair[0]).into());
+        }
     }
     Ok(())
 }
@@ -270,6 +279,18 @@ fn check_address(setting: &str, address: &str) -> R<()> {
     Err(format!("{setting}: '{address}' is not an address of the form HOST:PORT").into())
 }
 
+/// Where the API of a node on this computer is, for the programs that use it.
+pub fn local_api(env: &dyn Fn(&str) -> Option<String>) -> R<String> {
+    let (_, port) = network_from(env("NETWORK"))?.default_ports();
+    Ok(format!("127.0.0.1:{port}"))
+}
+
+/// The network of this name; the testnet without one.
+fn network_from(name: Option<String>) -> R<Network> {
+    let name = name.filter(|name| !name.is_empty());
+    Network::parse(name.as_deref().unwrap_or("testnet"))
+}
+
 /// Builds the configuration. `env` is injected so tests do not touch the process environment.
 pub fn resolve(
     file: Option<FileConfig>,
@@ -288,10 +309,7 @@ pub fn resolve(
             })
             .or(from_file)
     };
-    let network = Network::parse(
-        &pick(Some("network"), &["NETWORK"], file.network.clone())
-            .unwrap_or_else(|| "testnet".to_owned()),
-    )?;
+    let network = network_from(pick(Some("network"), &["NETWORK"], file.network.clone()))?;
     let (p2p_port, rpc_port) = network.default_ports();
     let loopback = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
 
@@ -316,6 +334,10 @@ pub fn resolve(
     let public = pick(Some("public"), &["PEER_PUBLIC"], file.p2p.public.clone());
     if let Some(address) = &public {
         check_address("--public (PEER_PUBLIC)", address)?;
+    }
+    let advertise = pick(None, &["PEER_ADVERTISE"], file.p2p.advertise.clone());
+    if let Some(address) = &advertise {
+        check_address("PEER_ADVERTISE", address)?;
     }
     let p2p_bind = match pick(Some("p2p-bind"), &["PEER_BIND"], file.p2p.bind.clone()) {
         Some(addr) => addr
@@ -421,7 +443,7 @@ pub fn resolve(
         checkpoints_file: pick(None, &["CHECKPOINTS"], file.checkpoints_file.clone())
             .map(PathBuf::from),
         p2p_bind,
-        p2p_advertise: pick(None, &["PEER_ADVERTISE"], file.p2p.advertise.clone()).or(public),
+        p2p_advertise: advertise.or(public),
         seeds,
         dns_seeds,
         max_inbound: number("PEER_MAX_INBOUND", file.p2p.max_inbound)?,
@@ -645,6 +667,17 @@ mod tests {
         }
         assert!(resolve(None, &env_of(&[("PEER_SEEDS", "b")]), &[]).is_err());
         assert!(resolve(None, &env_of(&[("DNS_SEEDS", "b")]), &[]).is_err());
+        assert!(resolve(None, &env_of(&[("PEER_ADVERTISE", "b")]), &[]).is_err());
+    }
+
+    #[test]
+    fn miner_and_gateway_look_for_the_node_of_their_network() {
+        assert_eq!(local_api(&env_of(&[])).unwrap(), "127.0.0.1:18081");
+        let devnet = env_of(&[("NETWORK", "devnet")]);
+        assert_eq!(local_api(&devnet).unwrap(), "127.0.0.1:8081");
+        let miner = crate::miner::config_from(&args(&["--address", &"ab".repeat(32)]), &devnet);
+        assert_eq!(miner.unwrap().rpc, "127.0.0.1:8081");
+        assert!(local_api(&env_of(&[("NETWORK", "x")])).is_err());
     }
 
     #[test]
@@ -657,6 +690,7 @@ mod tests {
             (&["--seeds=a:1"], "--seeds=a:1"),
             (&["--network", "devnet", "--seeds"], "value"),
             (&["seeds"], "seeds"),
+            (&["--seeds", "a:1", "--seeds", "b:2"], "twice"),
         ] {
             let error = check_options(&args(list)).unwrap_err().to_string();
             assert!(error.contains(part) && error.contains("help"), "{error}");

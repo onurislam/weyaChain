@@ -105,8 +105,21 @@ pub enum Problem {
     Unresolved,
     /// Nobody answered.
     Unreachable,
+    /// Somebody answered and closed the connection at once: full, or this node is banned.
+    HungUp,
     /// Somebody answered who runs another network or version.
     OtherNetwork,
+}
+
+/// What the sync knows about the chain that a peer claims.
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    /// It has not seen all of it yet.
+    Open,
+    /// It is better than ours, but could not be downloaded or was refused.
+    Missed,
+    /// It has nothing for us.
+    Done,
 }
 
 /// How this node is connected, for the person who started it.
@@ -118,6 +131,8 @@ pub struct Health {
     pub target: Option<u64>,
     /// Whether a peer claims a chain that the sync has not looked at yet.
     pub checking: bool,
+    /// Whether a peer has a better chain that could not be downloaded or was refused.
+    pub missed: bool,
     /// What was wrong if there is no peer.
     pub problem: Problem,
 }
@@ -158,8 +173,7 @@ pub struct Peer {
     requests: Sender<Vec<u8>>,
     info: Mutex<PeerInfo>,
     score: AtomicI32,
-    /// Whether the sync has looked at the chain that it claims.
-    examined: AtomicBool,
+    look: Mutex<Look>,
     connected: Instant,
     /// Requests of the sync that it has not answered, oldest first.
     expected: Mutex<VecDeque<(Answer, u64)>>,
@@ -325,12 +339,15 @@ pub(crate) fn valid_addr_text(addr: &str) -> bool {
     let Some((host, port)) = addr.rsplit_once(':') else {
         return false;
     };
+    // Without brackets, the end of an IPv6 address would pass for a port.
+    let bracketed = host.starts_with('[') && host.ends_with(']');
     !host.is_empty()
+        && (bracketed || !host.contains([':', '[', ']']))
         && host.len() <= 253
         && port.parse::<u16>().is_ok_and(|p| p != 0)
         && host
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':'))
 }
 
 struct Fault {
@@ -412,10 +429,14 @@ impl Net {
     }
 
     pub fn health(&self) -> Health {
-        let (peers, checking) = {
+        let (peers, checking, missed) = {
             let peers = self.peers.lock().unwrap();
-            let examined = |peer: &Arc<Peer>| peer.examined.load(Ordering::Relaxed);
-            (peers.len(), !peers.values().all(examined))
+            let any = |look| {
+                peers
+                    .values()
+                    .any(|peer| *peer.look.lock().unwrap() == look)
+            };
+            (peers.len(), any(Look::Open), any(Look::Missed))
         };
         let height = self.height();
         let known = !self.cfg.seeds.is_empty()
@@ -431,6 +452,7 @@ impl Net {
             height,
             target: *self.sync_target.lock().unwrap(),
             checking,
+            missed,
             problem: self.problem.lock().unwrap().unwrap_or(nothing_yet),
         }
     }
@@ -743,6 +765,9 @@ impl Net {
         let conn = match transport::handshake(stream, &self.identity, !inbound) {
             Ok(conn) => Arc::new(conn),
             Err(error) => {
+                if dial_addr.is_some() {
+                    self.note_problem(Problem::HungUp);
+                }
                 self.note_dial_failure(&dial_addr);
                 eprintln!("p2p: handshake with {remote_addr} failed: {error}");
                 return;
@@ -763,9 +788,12 @@ impl Net {
         let their_hello = match conn.recv().map(|bytes| Message::decode(&bytes)) {
             Ok(Ok(Message::Hello(hello))) => hello,
             answer => {
-                if answer.is_ok() && dial_addr.is_some() {
-                    // Perhaps the greeting of a version to come.
-                    self.note_problem(Problem::OtherNetwork);
+                if dial_addr.is_some() {
+                    self.note_problem(match answer {
+                        // Perhaps the greeting of a version to come.
+                        Ok(_) => Problem::OtherNetwork,
+                        Err(_) => Problem::HungUp,
+                    });
                 }
                 eprintln!("p2p: {remote_addr} did not open with a hello");
                 conn.shutdown();
@@ -800,7 +828,7 @@ impl Net {
                 tip: their_hello.tip_hash.clone(),
             }),
             score: AtomicI32::new(0),
-            examined: AtomicBool::new(false),
+            look: Mutex::new(Look::Open),
             connected: Instant::now(),
             expected: Mutex::new(VecDeque::new()),
             received: Mutex::new(Received {
@@ -2144,6 +2172,7 @@ mod tests {
         assert_eq!(a.height(), 6);
         assert_eq!(asked.load(Ordering::Relaxed), 1, "surveyed once");
         assert_eq!(a.net.summaries()["peers"][0]["score"], 0);
+        assert!(a.net.health().missed);
         a.net.stop();
     }
 
@@ -2234,6 +2263,77 @@ mod tests {
             if index % 10_000 == 0 || index == blocks {
                 crate::save_chain(&mut chain, &dir.join("chain.json")).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn a_peer_that_does_not_show_its_chain_leaves_the_node_behind() {
+        let base = base_chain("net-mute", &Keypair::from_seed([7; 32]));
+        let mut long = base.clone();
+        extend_past(&mut long, 50, 1);
+        let a = node(base, &[], |cfg| {
+            cfg.timing.answer = Duration::from_millis(300)
+        });
+        let _conn = raw_peer_with_work(&a.net, &long, long.cumulative_work()).unwrap();
+        wait_for("the end of the patience", || {
+            let health = a.net.health();
+            health.peers == 1 && !health.checking
+        });
+        assert!(a.net.health().missed);
+        a.net.stop();
+    }
+
+    #[test]
+    fn a_short_chain_is_not_up_to_date_while_a_longer_one_is_surveyed() {
+        let base = base_chain("net-slow", &Keypair::from_seed([7; 32]));
+        let (mut short, mut long) = (base.clone(), base.clone());
+        extend_past(&mut short, 5, 1);
+        extend_past(&mut long, 1_200, 2);
+        let a = node(base, &[], |cfg| {
+            cfg.timing.brief = Duration::from_millis(100)
+        });
+        fake_peer(&a, &long, |message| {
+            if matches!(message, Message::GetHeaders { .. }) {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            Reply::Answer
+        });
+        fake_peer(&a, &short, |_| Reply::Answer);
+        wait_for("the short chain", || a.height() == 5);
+        while a.height() == 5 {
+            let health = a.net.health();
+            assert!(
+                health.height > 5 || health.checking || health.target.is_some(),
+                "{health:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        wait_for("the long chain", || a.height() == 1_200);
+        a.net.stop();
+    }
+
+    #[test]
+    fn a_full_node_is_not_mistaken_for_a_firewall() {
+        let chain = base_chain("net-full", &Keypair::from_seed([7; 32]));
+        let full = node(chain.clone(), &[], |cfg| cfg.max_inbound = 0);
+        let b = node(chain, &[&full], |_| {});
+        wait_for("the refusal", || b.net.health().problem == Problem::HungUp);
+        full.net.stop();
+        b.net.stop();
+    }
+
+    #[test]
+    fn addresses_have_a_port_and_ipv6_needs_brackets() {
+        for good in [
+            "a.example:1",
+            "10.0.0.1:19090",
+            "[2001:db8::5]:1",
+            "node_peer:9090",
+        ] {
+            assert!(valid_addr_text(good), "{good}");
+        }
+        for bad in ["2001:db8::5", "a", "a:0", ":1", "[::1:1", "a b:1", "a:b:1"] {
+            assert!(!valid_addr_text(bad), "{bad}");
         }
     }
 
@@ -2332,12 +2432,21 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(800));
         assert_eq!(a.height(), 0);
+        let health = a.net.health();
+        assert!(
+            health.missed && !health.checking,
+            "it is not up to date: {health:?}"
+        );
         assert!(
             asked.load(Ordering::Relaxed) < 40,
             "it is not asked over and over"
         );
         fake_peer(&a, &long, |_| Reply::Answer);
         wait_for("the whole chain", || a.height() == 200);
+        wait_for("nothing to be missed", || {
+            let health = a.net.health();
+            !health.missed && !health.checking
+        });
         let summary = a.net.summaries();
         let mut scores = summary["peers"]
             .as_array()

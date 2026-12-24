@@ -285,7 +285,7 @@ fn cannot_listen(address: SocketAddr, option: &str, error: &std::io::Error) -> S
             address.port()
         );
     }
-    format!("cannot listen on {address}: {error}")
+    format!("cannot listen on {address}: {error}. Choose another address with {option} HOST:PORT")
 }
 
 fn node_key_path(chain_path: &Path) -> PathBuf {

@@ -91,7 +91,10 @@ pub fn config_from(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> R<G
     };
     Ok(GatewayConfig {
         listen,
-        upstream: pick("upstream", "UPSTREAM").unwrap_or_else(|| "127.0.0.1:8081".to_owned()),
+        upstream: match pick("upstream", "UPSTREAM") {
+            Some(address) => address,
+            None => crate::config::local_api(env)?,
+        },
         allow_mining: flag_on("allow-mining", "GATEWAY_ALLOW_MINING"),
         rate_per_sec: number("rate", "GATEWAY_RATE", 20.0)?,
         burst: number("burst", "GATEWAY_BURST", 60.0)?,

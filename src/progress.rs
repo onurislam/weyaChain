@@ -21,6 +21,8 @@ enum State {
     Alone,
     Checking,
     Downloading,
+    /// Another node has a better chain that this one could not get.
+    Behind,
     UpToDate,
 }
 
@@ -63,6 +65,7 @@ impl Reporter {
                 target: Some(_), ..
             } => State::Downloading,
             Health { checking: true, .. } => State::Checking,
+            Health { missed: true, .. } => State::Behind,
             _ => State::UpToDate,
         };
         if state != self.state {
@@ -117,6 +120,9 @@ impl Reporter {
                  outgoing connections to port {}. Still trying...",
                 self.port
             ),
+            Problem::HungUp => "The nodes that answer hang up again. Perhaps they have no free \
+                                place. Still trying..."
+                .to_owned(),
             Problem::OtherNetwork => format!(
                 "The nodes that answer run another network or version. Get the newest version: \
                  {RELEASES}"
@@ -141,6 +147,10 @@ fn news(state: State, health: &Health) -> String {
         }
         (State::Checking, _) if health.peers == 1 => "Comparing its chain...".to_owned(),
         (State::Checking, _) => "Comparing their chains...".to_owned(),
+        (State::Behind, _) => format!(
+            "Stopped at block {height}: another node has a longer chain, but it could not be \
+             taken over"
+        ),
         _ => format!("Up to date at block {height}"),
     }
 }
@@ -203,6 +213,7 @@ mod tests {
             height,
             target: None,
             checking: false,
+            missed: false,
             problem: Problem::Unreachable,
         }
     }
@@ -273,6 +284,23 @@ mod tests {
     }
 
     #[test]
+    fn a_longer_chain_that_cannot_be_had_is_not_called_up_to_date() {
+        let mut watch = Watch::new(true, None);
+        let missed = Health {
+            missed: true,
+            ..health(2, 50)
+        };
+        assert_eq!(
+            watch.during(1, 100, missed),
+            at(
+                &[1],
+                "Connected to 2 nodes. Stopped at block 50: another node has a longer chain, but \
+                 it could not be taken over"
+            )
+        );
+    }
+
+    #[test]
     fn a_node_that_finds_nobody_says_why_after_half_a_minute() {
         for (problem, expected) in [
             (
@@ -289,6 +317,11 @@ mod tests {
                 Problem::Unreachable,
                 "No other node answers. Check the internet connection. A firewall may block \
                  outgoing connections to port 19090. Still trying...",
+            ),
+            (
+                Problem::HungUp,
+                "The nodes that answer hang up again. Perhaps they have no free place. Still \
+                 trying...",
             ),
             (
                 Problem::OtherNetwork,

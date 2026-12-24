@@ -18,7 +18,8 @@ certificate: choose "More info", then "Run anyway".`,
   macos: `Double-click weyachain-node. macOS refuses the first time, because the file has no paid
 certificate: open System Settings, "Privacy & Security", and choose "Open Anyway". Or run
 this in a terminal, in this folder:
-  xattr -d com.apple.quarantine weyachain-node && ./weyachain-node`,
+  xattr -d com.apple.quarantine weyachain-node
+  ./weyachain-node`,
   linux: `Run it in a terminal, in this folder:
   ./weyachain-node`,
 }[os];

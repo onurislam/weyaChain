@@ -9,7 +9,8 @@ services:
     tmpfs: ["/tmp:size=16m"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    pids_limit: 1024
+    # four threads for every connection
+    pids_limit: 2048
     # grows with the chain
     mem_limit: ${NODE_MEMORY:-2g}
     environment:
@@ -17,6 +18,8 @@ services:
       PEER_PUBLIC: ${PUBLIC_ADDRESS:?the address of this server as HOST:PORT}
       # the other seed nodes, separated by commas
       PEER_SEEDS: ${PEER_SEEDS:-}
+      # nodes at home accept no connections, so all of them need a place on the seed nodes
+      PEER_MAX_INBOUND: ${PEER_MAX_INBOUND:-200}
       # newcomers need every old block
       PRUNING: full
     ports:

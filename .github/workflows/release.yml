@@ -1,5 +1,5 @@
 # Builds the programs and the image that people download, and tries each on its own system.
-# Only a tag v<version> publishes them. Started by hand, or by a pull request that changes what
+# Only pushing a tag v<version> publishes them. Started by hand, or by a pull request that changes what
 # belongs to a release, the workflow does everything else.
 name: Release
 
@@ -79,7 +79,8 @@ jobs:
 
   image:
     name: Image for ${{ matrix.arch }}
-    needs: version
+    # nothing is pushed before all programs have passed
+    needs: [version, program]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -100,7 +101,7 @@ jobs:
       - name: Start it, and join the network of a seed node
         run: node scripts/live-image-smoke.mjs "$IMAGE:$TAG"
       - name: Push the part for this architecture
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           TOKEN: ${{ github.token }}
         run: |
@@ -108,7 +109,7 @@ jobs:
           docker push "$IMAGE:$TAG"
 
   publish:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [version, program, image]
     runs-on: ubuntu-latest
     timeout-minutes: 15

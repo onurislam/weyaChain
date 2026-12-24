@@ -44,7 +44,10 @@ pub fn config_from(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> R<M
         None => None,
     };
     Ok(MinerConfig {
-        rpc: pick("rpc", "NODE_RPC").unwrap_or_else(|| "127.0.0.1:8081".to_owned()),
+        rpc: match pick("rpc", "NODE_RPC") {
+            Some(address) => address,
+            None => crate::config::local_api(env)?,
+        },
         address,
         count,
         idle: Duration::from_millis(
