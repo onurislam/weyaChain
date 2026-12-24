@@ -44,6 +44,8 @@ pub struct GatewayConfig {
     pub metrics_listen: Option<SocketAddr>,
     /// MMDB file with the countries of IP addresses, to count web miners per country.
     pub places_db: Option<PathBuf>,
+    /// `host:port` of the faucet, if the network has one.
+    pub faucet: Option<String>,
 }
 
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -109,6 +111,7 @@ pub fn config_from(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> R<G
             .transpose()
             .map_err(|_| "gateway metrics address must be host:port")?,
         places_db: pick("places", "PLACES_DB").map(PathBuf::from),
+        faucet: pick("faucet", "FAUCET"),
     })
 }
 
@@ -130,6 +133,8 @@ const PUBLIC_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/transaction", false),
     ("GET", "/events", false),
     ("POST", "/transactions", false),
+    ("GET", "/faucet", false),
+    ("POST", "/faucet", false),
     ("GET", "/mining-job", true),
     ("POST", "/blocks", true),
 ];
@@ -480,6 +485,22 @@ fn handle(mut stream: TcpStream, mut slot: SlotGuard, shared: &Shared) {
             refuse(stream, 405, "method not allowed", "")
         };
     }
+    let mut upstream = &config.upstream;
+    if route == "/faucet" {
+        match &config.faucet {
+            Some(faucet) => upstream = faucet,
+            None => return refuse(stream, 404, "this network has no faucet", ""),
+        }
+        // Browsers send this type to another origin only after asking us. Any website could
+        // use up the coins of its visitors otherwise.
+        let is_json = head.request.header("content-type").is_some_and(|value| {
+            let kind = value.split(';').next().unwrap_or("").trim();
+            kind.eq_ignore_ascii_case("application/json")
+        });
+        if !is_get && !is_json {
+            return refuse(stream, 415, "the body must be application/json", "");
+        }
+    }
     // Held until the request is finished, because the body stays in memory that long.
     let mut _large = None;
     match head.is_large(config.allow_mining) {
@@ -533,11 +554,20 @@ fn handle(mut stream: TcpStream, mut slot: SlotGuard, shared: &Shared) {
         return;
     }
     let body = (request.method == "POST").then_some(request.body.as_slice());
-    match httpc::request(
-        &config.upstream,
+    // Only the faucet has to know who asks.
+    let (headers, unavailable) = match route {
+        "/faucet" => (
+            format!("X-Forwarded-For: {address}\r\n"),
+            "faucet unavailable",
+        ),
+        _ => (String::new(), "node unavailable"),
+    };
+    match httpc::request_with(
+        upstream,
         &request.method,
         target,
         body,
+        &headers,
         Duration::from_secs(10),
     ) {
         Ok(mut response) => {
@@ -556,8 +586,8 @@ fn handle(mut stream: TcpStream, mut slot: SlotGuard, shared: &Shared) {
             reply(&mut stream, response.status, &response.body, "")
         }
         Err(error) => {
-            eprintln!("gateway: upstream {} failed: {error}", config.upstream);
-            reply(&mut stream, 502, &error_body("node unavailable"), "")
+            eprintln!("gateway: upstream {upstream} failed: {error}");
+            reply(&mut stream, 502, &error_body(unavailable), "")
         }
     }
 }
@@ -667,6 +697,7 @@ mod tests {
             max_per_client: 100,
             metrics_listen: None,
             places_db: Some(crate::places::tests::test_file()),
+            faucet: None,
         };
         tweak(&mut config);
         std::thread::spawn(move || serve(listener, None, config));
@@ -992,6 +1023,91 @@ mod tests {
         let gone = start + MINER_PATIENCE;
         assert_eq!(miners.per_country(gone)[0]["count"], 1);
         assert_eq!(miners.seen.lock().unwrap().len(), 1);
+    }
+
+    /// Status and body of a request with these header lines.
+    fn call_with(addr: &str, method: &str, headers: &str, body: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let length = body.len();
+        write!(
+            stream,
+            "{method} /v1/faucet HTTP/1.1\r\n{headers}Content-Length: {length}\r\n\r\n{body}"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let status = answer[9..12].parse().unwrap();
+        (status, answer.split_once("\r\n\r\n").unwrap().1.to_owned())
+    }
+
+    /// Answers with the client that the gateway names, and the request line.
+    fn fake_faucet() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let request = http::read_request(&mut stream, http::REQUEST_DEADLINE).unwrap();
+                let client = request.header("x-forwarded-for").unwrap_or("nobody");
+                let text = format!("{} {} for {client}", request.method, request.target);
+                let _ = write_response(&mut stream, 409, "text/plain", text.as_bytes(), "");
+            }
+        });
+        addr
+    }
+
+    const JSON: &str = "Content-Type: application/json; charset=utf-8\r\n";
+
+    #[test]
+    fn the_faucet_learns_who_asks_and_the_node_nothing() {
+        let (node, seen) = fake_node();
+        let faucet = Some(fake_faucet());
+        let direct = start(node.clone(), |c| c.faucet = faucet.clone());
+        let forged = format!("{JSON}X-Forwarded-For: 203.0.113.9\r\n");
+        assert_eq!(
+            call_with(&direct, "GET", "", ""),
+            (409, "GET /faucet for 127.0.0.1".to_owned())
+        );
+        assert_eq!(
+            call_with(&direct, "POST", &forged, "{}"),
+            (409, "POST /faucet for 127.0.0.1".to_owned())
+        );
+        let behind_proxy = start(node, |c| {
+            c.faucet = faucet.clone();
+            c.trust_proxy = true;
+        });
+        let forged = format!("{JSON}X-Forwarded-For: 203.0.113.9, 198.51.100.7\r\n");
+        assert_eq!(
+            call_with(&behind_proxy, "POST", &forged, "{}"),
+            (409, "POST /faucet for 198.51.100.7".to_owned())
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_foreign_website_cannot_ask_for_its_visitors() {
+        let (node, _) = fake_node();
+        let gateway = start(node, |c| c.faucet = Some(fake_faucet()));
+        for kind in ["", "Content-Type: text/plain\r\n"] {
+            assert_eq!(call_with(&gateway, "POST", kind, "{}").0, 415, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_missing_faucet_is_not_a_missing_node() {
+        let (node, seen) = fake_node();
+        let without = start(node.clone(), |_| {});
+        for method in ["GET", "POST"] {
+            let (status, body) = call_with(&without, method, JSON, "{}");
+            assert_eq!(status, 404);
+            assert!(body.contains("no faucet"), "{body}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        let dead = start(node, |c| c.faucet = Some("127.0.0.1:1".to_owned()));
+        let (status, body) = call_with(&dead, "GET", "", "");
+        assert_eq!(status, 502);
+        assert!(body.contains("faucet unavailable"), "{body}");
+        assert_eq!(call(&dead, "GET", "/v1/status", b"").0, 200);
     }
 
     #[test]

@@ -10,6 +10,8 @@ services:
   gateway:
     ports:
       - "127.0.0.1:8085:8080"
+  # The check decides itself when a block is mined.
+  faucet: { profiles: ["faucet"] }
   explorer: { ports: ["127.0.0.1:8095:8080"] }
   wallet: { ports: ["127.0.0.1:8096:8080"] }
   web-miner: { ports: ["127.0.0.1:8097:8080"] }

@@ -9,6 +9,7 @@ import { fromWords, toWords } from './mnemonic.js';
 import { createVault, secretFromFile } from './vault.js';
 import { createHistory } from './history.js';
 import { createSender } from './sender.js';
+import { createFaucet, incoming, refusalText } from './faucet.js';
 import { qrPath } from './qr.js';
 
 const LOCK_AFTER = 5 * 60_000;
@@ -19,6 +20,7 @@ const vault = createVault(localStorage, (secret) => core.account(secret).address
 let refresh = () => {};
 const { api, config, watch: follow } = await startShell('wallet', { onEvent: () => refresh() });
 const sender = createSender(api);
+const faucet = createFaucet(api);
 
 /** The secret of a wallet that is being made; wiped as soon as it is stored or given up. */
 let draft = null;
@@ -153,6 +155,8 @@ function openWallet() {
   $('#qr path').setAttribute('d', qrPath(address));
   for (const id of ['balance']) setText($(`#${id}`), '…');
   openPanelsClosed();
+  $('#faucet').hidden = true;
+  $('#faucet-error').textContent = '';
   const opened = {};
   openWallet.current = opened;
   const isCurrent = () => openWallet.current === opened && vault.unlocked && vault.address === address;
@@ -165,6 +169,7 @@ function openWallet() {
     history.refresh(answer);
     drawHistory(answer, history);
     drawBalance();
+    faucet.offers(answer).then((offered) => { if (!isCurrent() || account !== answer) return; $('#faucet').hidden = !offered; if (!offered) $('#faucet-error').textContent = ''; });
     await drawProof(proof, address);
   };
   refresh = atMostEvery(1000, () => load().catch(() => {}));
@@ -188,8 +193,8 @@ function drawBalance() {
   setText($('#symbol'), coin.symbol);
   const parts = [];
   if (outgoing() > 0n) parts.push(`${formatCoins(outgoing(), coin)} on the way out`);
-  const incoming = account.pending.filter((tx) => tx.to === account.address && tx.from !== account.address).reduce((sum, tx) => sum + BigInt(tx.amount), 0n);
-  if (incoming > 0n) parts.push(`${formatCoins(incoming, coin)} on the way in`);
+  const arriving = incoming(account);
+  if (arriving > 0n) parts.push(`${formatCoins(arriving, coin)} on the way in`);
   if (BigInt(account.immature) > 0n) parts.push(`${formatCoins(account.immature, coin)} of mining rewards not spendable yet`);
   setText($('#balance-more'), parts.join(', '));
   setText($('#send-available'), `${formatCoins(available(), coin)} available`);
@@ -268,24 +273,38 @@ $('#send-now').addEventListener('click', async () => {
     if (vault.unlocked && vault.address === from) {
       // Someone who cancelled meanwhile may be filling in the next one.
       if (review === current) { review = null; $('#review-dialog').close(); $('#send-form').reset(); openPanel(''); }
-      watch(signed.hash, amount, to, status);
+      watch(signed.hash, `${formatCoins(amount, status.coin)} to ${shortHash(to, 6)}`, status);
     }
     refresh();
   } catch (problem) { error.textContent = problem.message; }
   button.disabled = false;
 });
 
-function watch(hash, amount, to, now) {
+function watch(hash, what, now) {
   stopWatching();
   const node = $('#sent');
   const standing = el('strong', {}, 'Pending');
-  node.replaceChildren(el('span', {}, `${formatCoins(amount, now.coin)} to ${shortHash(to, 6)}`), ' ', standing);
+  node.replaceChildren(el('span', {}, what), ' ', standing);
   node.hidden = false;
   stopWatching = follow(hash, (event) => {
     setText(standing, confirmationLabel(event.status, event.confirmations ?? 0, now.confirmations_required));
     if (event.confirmations >= now.confirmations_required) stopWatching();
   });
 }
+
+$('#faucet').addEventListener('click', async ({ currentTarget: button }) => {
+  const opened = openWallet.current;
+  // The wallet may be locked, or another one open, when the answer comes.
+  const isCurrent = () => openWallet.current === opened && vault.unlocked;
+  const error = $('#faucet-error');
+  button.disabled = true;
+  error.textContent = '';
+  try {
+    const { hash, amount } = await api.post('faucet', { address: vault.address });
+    if (isCurrent()) { button.hidden = true; watch(hash, `${formatCoins(amount, status.coin)} of test coins`, status); refresh(); }
+  } catch (problem) { if (isCurrent()) error.textContent = refusalText(problem); }
+  button.disabled = false;
+});
 
 $('#download').addEventListener('click', () => {
   const url = URL.createObjectURL(new Blob([JSON.stringify(vault.backup, null, 2)], { type: 'application/json' }));

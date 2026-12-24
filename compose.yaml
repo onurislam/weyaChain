@@ -87,6 +87,7 @@ services:
       GATEWAY_ALLOW_MINING: "1"
       GATEWAY_RATE: "20"
       GATEWAY_BURST: "60"
+      FAUCET: faucet:8086
     ports:
       - "127.0.0.1:8084:8080"
     depends_on:
@@ -129,7 +130,27 @@ services:
     depends_on:
       - node
 
+  # docker compose --profile faucet up faucet: test coins for the wallet. It also mines.
+  faucet:
+    <<: *node
+    profiles: ["faucet"]
+    container_name: weyachain-faucet
+    command: ["faucet"]
+    cpus: 1
+    environment:
+      FAUCET_BIND: 0.0.0.0:8086
+      NODE_RPC: node:8081
+      FAUCET_DATA: /data
+      # a small stock keeps the difficulty low; here all clients look like one
+      FAUCET_PER_DAY: "20"
+      FAUCET_PER_NETWORK: "20"
+    volumes:
+      - weya-devnet-v5-faucet:/data
+    depends_on:
+      - node
+
 volumes:
+  weya-devnet-v5-faucet:
   weya-devnet-v5-node:
   weya-devnet-v5-peer-1:
   weya-devnet-v5-peer-2:

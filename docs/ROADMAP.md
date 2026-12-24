@@ -18,7 +18,7 @@ Features come first; the large test campaigns (fuzzing, attack scenarios, load, 
 2. **Package B1: post-quantum signatures** (code done). Changed the transaction format and therefore the chain, so it had to land before any testnet. Includes the compact block encoding that the larger signatures need. (Phases 1 and 3)
 3. **Package B2: four separate web apps.** Explorer, wallet, web miner and nodes, each built and served on its own. (Phase 4)
 4. **Package C: node features the testnet needs** (code done). Sync of any length from several peers, lasting bans, DNS seeds, visible progress and locked-down containers. Fast sync waits for measurements from the closed testnet. (Phases 2, 3 and 7)
-5. **Package D: testnet preparation.** The first part is code done: anyone can open a node without settings, releases are built and checked for Windows, Linux and as an image, and seed nodes have a Compose file. Still to come: faucet, operator guide, API documentation and risk text. (Phases 4, 7 and 9)
+5. **Package D: testnet preparation.** The first part is code done: anyone can open a node without settings, releases are built and checked for Windows, Linux and as an image, and seed nodes have a Compose file. So is the second: a faucet in the wallet. Still to come: operator guide, API documentation and risk text. (Phases 4, 7 and 9)
 
 Finalising the Proposed ADRs and the capacity document (Phase 0) runs alongside and must be done before the closed testnet (Phase 8).
 
@@ -105,7 +105,7 @@ Design: [design note 0002](architecture/design/0002-storage-state-root-node.md).
 - [x] Address history and transaction search in the Explorer, from the node's own indexes.
 - [ ] Statistics over the whole chain, which would need a separate indexer.
 - [ ] Decide whether browser mining stays meaningful next to GPUs and ASICs, and whether a pool protocol is needed.
-- [ ] Testnet faucet service with abuse protection. The dev faucet seed is never enabled outside devnet.
+- [x] Testnet faucet service with limits per address, per network and per day, and a button in the wallet. The dev faucet seed is never enabled outside devnet.
 
 ## Phase 5: Tokens, AMM and Applications (later, scope-dependent)
 

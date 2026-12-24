@@ -118,6 +118,21 @@ Note: block timestamps may run at most 120 s ahead of the clock, so the script m
 node scripts/live-split-smoke.cjs                   # whitelist, 404s, 429 flood, miner --count 2
 ```
 
+## Test coins
+
+```sh
+docker compose --profile faucet up --build --detach
+```
+
+This adds the faucet, and the Wallet offers "Get test coins" while it is empty. The faucet also mines, all the time if nobody else does, so leave it out for the smoke tests above. They decide themselves when a block is mined.
+
+```sh
+cargo build --release
+node scripts/live-faucet-smoke.mjs target/release/weyachain-node   # needs no Docker and no running devnet
+```
+
+`weyachain-node faucet` takes `--listen`, `--rpc`, `--data`, `--amount`, `--per-network` and `--per-day`. [DEPLOY.md](DEPLOY.md#the-faucet) explains them.
+
 ## Configuration, networks, pruning
 
 Settings come from CLI flags, then environment, then a JSON file (`--config` / `CONFIG_FILE`; sections `p2p`, `rpc`, `storage`, `mining`). `NETWORK=testnet|mainnet|devnet` selects ports, genesis and chain ID; the default is the testnet, so the Compose files name the devnet. Testnet and mainnet genesis are embedded and hash-pinned. Without `--data`, `CHAIN_DATA` or `DATA_DIR` the chain is kept in the user's own folder, one directory per network; the image keeps it in `/data`. `PRUNING=archive|full|pruned` with `KEEP_BLOCKS`. Database tools: `weyachain-node db info|verify|prune|migrate|import-json --from chain.json|backup --to PATH` (`--data PATH`; `prune`, `migrate`, `import-json` need the node stopped).
