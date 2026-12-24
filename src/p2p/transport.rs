@@ -9,6 +9,7 @@ use snow::{Builder, TransportState};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use weyachain::NodeKey;
 
@@ -26,6 +27,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct SecureConn {
     reader: Mutex<TcpStream>,
     writer: Mutex<TcpStream>,
+    /// Closes the connection without waiting for a `send` that is stuck.
+    control: TcpStream,
+    /// Bytes read so far.
+    received: AtomicU64,
     noise: Mutex<TransportState>,
     pub remote: PeerId,
     #[allow(dead_code)]
@@ -137,6 +142,8 @@ pub fn handshake(
     };
     Ok(SecureConn {
         reader: Mutex::new(stream.try_clone()?),
+        control: stream.try_clone()?,
+        received: AtomicU64::new(0),
         writer: Mutex::new(stream),
         noise: Mutex::new(state),
         remote,
@@ -194,6 +201,7 @@ impl SecureConn {
             }
             let mut ciphertext = vec![0u8; length];
             reader.read_exact(&mut ciphertext)?;
+            self.received.fetch_add(length as u64, Ordering::Relaxed);
             let n = self
                 .noise
                 .lock()
@@ -225,9 +233,11 @@ impl SecureConn {
     }
 
     pub fn shutdown(&self) {
-        if let Ok(writer) = self.writer.lock() {
-            writer.shutdown(Shutdown::Both).ok();
-        }
+        self.control.shutdown(Shutdown::Both).ok();
+    }
+
+    pub fn received_bytes(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
     }
 }
 
@@ -297,6 +307,24 @@ mod tests {
             w.write_all(&ct[..n]).unwrap();
         }
         assert!(server.recv().is_err());
+    }
+
+    #[test]
+    fn a_connection_closes_while_a_send_is_stuck() {
+        let (client, server, _, _) = pair();
+        let client = std::sync::Arc::new(client);
+        let sending = std::sync::Arc::clone(&client);
+        // nobody reads on the other side, so this fills the socket and waits
+        let stuck = std::thread::spawn(move || {
+            let message = vec![0u8; MAX_MESSAGE_BYTES];
+            while sending.send(&message).is_ok() {}
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        let started = std::time::Instant::now();
+        client.shutdown();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(server);
+        stuck.join().unwrap();
     }
 
     #[test]

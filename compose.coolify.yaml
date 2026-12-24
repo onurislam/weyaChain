@@ -1,6 +1,17 @@
 # Public deployment on Coolify: see docs/DEPLOY.md. Coolify's proxy terminates HTTPS and sends
 # requests to the gateway and the four apps by domain. Only the P2P port is published on the host.
+# No container can write outside its volumes and /tmp or gain privileges.
+x-locked: &locked
+  read_only: true
+  tmpfs: ["/tmp:size=16m"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 1024
+# nginx writes its configuration at the start.
 x-app: &app
+  <<: *locked
+  tmpfs: ["/tmp:size=16m", "/etc/nginx/conf.d:size=1m,uid=101,gid=101"]
+  mem_limit: 128m
   restart: unless-stopped
 x-app-addresses: &app-addresses
   # what browsers use, with the version: https://api.example/v1/
@@ -12,6 +23,9 @@ x-app-addresses: &app-addresses
 
 services:
   node:
+    <<: *locked
+    # grows with the chain
+    mem_limit: ${NODE_MEMORY:-2g}
     build: .
     command: ["node"]
     environment:
@@ -43,6 +57,8 @@ services:
       start_period: 60s
     restart: unless-stopped
   gateway:
+    <<: *locked
+    mem_limit: 512m
     build: .
     command: ["gateway"]
     environment:
@@ -90,6 +106,8 @@ services:
   # Downloads the places of IP addresses (DB-IP Lite, CC BY 4.0) once a month. Without them the
   # apps work and show no places.
   places:
+    <<: *locked
+    mem_limit: 128m
     build:
       context: .
       dockerfile_inline: |

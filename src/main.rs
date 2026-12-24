@@ -214,7 +214,9 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     net_config.max_inbound = cfg.max_inbound.unwrap_or(net_config.max_inbound);
     net_config.max_outbound = cfg.max_outbound.unwrap_or(net_config.max_outbound);
     net_config.max_per_subnet = cfg.max_per_subnet.unwrap_or(net_config.max_per_subnet);
-    net_config.addrbook_path = Some(peers_path(&path));
+    net_config.dns_seeds = cfg.dns_seeds.clone();
+    net_config.addrbook_path = Some(beside(&path, ".peers.json"));
+    net_config.bans_path = Some(beside(&path, ".bans.json"));
     net_config.places = cfg.places_db.clone();
     let net = p2p::Net::start(net_config, identity, Arc::clone(&state), path.clone())?;
     println!(
@@ -245,9 +247,10 @@ fn node_key_path(chain_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn peers_path(chain_path: &Path) -> PathBuf {
+/// The file next to the chain with `suffix` added to its name.
+fn beside(chain_path: &Path, suffix: &str) -> PathBuf {
     let mut name = chain_path.as_os_str().to_owned();
-    name.push(".peers.json");
+    name.push(suffix);
     PathBuf::from(name)
 }
 
@@ -326,7 +329,7 @@ fn handle_http(
             let guard = state.lock().unwrap();
             json_response(
                 200,
-                &serde_json::json!({"chain_id": guard.chain.chain_id, "protocol_version": guard.chain.protocol_version, "height": guard.chain.height().unwrap_or(0), "tip_hash": hex::encode(guard.chain.tip().map(|b| b.header.hash()).unwrap_or([0;32])), "state_root": hex::encode(guard.chain.state_root()), "pending_transactions": guard.pool.len(), "coin": guard.chain.coin, "block_reward": guard.chain.params.block_reward, "min_fee": guard.chain.params.min_fee, "target_block_time": guard.chain.params.target_block_time, "coinbase_maturity": guard.chain.params.coinbase_maturity, "confirmations_required": CONFIRMATIONS_REQUIRED}),
+                &serde_json::json!({"chain_id": guard.chain.chain_id, "protocol_version": guard.chain.protocol_version, "height": guard.chain.height().unwrap_or(0), "tip_hash": hex::encode(guard.chain.tip().map(|b| b.header.hash()).unwrap_or([0;32])), "state_root": hex::encode(guard.chain.state_root()), "pending_transactions": guard.pool.len(), "coin": guard.chain.coin, "block_reward": guard.chain.params.block_reward, "min_fee": guard.chain.params.min_fee, "target_block_time": guard.chain.params.target_block_time, "coinbase_maturity": guard.chain.params.coinbase_maturity, "confirmations_required": CONFIRMATIONS_REQUIRED, "sync": p2p::sync_json(guard.chain.height().unwrap_or(0), p2p::sync_target())}),
             )
         }
         ("GET", "/block") => json_answer(api::block(&state, path, query)),
@@ -629,7 +632,12 @@ fn handle_http(
         ("GET", "/peers") => json_response(200, &p2p::peer_summaries()),
         ("GET", "/metrics") => {
             let (inbound, outbound) = p2p::peer_counts();
-            let text = metrics::node(&state.lock().unwrap(), inbound, outbound);
+            let text = metrics::node(
+                &state.lock().unwrap(),
+                inbound,
+                outbound,
+                p2p::sync_target(),
+            );
             (200, metrics::CONTENT_TYPE.to_owned(), text.into_bytes())
         }
         ("OPTIONS", _) => (204, "application/json".to_owned(), Vec::new()),
@@ -2032,7 +2040,7 @@ mod api_tests {
             events: Default::default(),
             view: None,
         };
-        let text = metrics::node(&state, 2, 5);
+        let text = metrics::node(&state, 2, 5, Some(70));
         let has = |line: &str| assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         let tip = long.tip_entry().unwrap();
         has(&format!("weya_height {}", tip.header.index));
@@ -2044,10 +2052,11 @@ mod api_tests {
         has("weya_peers{direction=\"outbound\"} 5");
         has("weya_pool_transactions 1");
         has("weya_reorgs_total 0");
+        has("weya_sync_target_height 70");
         state
             .events
             .publish(events::between(&short, &long).unwrap());
-        let text = metrics::node(&state, 0, 0);
+        let text = metrics::node(&state, 0, 0, None);
         let depth = short.reorg_depth_to(&long);
         assert!(text.contains("\nweya_reorgs_total 1\n"));
         assert!(text.contains(&format!("\nweya_last_reorg_depth {depth}\n")));

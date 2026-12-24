@@ -19,6 +19,13 @@ test('rows say where a node is and how far behind the best one', () => {
   assert.equal(list[2].version, 'Unknown version');
 });
 
+test('a node that downloads blocks says how far it is', () => {
+  const list = rows({ ...view, self: { ...view.self, sync: { height: 41_000, target: 118_000 } } });
+  assert.equal(list[0].progress.text, 'Catching up: block 41,000 of 118,000');
+  assert.equal(list[0].progress.late, true);
+  assert.equal(rows({ ...view, self: { ...view.self, sync: null } })[0].progress.text, '2 blocks behind');
+});
+
 test('totals and countries count this node too', () => {
   const list = rows(view);
   assert.equal(summary(list), '3 nodes in 2 countries, 2 behind');

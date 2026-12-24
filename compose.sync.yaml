@@ -1,0 +1,36 @@
+# Three nodes with a long chain and an empty one that only knows a DNS name. Used and filled by
+# scripts/live-sync-smoke.cjs.
+name: weya-sync-check
+x-node: &node
+  image: weyachain-node:local
+  read_only: true
+  tmpfs: ["/tmp:size=16m"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 1024
+  mem_limit: 1g
+x-seed: &seed
+  <<: *node
+  environment:
+    PEER_BIND: 0.0.0.0:9090
+  networks: { default: { aliases: [seeds] } }
+
+services:
+  seed-1: { <<: *seed, volumes: ["seed-1:/data"] }
+  seed-2: { <<: *seed, volumes: ["seed-2:/data"] }
+  seed-3: { <<: *seed, volumes: ["seed-3:/data"] }
+  newcomer:
+    <<: *node
+    environment:
+      DNS_SEEDS: seeds:9090
+      ALLOW_REMOTE_API: "1"
+      RPC_BIND: 0.0.0.0:8081
+      PEER_BIND: 0.0.0.0:9090
+    ports: ["127.0.0.1:8086:8081"]
+    volumes: ["newcomer:/data"]
+
+volumes:
+  seed-1:
+  seed-2:
+  seed-3:
+  newcomer:

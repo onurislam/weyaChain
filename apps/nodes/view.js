@@ -8,7 +8,7 @@ export function rows(view) {
   // Heights are what the nodes claim; one too large for a number must not stop the page.
   const [self, ...nodes] = [view.self, ...view.nodes].map((node) => ({ ...node, height: Number(node.height) }));
   const best = Math.max(self.height, ...nodes.map((node) => node.height));
-  const progress = ({ height }) => (height >= best ? { late: false, text: 'up to date' } : { late: true, text: `${formatNumber(best - height)} ${best - height === 1 ? 'block' : 'blocks'} behind` });
+  const progress = ({ height, sync }) => (sync ? { late: true, text: `Catching up: block ${formatNumber(sync.height)} of ${formatNumber(sync.target)}` } : height >= best ? { late: false, text: 'up to date' } : { late: true, text: `${formatNumber(best - height)} ${best - height === 1 ? 'block' : 'blocks'} behind` });
   const row = (node, own) => ({
     own, place: node.place, code: node.place?.code ?? '', country: node.place?.country ?? '', name: placeName(node.place),
     height: `Block ${formatNumber(node.height)}`, progress: progress(node), version: node.version ? `Version ${node.version}` : 'Unknown version',

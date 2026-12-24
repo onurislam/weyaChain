@@ -22,7 +22,7 @@ impl Text {
     }
 }
 
-pub fn node(state: &NodeState, inbound: usize, outbound: usize) -> String {
+pub fn node(state: &NodeState, inbound: usize, outbound: usize, target: Option<u64>) -> String {
     let mut text = Text::default();
     if let Ok(tip) = state.chain.tip_entry() {
         text.single(
@@ -36,6 +36,14 @@ pub fn node(state: &NodeState, inbound: usize, outbound: usize) -> String {
             "gauge",
             "Timestamp of the newest block.",
             tip.header.timestamp,
+        );
+    }
+    if let Some(target) = target {
+        text.single(
+            "weya_sync_target_height",
+            "gauge",
+            "Height that the running sync leads to. Absent when there is none.",
+            target,
         );
     }
     text.metric("weya_peers", "gauge", "Connected peers.");
