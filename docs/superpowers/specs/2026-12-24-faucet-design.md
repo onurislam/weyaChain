@@ -62,7 +62,7 @@ The button appears when the network has a faucet that can pay, and the wallet ho
 10 WEYA of test coins. Pending
 ```
 
-If the faucet refuses, its reason is shown in the same place: "This address already got test coins. Try again in 7 hours."
+If the faucet refuses, its reason is shown below the button: "This address already got test coins. Try again in 7 hours."
 
 ### The API
 
