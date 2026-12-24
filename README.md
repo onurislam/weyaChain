@@ -24,7 +24,7 @@ A proof-of-work blockchain written in Rust, with a wallet, an explorer and a min
 
 A node downloads the chain, checks every block and passes new ones on. You need no account, no settings and no open port.
 
-**Download.** Get the file for Windows, macOS or Linux from the [releases](https://github.com/onurislam/weyaChain/releases), unpack it and start `weyachain-node`. The files carry no paid certificate, so Windows and macOS warn at the first start; the `README.txt` next to the program says how to go on.
+**Download.** Get the file for Windows or Linux from the [releases](https://github.com/onurislam/weyaChain/releases), unpack it and start `weyachain-node`. The files carry no paid certificate, so Windows warns at the first start; the `README.txt` next to the program says how to go on. There is no file for macOS; use Docker there.
 
 **Docker.**
 

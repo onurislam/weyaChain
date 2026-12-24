@@ -2,6 +2,8 @@
 
 Status: accepted. Date: 2026-12-24.
 
+Changed on 2026-12-24, after the first trial run: macOS is neither tested nor released. Windows and Linux are, and Mac users can use the Docker image. The text below still names macOS where it was planned.
+
 ## Why
 
 A node that knows one other node already does the rest by itself: it learns addresses, downloads and checks the chain, and continues after a restart. Getting there is the hard part. Today a newcomer has to clone the repository, compile it, choose the network and the data folder, and ask us for an address to type in. Afterwards the program prints three lines and never says whether it is connected.

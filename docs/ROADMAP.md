@@ -18,7 +18,7 @@ Features come first; the large test campaigns (fuzzing, attack scenarios, load, 
 2. **Package B1: post-quantum signatures** (code done). Changed the transaction format and therefore the chain, so it had to land before any testnet. Includes the compact block encoding that the larger signatures need. (Phases 1 and 3)
 3. **Package B2: four separate web apps.** Explorer, wallet, web miner and nodes, each built and served on its own. (Phase 4)
 4. **Package C: node features the testnet needs** (code done). Sync of any length from several peers, lasting bans, DNS seeds, visible progress and locked-down containers. Fast sync waits for measurements from the closed testnet. (Phases 2, 3 and 7)
-5. **Package D: testnet preparation.** The first part is code done: anyone can open a node without settings, releases are built and checked for three systems and as an image, and seed nodes have a Compose file. Still to come: faucet, operator guide, API documentation and risk text. (Phases 4, 7 and 9)
+5. **Package D: testnet preparation.** The first part is code done: anyone can open a node without settings, releases are built and checked for Windows, Linux and as an image, and seed nodes have a Compose file. Still to come: faucet, operator guide, API documentation and risk text. (Phases 4, 7 and 9)
 
 Finalising the Proposed ADRs and the capacity document (Phase 0) runs alongside and must be done before the closed testnet (Phase 8).
 
@@ -131,8 +131,8 @@ This phase starts only after consensus and economics are settled.
 ## Phase 7: Operations and Infrastructure
 
 - [x] CI: format, clippy, tests, WASM build, web tests and Docker build on every push and pull request.
-- [x] Release workflow: programs for Windows, macOS and Linux and an image, each tried on its own system, with checksums and signed attestations of their origin. Nothing is published before the first tag.
-- [ ] Reproducible builds, certificates for Windows and macOS, and an SBOM.
+- [x] Release workflow: programs for Windows and Linux and an image, each tried on its own system, with checksums and signed attestations of their origin. Nothing is published before the first tag.
+- [ ] Reproducible builds, a certificate for Windows, and an SBOM.
 - [x] Metrics and alert rules (block production stalls, peer count, reorgs), with placeholder thresholds.
 - [x] Containers with a read-only file system, no capabilities and limits on memory and processes.
 - [ ] Run Prometheus with alert delivery and collect logs.

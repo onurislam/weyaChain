@@ -38,14 +38,10 @@ jobs:
       - name: Join a network with the finished program
         run: cargo build --release --locked && node scripts/live-join-smoke.mjs target/release/weyachain-node
 
-  systems:
-    name: Node on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+  windows:
+    name: Node on Windows
+    runs-on: windows-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -55,7 +51,7 @@ jobs:
       - name: Build
         run: cargo build --release --locked
       - name: Join a network with the finished program
-        run: node scripts/live-join-smoke.mjs target/release/weyachain-node${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: node scripts/live-join-smoke.mjs target/release/weyachain-node.exe
 
   web:
     name: Web client tests
