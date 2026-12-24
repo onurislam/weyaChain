@@ -17,6 +17,7 @@ mod miner;
 mod p2p;
 mod places;
 mod pool;
+mod progress;
 mod store;
 mod view;
 
@@ -208,11 +209,11 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let path = cfg.chain_data.clone();
     let mut chain = load_or_initialize_chain(&cfg)?;
     println!(
-        "Network {} (chain {}), history mode {}",
-        cfg.network.name(),
-        chain.chain_id,
-        cfg.pruning.name()
+        "WeyaChain {}, {}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.network.name()
     );
+    println!("Data: {}", path.parent().unwrap_or(&path).display());
     // Optional trusted pins: a JSON file of [{"height": N, "hash": "<64 hex>"}, ...].
     if let Some(checkpoint_file) = cfg.checkpoints_file.as_ref() {
         let checkpoints: Vec<weyachain::chain::Checkpoint> =
@@ -252,13 +253,21 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     net_config.places = cfg.places_db.clone();
     let net = p2p::Net::start(net_config, identity, Arc::clone(&state), path.clone())
         .map_err(|e| cannot_listen(cfg.p2p_bind, "--p2p-bind", &e))?;
-    println!(
-        "P2P listening on {} (node id {})",
-        net.local_addr,
-        hex::encode(net.id)
-    );
+    let whose = if address.ip().is_loopback() {
+        ", for this computer only"
+    } else {
+        ""
+    };
+    println!("API{whose}: http://{address}");
+    if !cfg.p2p_bind.ip().is_loopback() {
+        let announced = cfg.p2p_advertise.as_deref();
+        let address = announced.map_or_else(|| cfg.p2p_bind.to_string(), str::to_owned);
+        println!("Other nodes can connect to {address}");
+    }
+    println!("Connecting...");
+    let (port, _) = cfg.network.default_ports();
+    progress::start(Arc::clone(&net), port, cfg.p2p_advertise.clone());
     p2p::install_global(net);
-    println!("HTTP API listening on http://{address}");
     let access = RpcAccess::new(&cfg);
     let slots = http::Slots::new(MAX_RPC_CONNECTIONS, MAX_RPC_CONNECTIONS);
     http::serve(listener, slots, move |stream, _slot| {

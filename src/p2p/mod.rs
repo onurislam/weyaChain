@@ -96,6 +96,32 @@ impl NetConfig {
     }
 }
 
+/// Why no other node is connected. What comes later tells more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Problem {
+    /// No address was ever known.
+    NoAddress,
+    /// A name could not be looked up.
+    Unresolved,
+    /// Nobody answered.
+    Unreachable,
+    /// Somebody answered who runs another network or version.
+    OtherNetwork,
+}
+
+/// How this node is connected, for the person who started it.
+#[derive(Clone, Debug)]
+pub struct Health {
+    pub peers: usize,
+    pub height: u64,
+    /// The checked height that a running download leads to.
+    pub target: Option<u64>,
+    /// Whether a peer claims a chain that the sync has not looked at yet.
+    pub checking: bool,
+    /// What was wrong if there is no peer.
+    pub problem: Problem,
+}
+
 #[derive(Default)]
 struct PeerInfo {
     version: String,
@@ -130,6 +156,8 @@ pub struct Peer {
     requests: Sender<Vec<u8>>,
     info: Mutex<PeerInfo>,
     score: AtomicI32,
+    /// Whether the sync has looked at the chain that it claims.
+    examined: AtomicBool,
     connected: Instant,
     /// Requests of the sync that it has not answered, oldest first.
     expected: Mutex<VecDeque<(Answer, u64)>>,
@@ -166,6 +194,8 @@ pub struct Net {
     /// The newest block that arrived alone, and where it came from.
     newest: Mutex<Option<(Hash, Option<Place>)>>,
     connections: AtomicU64,
+    /// What went wrong since the last connection.
+    problem: Mutex<Option<Problem>>,
     sync: Sender<sync::Event>,
     /// The height that a running sync leads to. Its headers have been checked.
     sync_target: Mutex<Option<u64>>,
@@ -344,6 +374,7 @@ impl Net {
             own_place: Mutex::new(None),
             newest: Mutex::new(None),
             connections: AtomicU64::new(0),
+            problem: Mutex::new(None),
             sync,
             sync_target: Mutex::new(None),
         });
@@ -376,6 +407,36 @@ impl Net {
     #[allow(dead_code)]
     pub fn peer_count(&self) -> usize {
         self.peers.lock().unwrap().len()
+    }
+
+    pub fn health(&self) -> Health {
+        let (peers, checking) = {
+            let peers = self.peers.lock().unwrap();
+            let examined = |peer: &Arc<Peer>| peer.examined.load(Ordering::Relaxed);
+            (peers.len(), !peers.values().all(examined))
+        };
+        let height = self.height();
+        let known = !self.cfg.seeds.is_empty()
+            || !self.cfg.dns_seeds.is_empty()
+            || self.addrbook.lock().unwrap().len() > 0;
+        let nothing_yet = if known {
+            Problem::Unreachable
+        } else {
+            Problem::NoAddress
+        };
+        Health {
+            peers,
+            height,
+            target: *self.sync_target.lock().unwrap(),
+            checking,
+            problem: self.problem.lock().unwrap().unwrap_or(nothing_yet),
+        }
+    }
+
+    /// Remembers what went wrong with an attempt to connect.
+    fn note_problem(&self, problem: Problem) {
+        let mut worst = self.problem.lock().unwrap();
+        *worst = Some(worst.map_or(problem, |known| known.max(problem)));
     }
 
     pub fn summaries(&self) -> serde_json::Value {
@@ -541,7 +602,10 @@ impl Net {
                         wait = DNS_INTERVAL;
                     }
                 }
-                Err(error) => eprintln!("p2p: cannot resolve {name}: {error}"),
+                Err(error) => {
+                    self.note_problem(Problem::Unresolved);
+                    eprintln!("p2p: cannot resolve {name}: {error}");
+                }
             }
         }
         wait
@@ -598,7 +662,13 @@ impl Net {
         }
         let net = Arc::clone(self);
         std::thread::spawn(move || {
-            let stream = addr.to_socket_addrs().ok().and_then(|mut resolved| {
+            let resolved = addr.to_socket_addrs().ok();
+            let failure = if resolved.is_some() {
+                Problem::Unreachable
+            } else {
+                Problem::Unresolved
+            };
+            let stream = resolved.and_then(|mut resolved| {
                 resolved.find_map(|sock| {
                     if net.is_banned(sock.ip()) {
                         return None;
@@ -612,6 +682,7 @@ impl Net {
                     net.run_connection(stream, false, Some(addr));
                 }
                 None => {
+                    net.note_problem(failure);
                     net.dialing.lock().unwrap().remove(&addr);
                     net.note_dial_failure(&Some(addr));
                 }
@@ -680,9 +751,13 @@ impl Net {
             return;
         }
         conn.set_idle_timeout(HELLO_TIMEOUT);
-        let their_hello = match conn.recv().ok().and_then(|b| Message::decode(&b).ok()) {
-            Some(Message::Hello(hello)) => hello,
-            _ => {
+        let their_hello = match conn.recv().map(|bytes| Message::decode(&bytes)) {
+            Ok(Ok(Message::Hello(hello))) => hello,
+            answer => {
+                if answer.is_ok() && dial_addr.is_some() {
+                    // Perhaps the greeting of a version to come.
+                    self.note_problem(Problem::OtherNetwork);
+                }
                 eprintln!("p2p: {remote_addr} did not open with a hello");
                 conn.shutdown();
                 return;
@@ -690,6 +765,9 @@ impl Net {
         };
         if let Err(reason) = self.check_hello(&their_hello) {
             eprintln!("p2p: dropping {remote_addr}: {reason}");
+            if dial_addr.is_some() {
+                self.note_problem(Problem::OtherNetwork);
+            }
             self.note_dial_failure(&dial_addr);
             conn.shutdown();
             return;
@@ -712,6 +790,7 @@ impl Net {
                 tip: their_hello.tip_hash.clone(),
             }),
             score: AtomicI32::new(0),
+            examined: AtomicBool::new(false),
             connected: Instant::now(),
             expected: Mutex::new(VecDeque::new()),
             received: Mutex::new(Received {
@@ -842,6 +921,7 @@ impl Net {
             }
             existing.conn.shutdown();
         }
+        *self.problem.lock().unwrap() = None;
         peers.insert(peer.id, Arc::clone(peer));
         true
     }
@@ -2145,6 +2225,83 @@ mod tests {
                 crate::save_chain(&mut chain, &dir.join("chain.json")).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_node_without_peers_knows_the_reason() {
+        let chain = base_chain("net-why", &Keypair::from_seed([7; 32]));
+        let problem = |seeds: Vec<String>| {
+            let a = node(chain.clone(), &[], |cfg| cfg.seeds = seeds);
+            std::thread::sleep(Duration::from_millis(100));
+            a
+        };
+        let nobody = problem(Vec::new());
+        assert_eq!(nobody.net.health().problem, Problem::NoAddress);
+        assert_eq!(nobody.net.health().peers, 0);
+        nobody.net.stop();
+
+        let nameless = problem(vec!["no.such.name.invalid:1".into()]);
+        wait_for("the name to fail", || {
+            nameless.net.health().problem == Problem::Unresolved
+        });
+        nameless.net.stop();
+
+        // a port that was free a moment ago, next to the name
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+        let closed = problem(vec![
+            free.unwrap().to_string(),
+            "no.such.name.invalid:1".into(),
+        ]);
+        wait_for("the port to be closed", || {
+            closed.net.health().problem == Problem::Unreachable
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(closed.net.health().problem, Problem::Unreachable);
+        closed.net.stop();
+
+        let other = node(
+            base_chain("net-foreign", &Keypair::from_seed([7; 32])),
+            &[],
+            |_| {},
+        );
+        let stranger = problem(vec![other.net.local_addr.to_string()]);
+        wait_for("the other network", || {
+            stranger.net.health().problem == Problem::OtherNetwork
+        });
+        assert_eq!(other.net.health().problem, Problem::NoAddress);
+        other.net.stop();
+        stranger.net.stop();
+    }
+
+    #[test]
+    fn a_new_peer_counts_as_unexamined_until_the_sync_has_looked_at_its_chain() {
+        let base = base_chain("net-look", &Keypair::from_seed([7; 32]));
+        let mut long = base.clone();
+        extend_past(&mut long, 50, 1);
+        let a = node(base.clone(), &[], |_| {});
+        let conn = raw_peer_with_work(&a.net, &long, long.cumulative_work()).unwrap();
+        // it does not answer the request for its headers
+        for _ in 0..20 {
+            let health = a.net.health();
+            assert!(health.peers == 0 || health.checking);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(a.net.health().peers, 1);
+        conn.shutdown();
+        wait_for("the peer to leave", || a.net.health().peers == 0);
+        fake_peer(&a, &long, |_| Reply::Answer);
+        wait_for("the end of the sync", || {
+            let health = a.net.health();
+            health.peers == 1 && !health.checking && health.target.is_none()
+        });
+        assert_eq!(a.net.health().height, 50);
+        // one with nothing new
+        fake_peer(&a, &long, |_| Reply::Answer);
+        wait_for("both", || {
+            let health = a.net.health();
+            health.peers == 2 && !health.checking
+        });
+        a.net.stop();
     }
 
     #[test]

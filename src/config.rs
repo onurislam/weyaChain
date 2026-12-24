@@ -53,7 +53,7 @@ impl Network {
     }
 
     /// Placeholder ports until the project name (and with it the port plan) is decided.
-    fn default_ports(&self) -> (u16, u16) {
+    pub fn default_ports(&self) -> (u16, u16) {
         match self {
             Network::Devnet => (9090, 8081),
             Network::Testnet => (19090, 18081),

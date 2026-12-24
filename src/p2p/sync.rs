@@ -248,6 +248,9 @@ pub fn run(net: Arc<Net>, events: Receiver<Event>) {
             Err(RecvTimeoutError::Disconnected) => return,
         }
         more = syncer.step(Instant::now());
+        for link in syncer.links.values() {
+            link.peer.examined.store(link.examined(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -1096,6 +1099,12 @@ impl Syncer {
 impl Link {
     fn has_claims(&self) -> bool {
         self.claim.is_some() || self.announced.is_some()
+    }
+
+    /// Whether nothing is left to learn from its claims. One whose headers never end counts too:
+    /// nobody waits for it.
+    fn examined(&self) -> bool {
+        self.slow || !self.has_claims()
     }
 
     /// Until the peer announces something new, its chain is of no interest.
