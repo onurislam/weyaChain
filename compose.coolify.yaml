@@ -44,7 +44,7 @@ services:
       PLACES_DB: /places/city.mmdb
     ports:
       # the port that every node of the testnet uses
-      - "${P2P_PORT:-19090}:9090"
+      - "0.0.0.0:${P2P_PORT:-19090}:9090"
     volumes:
       - chain-data:/data
       - places:/places:ro

@@ -1,0 +1,37 @@
+# A seed node of the testnet: one node on a server with a fixed address, which newcomers ask first.
+#   PUBLIC_ADDRESS=seed1.example:19090 docker compose -f compose.seed.yaml up -d
+# See docs/DEPLOY.md. The API can be reached only inside the container.
+name: weya-seed
+services:
+  node:
+    image: ${IMAGE:-ghcr.io/onurislam/weyachain-node:latest}
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 1024
+    # grows with the chain
+    mem_limit: ${NODE_MEMORY:-2g}
+    environment:
+      NETWORK: testnet
+      PEER_PUBLIC: ${PUBLIC_ADDRESS:?the address of this server as HOST:PORT}
+      # the other seed nodes, separated by commas
+      PEER_SEEDS: ${PEER_SEEDS:-}
+      # newcomers need every old block
+      PRUNING: full
+    ports:
+      # IPv4 only: Docker would show the node one address for all IPv6 peers, and the limits per
+      # address would then hit all of them.
+      - "0.0.0.0:${P2P_PORT:-19090}:19090"
+    volumes:
+      - chain-data:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/weyachain-node", "healthcheck", "127.0.0.1:8081/health"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 60s
+    restart: unless-stopped
+
+volumes:
+  chain-data:

@@ -35,6 +35,27 @@ jobs:
         run: cargo test --locked
       - name: WASM build (library)
         run: cargo build --lib --target wasm32-unknown-unknown --locked
+      - name: Join a network with the finished program
+        run: cargo build --release --locked && node scripts/live-join-smoke.mjs target/release/weyachain-node
+
+  systems:
+    name: Node on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Join a network with the finished program
+        run: node scripts/live-join-smoke.mjs target/release/weyachain-node${{ runner.os == 'Windows' && '.exe' || '' }}
 
   web:
     name: Web client tests
@@ -56,6 +77,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Build image
         run: docker build --tag weyachain:ci .
+      - name: Start it, and join the network of a seed node
+        run: node scripts/live-image-smoke.mjs weyachain:ci
       - name: Build the web apps
         run: for app in explorer wallet miner nodes; do docker build --tag "weyachain-$app:ci" --file apps/Dockerfile --target "$app" .; done
       - name: Browser modules match the sources

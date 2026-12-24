@@ -8,6 +8,9 @@ COPY networks ./networks
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
+LABEL org.opencontainers.image.source=https://github.com/onurislam/weyaChain \
+      org.opencontainers.image.description="A WeyaChain node. Without any setting it joins the testnet." \
+      org.opencontainers.image.licenses=AGPL-3.0-only
 RUN useradd --system --uid 10001 --create-home node && mkdir -p /data && chown node:node /data
 COPY --from=builder /app/target/release/weyachain-node /usr/local/bin/weyachain-node
 COPY --from=builder /app/genesis.json /app/genesis.json
