@@ -25,6 +25,8 @@ type Answer = (u16, Value);
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Pause between two looks at the chain while others mine.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
+/// Pause after a search that led to no block.
+const BREATHER: Duration = Duration::from_millis(100);
 /// Pause after an error.
 const RECOVER: Duration = Duration::from_secs(5);
 /// Block times without a block after which the faucet mines, whatever its stock is.
@@ -417,7 +419,11 @@ impl Faucet {
                 idle: RECOVER,
             };
             // Nothing is lost by starting over: every attempt has the same chance.
-            miner::mine_round(&config, &|| self.sent.load(Ordering::Relaxed) != sent)?;
+            let round = miner::mine_round(&config, &|| self.sent.load(Ordering::Relaxed) != sent)?;
+            if round == miner::Round::Stale {
+                // Should the node refuse every block, for example because its clock is wrong.
+                std::thread::sleep(BREATHER);
+            }
         }
         Ok(wanted)
     }

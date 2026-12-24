@@ -1,6 +1,6 @@
 # Deploying on Coolify
 
-`compose.coolify.yaml` runs one node, the public gateway and the four web apps on a server with [Coolify](https://coolify.io). Coolify's proxy serves HTTPS and renews the certificates.
+`compose.coolify.yaml` runs one node, the public gateway, the faucet and the four web apps on a server with [Coolify](https://coolify.io). Coolify's proxy serves HTTPS and renews the certificates.
 
 | Port | Reachable from | Purpose |
 | --- | --- | --- |
@@ -8,6 +8,7 @@
 | 19090 (`P2P_PORT`) | everyone, over IPv4 | Peer connections. Raw TCP, so it bypasses the proxy and must be open in the firewall |
 | 8081 on `node` | containers only | Node RPC |
 | 9100 on `gateway` | containers only | Gateway metrics |
+| 8086 on `faucet` | containers only | The faucet. The gateway passes `/v1/faucet` to it |
 
 ## Set up
 
@@ -25,6 +26,7 @@
    | `PEER_MAX_INBOUND` | `200` by default: how many nodes can be connected to this one |
    | `NETWORK` | `testnet` by default |
    | `GATEWAY_ALLOW_MINING` | `1` by default, so that external and browser miners can work |
+   | `FAUCET_AMOUNT`, `FAUCET_PER_NETWORK`, `FAUCET_PER_DAY` | See [the faucet](#the-faucet) |
 
    Coolify generates the operator token as `SERVICE_PASSWORD_64_OPERATOR`.
 3. Give `gateway`, `explorer`, `wallet`, `web-miner` and `nodes` a domain each, written as `https://<domain>:8080`. The suffix names the container port; visitors still use 443.
@@ -71,6 +73,24 @@ The node runs in `archive` mode, because the Explorer and the Wallet show the hi
 The chain, the pending pool and the node's identity live in the volume `chain-data`, which survives deployments. Deleting the resource in Coolify also deletes its volumes unless you deselect that. A new resource starts with an empty volume and a new node identity.
 
 Bans are kept there too, in `chain.json.bans.json`. `GET /peers` lists them. To lift one, stop the node and remove its entry.
+
+## The faucet
+
+An empty wallet offers test coins, and the `faucet` service pays them out. It needs no setup:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FAUCET_AMOUNT` | `10000000` | Coins of one payout in the smallest unit: 10 WEYA |
+| `FAUCET_PER_NETWORK` | `3` | Payouts within 24 hours to one IPv4 address or one IPv6 /48. Raise it for an event where many people share a connection |
+| `FAUCET_PER_DAY` | `500` | Payouts within 24 hours to everybody together |
+
+An address gets one payout within 24 hours, and none while it holds that many coins.
+
+The faucet mines its own coins. On a new network the first payout takes up to an hour, because a reward can be spent only after 100 blocks. Later it mines when its stock is below one day of payouts, or when no block came for two minutes; in that case it goes on until somebody else finds a block. It uses at most one processor core.
+
+The volume `faucet-data` holds the key, which owns the coins in stock, and the payouts of the last day. If it is deleted, the coins are lost and the faucet starts over with a new key. Visitors' IP addresses are kept in memory only, so a restart forgets who came from which network.
+
+There is no faucet on the mainnet: the service refuses to run there. Remove it, and `FAUCET` from the gateway, if you set `NETWORK=mainnet`. Without `FAUCET` the wallet offers no coins.
 
 ## Containers
 

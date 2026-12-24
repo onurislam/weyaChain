@@ -117,16 +117,17 @@ Startup does not replay the chain. It checks schema, network identity, block lin
 
 ### Networks, history modes, process roles (node-local)
 
-Each network has its own genesis and chain ID (`<prefix>-<network>-<generation>`; devnet is free-form). Testnet and mainnet genesis blocks are pinned by hash in the binary, and a database remembers its network. History modes: `archive` (all bodies and the address index), `full` (all bodies), `pruned` (last `keep_blocks` bodies, at least `2 * max_reorg_depth + coinbase_maturity + 10`; older heights keep only headers, genesis body is always kept). A pruned node validates new blocks normally but cannot serve old bodies or replay from genesis; its answer ends at the first body it no longer has, and an empty answer is not penalised. The gateway and miner are RPC clients and hold no chain data.
+Each network has its own genesis and chain ID (`<prefix>-<network>-<generation>`; devnet is free-form). Testnet and mainnet genesis blocks are pinned by hash in the binary, and a database remembers its network. History modes: `archive` (all bodies and the address index), `full` (all bodies), `pruned` (last `keep_blocks` bodies, at least `2 * max_reorg_depth + coinbase_maturity + 10`; older heights keep only headers, genesis body is always kept). A pruned node validates new blocks normally but cannot serve old bodies or replay from genesis; its answer ends at the first body it no longer has, and an empty answer is not penalised. The gateway, the miner and the faucet are RPC clients and hold no chain data.
 
 ### Read routes for the web apps (node-local)
 
-`/v1/openapi.json` on the gateway describes every public route. These four serve the apps:
+`/v1/openapi.json` on the gateway describes every public route. These serve the apps:
 
 - `/blocks` lists headers with transaction count and size, newest first.
 - `/block` returns one block by height or hash. With `offset` it returns a page of transactions and the hashes of all of them, so a browser can recompute the Merkle root of a full block from about 60 KB instead of 4 MB of JSON.
 - `/address` returns balance, nonce, pending transfers and history in pages. History needs the `archive` mode.
 - `/network` lists the connected nodes with place, height and version, and web miners counted by country. The place is a city for a node that announces an address in its `hello`, and only a country for any other, because that may be a computer at home. Places come from a local database file (`PLACES_DB`). The answer contains no IP address, port or peer ID. While the node downloads blocks, `self.sync` holds `{height, target}`, also found as `sync` in `/status`; otherwise it is null.
+- `/faucet` is answered by the faucet and not by the node, and only by a gateway that knows one. `GET` tells whether it can pay, `POST` with `{"address": "<hex>"}` sends coins. Its limits are answered with 409 and `retry_after`, never with 429, which the apps repeat by themselves. The coins come from blocks that the faucet mines; no genesis allocates any. It mines while its stock is below one day of payouts, and after four block times without a block until somebody else finds one.
 
 ## State root (protocol v3)
 

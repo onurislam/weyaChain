@@ -37,6 +37,8 @@ jobs:
         run: cargo build --lib --target wasm32-unknown-unknown --locked
       - name: Join a network with the finished program
         run: cargo build --release --locked && node scripts/live-join-smoke.mjs target/release/weyachain-node
+      - name: Ask the faucet for test coins
+        run: node scripts/live-faucet-smoke.mjs target/release/weyachain-node
 
   windows:
     name: Node on Windows

@@ -23,7 +23,8 @@ In scope:
 - consensus rules: block, transaction and state-root validation, difficulty, fork choice, reorg handling;
 - cryptography: signatures, hashing, domain separation, the P2P handshake;
 - remote denial of service against a node or the gateway;
-- the browser wallet's key handling and encrypted backup.
+- the browser wallet's key handling and encrypted backup;
+- the testnet faucet paying more than its limits allow, or giving away its key.
 
 Out of scope:
 
