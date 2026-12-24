@@ -28,7 +28,7 @@ async function confirmed(hash) {
         if (event.hash === hash && event.status === 'confirmed') return event;
       }
     }
-    // The connection ended. A new one starts with the current status.
+    // The server ended the stream. A new one starts with the current status.
     await new Promise((done) => setTimeout(done, 1000));
   }
 }

@@ -46,7 +46,7 @@ If something is wrong, it says what, and keeps trying. Stop it whenever you like
 | Option | Effect |
 | --- | --- |
 | `--seeds HOST:PORT,...` | Nodes to ask first. Needed as long as the program has no built-in addresses |
-| `--public HOST:PORT` | Lets others connect to your node under this address. Forward port 19090 to it, or publish it with `-p 19090:19090` in Docker |
+| `--public HOST:PORT` | Lets others connect to your node under this address. Forward port 19090 to it, or publish it with `-p 0.0.0.0:19090:19090` in Docker |
 | `--data PATH` | Where to keep the chain. The default is `%LOCALAPPDATA%\WeyaChain` on Windows, `~/Library/Application Support/WeyaChain` on macOS and `~/.local/share/weyachain` on Linux |
 
 `weyachain-node help` lists the rest. With Docker, options go at the end of the `docker run` line.

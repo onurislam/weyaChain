@@ -25,9 +25,16 @@ The table leaves room to grow. This is what we measured on 2026-12-24, with Dock
 | Processor while idle | Below 0.1% |
 | Start | 1.5 seconds |
 
-Memory and disk grow with the number of blocks. If that goes on evenly, a year of the chain takes about 600 MB of memory and 750 MB of disk. Full blocks would change the picture: at most 2 MB every 30 seconds is 6 GB a day. We have not measured a network under that load yet.
+Memory and disk grow with the number of blocks. If that goes on evenly, a year of the chain takes about 600 MB of memory, up to 1 GB right after downloading it all, and 750 MB of disk. Full blocks would change the picture: at most 2 MB every 30 seconds is 6 GB a day. We have not measured a network under that load yet.
 
-A small disk is no reason to stay away. With `--pruning pruned --keep-blocks 1000` the node checks everything and then keeps only the newest blocks.
+A small disk is no reason to stay away. If you add `--pruning pruned --keep-blocks 1000` at the first start, the node checks everything and keeps only the newest blocks. A node that has run without these options refuses them until its database is made smaller:
+
+```sh
+docker rm -f weya
+docker run --rm -v weya:/data ghcr.io/onurislam/weyachain-node db prune --mode pruned --keep-blocks 1000
+```
+
+Then start it with the two options, now and every time. The way back is a new download.
 
 The clock has to be right. A node refuses blocks that are more than two minutes ahead of its clock, so leave the time synchronisation of the system on.
 
@@ -40,13 +47,16 @@ docker run -d --name weya --restart unless-stopped -v weya:/data ghcr.io/onurisl
 docker logs -f weya
 ```
 
-As long as the program has no built-in addresses, add `--seeds HOST:PORT` at the end of the first line, with an address you were given.
+As long as the program has no built-in addresses, add `--seeds HOST:PORT` at the end of every `docker run -d` line in this guide, with an address you were given.
 
-To let others connect to you, forward or open TCP port 19090 and add two things:
+To let others connect to you, forward or open TCP port 19090 and start the node again with its port and its address:
 
 ```sh
-docker run -d --name weya --restart unless-stopped -v weya:/data -p 19090:19090 ghcr.io/onurislam/weyachain-node --public node.example:19090
+docker rm -f weya
+docker run -d --name weya --restart unless-stopped -v weya:/data -p 0.0.0.0:19090:19090 ghcr.io/onurislam/weyachain-node --public node.example:19090
 ```
+
+The `0.0.0.0` leaves out IPv6 on purpose. Docker would show the node one address for all IPv6 visitors, and the limits per address would then hit all of them.
 
 The network needs such nodes, since the ones at home can only call out. Your city then appears on the public list of nodes. Without `--public` it is only your country.
 
@@ -54,7 +64,7 @@ Never publish the port of the HTTP API (8081 in the image, 18081 for the program
 
 ## See how it is doing
 
-The node writes one line when something changes, and one every ten minutes otherwise.
+The node writes a line when something changes, one a minute during a download, and one every ten minutes otherwise.
 
 | Line | What to do |
 | --- | --- |
@@ -62,6 +72,8 @@ The node writes one line when something changes, and one every ten minutes other
 | `Downloading: block 12,400 of 80,000 (15%)` | Wait. It goes on where it stopped, also after a restart |
 | `No other node is known...` | Start it with `--seeds HOST:PORT` |
 | `No other node answers...` | Check the connection, and whether a firewall blocks outgoing traffic to port 19090 |
+| `No other node found yet. Waiting for others to connect to...` | A node with `--public` says this. Check the address, the port and `--seeds` |
+| `The nodes that answer hang up again...` | They are probably full. It keeps trying; another seed address helps |
 | `The nodes that answer run another network or version...` | Update the program |
 | `Stopped at block ...: another node has a longer chain, but it could not be taken over` | If it stays for more than a few minutes, see [below](#when-it-is-on-the-wrong-chain) |
 
@@ -92,13 +104,22 @@ You need none for the chain: every other node has it. `chain.json.nodekey` in th
 
 Two things on a public server are worth a copy: your settings, and `faucet.key` if you run the faucet, since it owns the coins in stock.
 
-`weyachain-node db backup --to FOLDER/chain.json` copies the database into a folder that exists, also while the node runs. That saves the download if you set up a second node.
+A copy of the database saves the download if you set up a second node. It can be made while the node runs:
+
+```sh
+docker exec weya mkdir /data/copy
+docker exec weya weyachain-node db backup --to /data/copy/chain.json
+docker cp weya:/data/copy/chain.db .
+docker exec weya rm -r /data/copy
+```
+
+Without Docker it is `weyachain-node db backup --to FOLDER/chain.json`, with a folder that exists. The copy is called `chain.db` in both cases.
 
 ## When it is on the wrong chain
 
 A node that was cut off for long while somebody mined on it can end up on a chain of its own. After more than 100 such blocks it does not go back by itself. The log then says that switching "would discard" a number of blocks.
 
-First make sure who is right. Compare the block hash at one height with the Explorer and with another operator. If your node is the odd one out, let it download the chain again:
+First make sure who is right. `status` shows your height and tip hash. Look up the block of that height in the Explorer, and ask another operator: the hash must be the same everywhere. If your node is the odd one out, let it download the chain again:
 
 ```sh
 docker rm -f weya
@@ -115,6 +136,6 @@ If many operators see this at the same time, do not delete anything. That may be
 
 After an update, `genesis hash ... does not match the one pinned for testnet` means that the testnet was started over. The old chain has ended: delete it as above.
 
-If the disk is full or the computer lost power, just start the node again. Each block is written as a whole or not at all, and we test this by killing the program again and again. To check the stored chain from the first block on, run `weyachain-node validate` or `docker exec weya weyachain-node validate`.
+If the disk is full or the computer lost power, just start the node again. Each block is written as a whole or not at all, and we test this by killing the program again and again. To check the stored chain from the first block on, run `weyachain-node validate` or `docker exec weya weyachain-node validate`. A pruned node cannot do this, because it no longer has the old blocks.
 
 To report a security problem, follow [SECURITY.md](../SECURITY.md) and do not open an issue.

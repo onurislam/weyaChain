@@ -22,7 +22,7 @@ A transfer in the newest block is not final yet. The network may switch to anoth
 
 The key is made in your browser and stays there, encrypted with your password. If you lose both the device and the words, the coins are lost. If you lose the password, the words restore the wallet.
 
-Whoever reads the words can take everything. Only the Wallet asks for them, and only when you restore it. We never do.
+Whoever reads the words can take everything. Only the Wallet asks for them, when you create or restore it. We never do.
 
 Do not use words or keys here that protect anything of value elsewhere.
 
@@ -36,7 +36,9 @@ Found a hole? Please report it privately, as [SECURITY.md](../SECURITY.md) descr
 
 Every address, amount and transfer is public and stays so, on every computer that keeps the chain. An address has no name attached, but anyone who learns that it is yours sees its whole history.
 
-The nodes you connect to know your IP address, and so does the server behind the apps. The faucet keeps the addresses of its visitors in memory only, to count payouts for 24 hours. The public list of nodes shows a country, or a city for nodes that announce an address. It never shows an IP address. Whoever runs a server with these apps decides what its proxy logs.
+The nodes you connect to know your IP address, and so does the server behind the apps. The faucet keeps the IP addresses of its visitors in memory only, to count payouts for 24 hours. It does write down which wallet address got coins and when.
+
+The public list of nodes shows a country, or a city for nodes that announce an address, and how many browsers mine in each country. It never shows an IP address. If you start a node with `--public`, all other nodes learn the address that you gave it. Whoever runs a server with these apps decides what its proxy logs.
 
 ## Mining costs electricity
 

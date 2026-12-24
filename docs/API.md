@@ -1,6 +1,6 @@
 # Using the API
 
-The gateway answers over HTTPS with JSON, under one address such as `https://api.example/v1/`. Reading and sending need no account and no key. The devnet has the same API on `http://127.0.0.1:8084/v1/`.
+The gateway answers over HTTPS with JSON, under one address such as `https://api.example/v1/`. Reading and sending need no account and no key. The [devnet](DEVNET.md) has the same API on `http://127.0.0.1:8084/v1/`.
 
 This guide covers the usual path: make an address, get coins, send some, wait for the block. Every route, field and error is described in [`/v1/openapi.json`](../src/openapi.json), which the gateway serves itself. Most API tools can import it.
 
@@ -11,6 +11,8 @@ This guide covers the usual path: make an address, get coins, send some, wait fo
 ```sh
 node examples/transfer.mjs https://api.example/v1/
 ```
+
+To try it on the devnet, start that with the faucet, which also mines: `docker compose --profile faucet up --build --detach`. When `http://127.0.0.1:8084/v1/faucet` says `"ready":true`, run the example without an address.
 
 ```
 My address: 5b1c...
@@ -53,7 +55,7 @@ curl "https://api.example/v1/address?address=<address>"
 | `reserved` | Amount and fees of this address's own transfers that wait for a block. `balance - reserved` can be spent |
 | `immature` | Mining rewards that cannot be spent yet |
 | `next_nonce` | The nonce of the next transfer, with waiting ones counted |
-| `pending`, `history` | Waiting and confirmed transactions, newest first. `next` leads to older ones: `&before=<next>` |
+| `pending`, `history` | Waiting and confirmed transactions, newest first. `next` leads to older ones: `&before=<next>`. `history` is `null` if the node behind the API does not run with `PRUNING=archive` |
 
 `/balance` and `/nonce` give one value each. `/state-proof` proves a balance against the newest block header, which is how the Wallet checks what the server tells it.
 
@@ -63,11 +65,11 @@ curl "https://api.example/v1/address?address=<address>"
 curl -X POST -H "Content-Type: application/json" -d '{"address":"<address>"}' https://api.example/v1/faucet
 ```
 
-The answer has the transaction `hash`. Each address gets one payout within 24 hours. A 409 means that a limit is reached; `retry_after` tells how many seconds to wait.
+The answer has the transaction `hash`. Within 24 hours an address gets one payout and an internet connection three. A 409 means that a limit is reached or that the address has enough coins already. If waiting helps, `retry_after` gives the seconds. A 503 means that the faucet cannot pay right now.
 
 ## 4. Sign and send
 
-A transfer needs two signatures, Ed25519 and ML-DSA-44. The repository's own module makes both, together with the JSON that the API expects:
+A transfer needs two signatures, Ed25519 and ML-DSA-44. The repository's own module makes both, together with the JSON that the API expects. `call` and `fromHex` are in the example:
 
 ```js
 const status = await call('status');
@@ -107,16 +109,20 @@ If you send several transfers in a row, count the nonce up yourself. A transfer 
 
 ## 5. Wait for the block
 
+In a browser:
+
 ```js
 const events = new EventSource(`https://api.example/v1/events?tx=${transfer.hash}`);
 events.addEventListener('transaction', ({ data }) => {
   const { status, confirmations } = JSON.parse(data);
   console.log(status, confirmations ?? 0);
 });
-events.addEventListener('block', ({ data }) => console.log('new block', JSON.parse(data).height));
+for (const type of ['block', 'reorg']) events.addEventListener(type, ({ data }) => console.log(type, JSON.parse(data)));
 ```
 
-The status is `pending`, `confirmed` or `unknown`. A transfer in the newest block can still move to another block if the network prefers a different branch. `confirmations_required` in `/status` is the number after which our own apps call it final. Without a stream, ask `/transaction?hash=<hash>` now and then.
+Node.js has no `EventSource` of its own; `confirmed()` in the example reads the stream with `fetch`.
+
+The status is `pending`, `confirmed` or `unknown`. A transfer in the newest block can still move to another block if the network prefers a different branch. `confirmations_required` in `/status` is the number after which our own apps call it final. Without a stream, ask `/transaction?hash=<hash>` now and then. For a transaction it does not know, it answers 404 with `{"hash": "...", "status": "unknown"}`.
 
 ## Limits
 
@@ -127,12 +133,12 @@ The status is `pending`, `confirmed` or `unknown`. A transfer in the newest bloc
 | Size of a request | 64 KiB, blocks excepted |
 | Waiting transfers of one sender | 100 |
 
-A request that is too large gets a 413, too much of the rest a 429. If the answer has a `Retry-After` header, wait that many seconds. Operators can change the first two rows.
+A request that is too large gets a 413, too much of the rest a 429. If the answer has a `Retry-After` header, wait that many seconds. Operators can change the requests and connections of one client.
 
-Web pages can use the API only from origins that the operator has listed (`GATEWAY_CORS_ORIGINS`). If the browser refuses to show you an answer that `curl` gets, this is why. Run a node and gateway of your own then; [DEPLOY.md](DEPLOY.md) shows how.
+Operators can limit which web pages may use the API (`GATEWAY_CORS_ORIGINS`), and a public server set up as in our guide does. If the browser refuses to show you an answer that `curl` gets, this is why. Run a node and gateway of your own then; [DEPLOY.md](DEPLOY.md) shows how.
 
-An error has an HTTP status and a body such as `{"error": "transaction nonce is invalid"}`. The text is meant for people and may change, so decide by the status.
+An error has an HTTP status and a body such as `{"error": "transaction nonce is invalid"}`. Only the unknown transaction above has no `error`. The text is meant for people and may change, so decide by the status.
 
 ## Mining
 
-`GET /mining-job?address=<address>` gives a block without its nonce, `POST /blocks` takes the finished one. `weyachain-node miner --rpc HOST:PORT --address <address>` does it over plain HTTP next to a node. The operator can switch these routes off.
+`GET /mining-job?address=<address>` gives a block without its nonce, `POST /blocks` takes the finished one. `weyachain-node miner --rpc HOST:PORT --address <address>` does it over plain HTTP next to a node. The operator decides whether these two routes are open. If not, they answer 404.
