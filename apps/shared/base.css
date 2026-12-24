@@ -76,6 +76,8 @@ code, .mono { font-family: var(--mono); font-size: .92em; font-feature-settings:
 .copy:hover { color: var(--ink); }
 .tip { position: absolute; inset-block-end: 110%; inset-inline-end: 0; white-space: nowrap; font-size: .85rem; border-radius: .3rem; background: var(--ink); color: var(--sea); }
 .tip:not(:empty) { padding: .15rem .5rem; }
+/* what everybody has to know before they use an app */
+.notice { margin: 0; padding: .5rem var(--gutter); background: light-dark(#0a223014, #e6f0f41a); font-size: .94rem; }
 .foot { padding: 2.5rem var(--gutter) 1.5rem; color: var(--quiet); font-size: .9rem; display: flex; gap: .4rem 1.5rem; flex-wrap: wrap; }
 dialog { border: 1px solid var(--line); border-radius: .9rem; background: var(--sheet); color: var(--ink); padding: 1.5rem; max-inline-size: min(32rem, 100vw - 2rem); }
 dialog:modal { overscroll-behavior: contain; }

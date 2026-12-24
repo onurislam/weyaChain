@@ -1,5 +1,7 @@
 # Deploying on Coolify
 
+This is about public servers. How to look after a node in general (hardware, updates, trouble) is in the [operator guide](OPERATOR.md).
+
 `compose.coolify.yaml` runs one node, the public gateway, the faucet and the four web apps on a server with [Coolify](https://coolify.io). Coolify's proxy serves HTTPS and renews the certificates.
 
 | Port | Reachable from | Purpose |

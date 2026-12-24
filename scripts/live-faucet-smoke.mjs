@@ -50,7 +50,7 @@ const balance = async (address) => (await call(`balance?address=${hex(address)}`
 const someone = () => keypair(crypto.getRandomValues(Buffer.alloc(32)));
 /** Somebody else finds a block. */
 const mine = () => execFileSync(program, ['miner', '--rpc', NODE, '--address', 'cd'.repeat(32), '--count', '1'], { env: environment, timeout: 60_000 });
-const startFaucet = () => start(['faucet', '--listen', FAUCET, '--rpc', NODE, '--data', join(root, 'faucet'), '--per-day', '6']);
+const startFaucet = () => start(['faucet', '--listen', FAUCET, '--rpc', NODE, '--data', join(root, 'faucet'), '--per-day', '7']);
 
 try {
   start(['node', '--data', join(root, 'chain.json'), '--bind', NODE, '--p2p-bind', '127.0.0.1:29304']);
@@ -79,6 +79,20 @@ try {
   mine();
   assert.equal(await balance(ben.address), WEYA);
   ok('the coins arrive with the next block and can be sent on');
+
+  const example = spawn(process.execPath, ['examples/transfer.mjs', `http://${GATEWAY}/v1/`, hex(ben.address)], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let said = '';
+  example.stdout.setEncoding('utf8').on('data', (text) => { said += text; });
+  const ended = new Promise((done) => example.on('close', done));
+  for (const [sign, block] of [['The faucet sends', 'They arrived'], ['Sent 1 WEYA', 'It is in block']]) {
+    await until(sign, () => said.includes(sign));
+    mine();
+    await until(block, () => said.includes(block));
+  }
+  assert.equal(await ended, 0, said);
+  assert.match(said, /Left: 8999000 units/);
+  assert.equal(await balance(ben.address), 2 * WEYA);
+  ok('the example of the API guide works');
 
   const again = await ask(ada.address, OFFICE);
   assert.equal(again.status, 409);
