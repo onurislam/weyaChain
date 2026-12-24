@@ -11,6 +11,7 @@ x-far-node: &far-node
   image: weyachain-node:local
   depends_on: [node]
 x-far-settings: &far-settings
+  NETWORK: devnet
   PEER_BIND: 0.0.0.0:9090
   PEER_SEEDS: primary-peer:9090
 x-places: &places

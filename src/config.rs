@@ -7,6 +7,7 @@
 //! mainnet genesis files are embedded in the binary and pinned by hash: a custom genesis is
 //! refused there, so two operators on "testnet" can never end up on different chains by accident.
 
+use crate::p2p::valid_addr_text;
 use crate::store::{Pruning, VerifyMode};
 use serde::Deserialize;
 use std::net::SocketAddr;
@@ -122,6 +123,8 @@ pub struct FileConfig {
 pub struct FileP2p {
     pub bind: Option<String>,
     pub advertise: Option<String>,
+    /// Lets others connect: listens on every interface and announces this `host:port`.
+    pub public: Option<String>,
     pub seeds: Option<Vec<String>>,
     /// Replaces the built-in names; an empty list turns them off.
     pub dns_seeds: Option<Vec<String>>,
@@ -205,6 +208,68 @@ fn list(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// The options of `node`. Each takes a value.
+const OPTIONS: [&str; 11] = [
+    "network",
+    "data",
+    "config",
+    "seeds",
+    "public",
+    "p2p-bind",
+    "bind",
+    "pruning",
+    "keep-blocks",
+    "verify",
+    "miner-address",
+];
+
+/// Refuses what `resolve` would ignore: with a mistyped option a node would start and find nobody.
+pub fn check_options(args: &[String]) -> R<()> {
+    const HELP: &str = "'weyachain-node help' lists the options";
+    for pair in args.chunks(2) {
+        let known = pair[0]
+            .strip_prefix("--")
+            .is_some_and(|name| OPTIONS.contains(&name));
+        if !known {
+            return Err(format!("unknown option '{}'; {HELP}", pair[0]).into());
+        }
+        if pair.len() < 2 {
+            return Err(format!("{} needs a value; {HELP}", pair[0]).into());
+        }
+    }
+    Ok(())
+}
+
+/// The folder that `os` (as in `std::env::consts::OS`) has for the data of this program.
+pub fn user_folder(os: &str, env: &dyn Fn(&str) -> Option<String>) -> R<PathBuf> {
+    let folder = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let found = match os {
+        "windows" => folder("LOCALAPPDATA").map(|local| local.join("WeyaChain")),
+        "macos" => folder("HOME").map(|home| {
+            home.join("Library")
+                .join("Application Support")
+                .join("WeyaChain")
+        }),
+        _ => env("XDG_DATA_HOME")
+            .filter(|path| path.starts_with('/'))
+            .map(PathBuf::from)
+            .or_else(|| folder("HOME").map(|home| home.join(".local").join("share")))
+            .map(|share| share.join("weyachain")),
+    };
+    found.ok_or_else(|| {
+        "cannot find the folder for program data; name a file with --data PATH/chain.json".into()
+    })
+}
+
+/// Refuses an address that nobody could connect to.
+fn check_address(setting: &str, address: &str) -> R<()> {
+    let everywhere = |addr: SocketAddr| addr.ip().is_unspecified();
+    if valid_addr_text(address) && !address.parse().is_ok_and(everywhere) {
+        return Ok(());
+    }
+    Err(format!("{setting}: '{address}' is not an address of the form HOST:PORT").into())
+}
+
 /// Builds the configuration. `env` is injected so tests do not touch the process environment.
 pub fn resolve(
     file: Option<FileConfig>,
@@ -225,7 +290,7 @@ pub fn resolve(
     };
     let network = Network::parse(
         &pick(Some("network"), &["NETWORK"], file.network.clone())
-            .unwrap_or_else(|| "devnet".to_owned()),
+            .unwrap_or_else(|| "testnet".to_owned()),
     )?;
     let (p2p_port, rpc_port) = network.default_ports();
     let loopback = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
@@ -233,10 +298,11 @@ pub fn resolve(
     let chain_data = match pick(Some("data"), &["CHAIN_DATA"], file.chain_data.clone()) {
         Some(path) => PathBuf::from(path),
         None => match pick(None, &["DATA_DIR"], file.data_dir.clone()) {
-            Some(dir) => Path::new(&dir).join(network.name()).join("chain.json"),
-            None if network == Network::Devnet => PathBuf::from("/data/chain.json"),
-            None => Path::new("/data").join(network.name()).join("chain.json"),
-        },
+            Some(dir) => PathBuf::from(dir),
+            None => user_folder(std::env::consts::OS, env)?,
+        }
+        .join(network.name())
+        .join("chain.json"),
     };
     let genesis_config =
         pick(None, &["GENESIS_CONFIG"], file.genesis_config.clone()).map(PathBuf::from);
@@ -247,10 +313,15 @@ pub fn resolve(
         )
         .into());
     }
+    let public = pick(Some("public"), &["PEER_PUBLIC"], file.p2p.public.clone());
+    if let Some(address) = &public {
+        check_address("--public (PEER_PUBLIC)", address)?;
+    }
     let p2p_bind = match pick(Some("p2p-bind"), &["PEER_BIND"], file.p2p.bind.clone()) {
         Some(addr) => addr
             .parse()
             .map_err(|e| format!("invalid P2P bind address: {e}"))?,
+        None if public.is_some() => SocketAddr::from(([0, 0, 0, 0], p2p_port)),
         None => loopback(p2p_port),
     };
     let rpc_bind = match pick(Some("bind"), &["RPC_BIND"], file.rpc.bind.clone()) {
@@ -259,18 +330,22 @@ pub fn resolve(
             .map_err(|e| format!("invalid RPC bind address: {e}"))?,
         None => loopback(rpc_port),
     };
-    let mut seeds: Vec<String> = Vec::new();
     // PEER_SEEDS is the name; PEER_ADDRESS is the single-seed alias from the prototype.
     let env_seeds: Vec<String> = ["PEER_SEEDS", "PEER_ADDRESS"]
         .iter()
         .filter_map(|n| env(n))
         .flat_map(|v| list(&v))
         .collect();
-    seeds.extend(if env_seeds.is_empty() {
-        file.p2p.seeds.clone().unwrap_or_default()
-    } else {
-        env_seeds
-    });
+    let seeds = match cli_value(args, "seeds").map(list) {
+        // named, but without an address: refused below
+        Some(named) if named.is_empty() => vec![String::new()],
+        Some(named) => named,
+        None if env_seeds.is_empty() => file.p2p.seeds.clone().unwrap_or_default(),
+        None => env_seeds,
+    };
+    for address in &seeds {
+        check_address("--seeds (PEER_SEEDS)", address)?;
+    }
     // Unlike elsewhere, an empty value counts: it turns the built-in names off.
     let dns_seeds = match env("DNS_SEEDS") {
         Some(names) => list(&names),
@@ -279,6 +354,9 @@ pub fn resolve(
             built_in.map(|name| name.to_string()).collect()
         }),
     };
+    for name in &dns_seeds {
+        check_address("DNS_SEEDS", name)?;
+    }
     let number = |name: &str, from_file: Option<usize>| -> R<Option<usize>> {
         match env(name).filter(|v| !v.is_empty()) {
             Some(v) => Ok(Some(
@@ -343,7 +421,7 @@ pub fn resolve(
         checkpoints_file: pick(None, &["CHECKPOINTS"], file.checkpoints_file.clone())
             .map(PathBuf::from),
         p2p_bind,
-        p2p_advertise: pick(None, &["PEER_ADVERTISE"], file.p2p.advertise.clone()),
+        p2p_advertise: pick(None, &["PEER_ADVERTISE"], file.p2p.advertise.clone()).or(public),
         seeds,
         dns_seeds,
         max_inbound: number("PEER_MAX_INBOUND", file.p2p.max_inbound)?,
@@ -432,8 +510,11 @@ mod tests {
     use std::collections::HashMap;
 
     fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let map: HashMap<String, String> = pairs
+        // Every system has a home folder; `resolve` puts the chain there.
+        let home = [("HOME", "/home/ada"), ("LOCALAPPDATA", "/local")];
+        let map: HashMap<String, String> = home
             .iter()
+            .chain(pairs)
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |name: &str| map.get(name).cloned()
@@ -448,10 +529,145 @@ mod tests {
     }
 
     #[test]
-    fn defaults_keep_the_prototype_behaviour_for_devnet() {
+    fn without_settings_a_node_joins_the_testnet_and_is_reachable_only_locally() {
         let c = resolve(None, &env_of(&[]), &[]).unwrap();
-        assert_eq!(c.network, Network::Devnet);
-        assert_eq!(c.chain_data, PathBuf::from("/data/chain.json"));
+        assert_eq!(c.network, Network::Testnet);
+        let folder = user_folder(std::env::consts::OS, &env_of(&[])).unwrap();
+        assert_eq!(c.chain_data, folder.join("testnet").join("chain.json"));
+        assert_eq!(c.p2p_bind, "127.0.0.1:19090".parse().unwrap());
+        assert_eq!(c.rpc_bind, "127.0.0.1:18081".parse().unwrap());
+        assert_eq!(c.p2p_advertise, None);
+        assert!(!c.enable_mine_endpoint && !c.allow_remote_api);
+        // an empty variable, as Compose files pass it, is no setting
+        let c = resolve(
+            None,
+            &env_of(&[("GENESIS_CONFIG", ""), ("NETWORK", "")]),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(c.network, Network::Testnet);
+    }
+
+    #[test]
+    fn the_chain_is_kept_in_the_folder_that_the_system_has_for_it() {
+        let only = |name: &'static str, value: &'static str| {
+            move |asked: &str| (asked == name).then(|| value.to_owned())
+        };
+        let folder = |os: &str, env: &dyn Fn(&str) -> Option<String>| user_folder(os, env).unwrap();
+        assert_eq!(
+            folder(
+                "windows",
+                &only("LOCALAPPDATA", "C:/Users/ada/AppData/Local")
+            ),
+            Path::new("C:/Users/ada/AppData/Local").join("WeyaChain")
+        );
+        assert_eq!(
+            folder("macos", &only("HOME", "/Users/ada")),
+            Path::new("/Users/ada/Library/Application Support/WeyaChain")
+        );
+        assert_eq!(
+            folder("linux", &only("HOME", "/home/ada")),
+            Path::new("/home/ada/.local/share/weyachain")
+        );
+        let with_xdg = |xdg: &'static str| {
+            move |asked: &str| match asked {
+                "XDG_DATA_HOME" => Some(xdg.to_owned()),
+                "HOME" => Some("/home/ada".to_owned()),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            folder("linux", &with_xdg("/big/share")),
+            Path::new("/big/share/weyachain")
+        );
+        // the specification of these variables says to ignore relative paths
+        assert_eq!(
+            folder("linux", &with_xdg("share")),
+            Path::new("/home/ada/.local/share/weyachain")
+        );
+        for os in ["windows", "macos", "linux"] {
+            let error = user_folder(os, &|_| None).unwrap_err().to_string();
+            assert!(error.contains("--data"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_public_node_listens_everywhere_and_announces_its_address() {
+        let public = |env: &[(&str, &str)], list: &[&str]| {
+            let c = resolve(None, &env_of(env), &args(list)).unwrap();
+            (c.p2p_bind.to_string(), c.p2p_advertise.unwrap())
+        };
+        let expect = |bind: &str, address: &str| (bind.to_owned(), address.to_owned());
+        let flag = ["--public", "a.example:4000"];
+        assert_eq!(
+            public(&[], &flag),
+            expect("0.0.0.0:19090", "a.example:4000")
+        );
+        assert_eq!(
+            public(
+                &[("PEER_PUBLIC", "a.example:4000"), ("NETWORK", "devnet")],
+                &[]
+            ),
+            expect("0.0.0.0:9090", "a.example:4000")
+        );
+        // what is set explicitly wins
+        assert_eq!(
+            public(&[("PEER_ADVERTISE", "b.example:1")], &flag),
+            expect("0.0.0.0:19090", "b.example:1")
+        );
+        assert_eq!(
+            public(&[("PEER_BIND", "127.0.0.1:7")], &flag),
+            expect("127.0.0.1:7", "a.example:4000")
+        );
+        let c = resolve(Some(file(r#"{"p2p":{"public":"f:1"}}"#)), &env_of(&[]), &[]).unwrap();
+        assert_eq!(c.p2p_bind.to_string(), "0.0.0.0:19090");
+    }
+
+    #[test]
+    fn seeds_from_the_command_line_win_and_addresses_need_a_port() {
+        let env = [("PEER_SEEDS", "b:2")];
+        let c = resolve(None, &env_of(&env), &args(&["--seeds", "c:3, d:4"])).unwrap();
+        assert_eq!(c.seeds, ["c:3", "d:4"]);
+        for (name, value) in [
+            ("--seeds", "a.example"),
+            ("--seeds", "a:1,b"),
+            ("--seeds", "http://a:1"),
+            ("--seeds", ","),
+            ("--public", "a.example"),
+            ("--public", "a.example:0"),
+        ] {
+            let error = resolve(None, &env_of(&[]), &args(&[name, value])).unwrap_err();
+            let error = error.to_string();
+            assert!(
+                error.contains(name) && error.contains("HOST:PORT"),
+                "{error}"
+            );
+        }
+        assert!(resolve(None, &env_of(&[("PEER_SEEDS", "b")]), &[]).is_err());
+        assert!(resolve(None, &env_of(&[("DNS_SEEDS", "b")]), &[]).is_err());
+    }
+
+    #[test]
+    fn a_mistyped_option_is_an_error() {
+        let ok = args(&["--seeds", "a:1", "--network", "devnet", "--data", "--odd--"]);
+        check_options(&ok).unwrap();
+        check_options(&[]).unwrap();
+        for (list, part) in [
+            (&["--seed", "a:1"][..], "--seed"),
+            (&["--seeds=a:1"], "--seeds=a:1"),
+            (&["--network", "devnet", "--seeds"], "value"),
+            (&["seeds"], "seeds"),
+        ] {
+            let error = check_options(&args(list)).unwrap_err().to_string();
+            assert!(error.contains(part) && error.contains("help"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_devnet_keeps_its_ports_and_tools() {
+        let c = resolve(None, &env_of(&[("NETWORK", "devnet")]), &[]).unwrap();
+        let folder = user_folder(std::env::consts::OS, &env_of(&[])).unwrap();
+        assert_eq!(c.chain_data, folder.join("devnet").join("chain.json"));
         assert_eq!(c.p2p_bind, "127.0.0.1:9090".parse().unwrap());
         assert_eq!(c.rpc_bind, "127.0.0.1:8081".parse().unwrap());
         assert!(c.enable_mine_endpoint);
@@ -521,7 +737,10 @@ mod tests {
         let m = resolve(None, &env_of(&[]), &args(&["--network", "mainnet"])).unwrap();
         assert_eq!(
             m.chain_data,
-            Path::new("/data").join("mainnet").join("chain.json")
+            user_folder(std::env::consts::OS, &env_of(&[]))
+                .unwrap()
+                .join("mainnet")
+                .join("chain.json")
         );
         assert_eq!((m.p2p_bind.port(), m.rpc_bind.port()), (29090, 28081));
         // an explicit data path wins over the layout (and keeps the old CHAIN_DATA working)
@@ -668,7 +887,7 @@ mod tests {
                 env!("CARGO_MANIFEST_DIR"),
                 "/genesis.json"
             ))),
-            ..resolve(None, &env_of(&[]), &[]).unwrap()
+            ..resolve(None, &env_of(&[("NETWORK", "devnet")]), &[]).unwrap()
         };
         assert_eq!(
             build_genesis_chain(&devnet).unwrap().chain_id,

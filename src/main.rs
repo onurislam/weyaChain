@@ -20,21 +20,45 @@ mod pool;
 mod store;
 mod view;
 
-use std::net::{TcpListener, TcpStream};
+use std::io::IsTerminal;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args().skip(1);
-    let command = args.next().unwrap_or_else(|| {
-        let path = env::var("CHAIN_DATA").unwrap_or_else(|_| "/data/chain.json".to_owned());
-        if Path::new(&path).exists() {
-            "status".to_owned()
-        } else {
-            "init".to_owned()
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    // A window opened by a double click closes with the program, and the message with it.
+    let own_window = args.is_empty()
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal();
+    let Err(error) = run(args) else {
+        return std::process::ExitCode::SUCCESS;
+    };
+    eprintln!("Error: {error}");
+    if own_window {
+        println!("Press Enter to close.");
+        std::io::stdin().read_line(&mut String::new()).ok();
+    }
+    std::process::ExitCode::FAILURE
+}
+
+/// The command and its arguments. Without a command the node starts, also after a double click.
+fn split_command(mut args: Vec<String>) -> (String, Vec<String>) {
+    const FLAGS: [&str; 4] = ["--help", "-h", "--version", "-V"];
+    match args.first() {
+        Some(first) if !first.starts_with('-') || FLAGS.contains(&first.as_str()) => {
+            (args.remove(0), args)
         }
-    });
-    let rest: Vec<String> = args.collect();
+        _ => ("node".to_owned(), args),
+    }
+}
+
+fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    let (command, rest) = split_command(args);
+    if matches!(command.as_str(), "serve" | "node") {
+        config::check_options(&rest)?;
+    }
     if matches!(
         command.as_str(),
         "init" | "mine" | "transfer" | "serve" | "node"
@@ -45,6 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     match command.as_str() {
         "help" | "--help" | "-h" => print_help(),
+        "version" | "--version" | "-V" => println!("weyachain-node {}", env!("CARGO_PKG_VERSION")),
         "init" => command_init(&rest)?,
         "status" => command_status(&rest)?,
         "mine" => command_mine(&rest)?,
@@ -207,6 +232,13 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         events: Default::default(),
         view: None,
     }));
+    let address = cfg.rpc_bind;
+    if !address.ip().is_loopback() && !cfg.allow_remote_api {
+        return Err(
+            "refusing non-loopback bind; set ALLOW_REMOTE_API=1 to explicitly allow it".into(),
+        );
+    }
+    let listener = TcpListener::bind(address).map_err(|e| cannot_listen(address, "--bind", &e))?;
     let identity = load_or_create_node_key(&node_key_path(&path))?;
     let mut net_config = p2p::NetConfig::new(cfg.p2p_bind);
     net_config.advertise = cfg.p2p_advertise.clone();
@@ -218,20 +250,14 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     net_config.addrbook_path = Some(beside(&path, ".peers.json"));
     net_config.bans_path = Some(beside(&path, ".bans.json"));
     net_config.places = cfg.places_db.clone();
-    let net = p2p::Net::start(net_config, identity, Arc::clone(&state), path.clone())?;
+    let net = p2p::Net::start(net_config, identity, Arc::clone(&state), path.clone())
+        .map_err(|e| cannot_listen(cfg.p2p_bind, "--p2p-bind", &e))?;
     println!(
         "P2P listening on {} (node id {})",
         net.local_addr,
         hex::encode(net.id)
     );
     p2p::install_global(net);
-    let address = cfg.rpc_bind;
-    if !address.ip().is_loopback() && !cfg.allow_remote_api {
-        return Err(
-            "refusing non-loopback bind; set ALLOW_REMOTE_API=1 to explicitly allow it".into(),
-        );
-    }
-    let listener = TcpListener::bind(address)?;
     println!("HTTP API listening on http://{address}");
     let access = RpcAccess::new(&cfg);
     let slots = http::Slots::new(MAX_RPC_CONNECTIONS, MAX_RPC_CONNECTIONS);
@@ -239,6 +265,18 @@ fn command_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let _ = handle_http(stream, Arc::clone(&state), &path, &access);
     });
     Ok(())
+}
+
+/// Why the node cannot use `address`, and the option that changes it.
+fn cannot_listen(address: SocketAddr, option: &str, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        return format!(
+            "port {} is already in use, perhaps by another node. Stop that program, or choose \
+             another port with {option} HOST:PORT",
+            address.port()
+        );
+    }
+    format!("cannot listen on {address}: {error}")
 }
 
 fn node_key_path(chain_path: &Path) -> PathBuf {
@@ -1144,8 +1182,10 @@ fn print_help() {
     println!(
         "WeyaChain node (weyachain-node)\n\
 \n\
+Started without anything, it joins the testnet.\n\
+\n\
 Commands:\n\
-  node | serve   run the node (chain, P2P, RPC)\n\
+  node | serve   run the node (the default)\n\
   gateway        public API gateway in front of a node\n\
   miner          standalone miner that talks to a node over RPC\n\
   init           create the chain from the network genesis\n\
@@ -1154,9 +1194,19 @@ Commands:\n\
   mine --to HEX  mine one block offline\n\
   transfer --to HEX --amount UNITS --seed 64_HEX [--from HEX]\n\
   db <info|verify|prune|migrate|import-json|backup>   database tools\n\
+  version        print the version\n\
 \n\
-Common options: --data PATH, --config FILE, --network devnet|testnet|mainnet,\n\
---bind HOST:PORT (RPC), --p2p-bind HOST:PORT, --pruning archive|full|pruned.\n\
+Options of the node:\n\
+  --seeds HOST:PORT,...   nodes to connect to first\n\
+  --public HOST:PORT      let others connect to this node under this address\n\
+  --network testnet|mainnet|devnet\n\
+  --data PATH             file of the chain; without it, a folder of your user account\n\
+  --pruning full|archive|pruned, --keep-blocks N\n\
+  --bind HOST:PORT        address of the HTTP API\n\
+  --p2p-bind HOST:PORT    address for peer connections\n\
+  --verify normal|replay  how to check the stored chain at the start\n\
+  --miner-address HEX, --config FILE\n\
+\n\
 Settings may also come from environment variables or a JSON config file; see docs/DEVNET.md."
     );
 }
@@ -1170,6 +1220,30 @@ impl RpcAccess {
             mine_endpoint: true,
             large: large_requests(),
             sizes: Default::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::split_command;
+
+    #[test]
+    fn without_a_command_the_node_starts() {
+        let split = |list: &[&str]| {
+            let (command, rest) = split_command(list.iter().map(|s| s.to_string()).collect());
+            (command, rest.join(" "))
+        };
+        let expect = |command: &str, rest: &str| (command.to_owned(), rest.to_owned());
+        assert_eq!(split(&[]), expect("node", ""));
+        assert_eq!(split(&["--seeds", "a:1"]), expect("node", "--seeds a:1"));
+        assert_eq!(
+            split(&["node", "--seeds", "a:1"]),
+            expect("node", "--seeds a:1")
+        );
+        assert_eq!(split(&["status"]), expect("status", ""));
+        for name in ["--version", "-V", "--help", "-h"] {
+            assert_eq!(split(&[name]), expect(name, ""));
         }
     }
 }
@@ -1575,6 +1649,7 @@ mod api_tests {
 
     fn devnet_config(dir: &Path, extra: &[(&str, &str)]) -> config::NodeConfig {
         let mut pairs: Vec<(String, String)> = vec![
+            ("NETWORK".into(), "devnet".into()),
             (
                 "CHAIN_DATA".into(),
                 dir.join("chain.json").display().to_string(),
@@ -1906,9 +1981,21 @@ mod api_tests {
     }
 
     #[test]
+    fn a_taken_port_is_named_with_the_option_that_changes_it() {
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = taken.local_addr().unwrap();
+        let error = TcpListener::bind(address).unwrap_err();
+        let message = cannot_listen(address, "--p2p-bind", &error);
+        let start = format!("port {} is already in use", address.port());
+        assert!(message.starts_with(&start), "{message}");
+        assert!(message.contains("--p2p-bind HOST:PORT"), "{message}");
+    }
+
+    #[test]
     fn testnet_without_token_refuses_operator_routes() {
-        let env = |name: &str| (name == "NETWORK").then(|| "testnet".to_owned());
+        let env = |name: &str| (name == "CHAIN_DATA").then(|| "chain.json".to_owned());
         let cfg = config::resolve(None, &env, &[]).unwrap();
+        assert_eq!(cfg.network, config::Network::Testnet);
         assert_eq!(peers_status(&cfg, ""), 403);
     }
 

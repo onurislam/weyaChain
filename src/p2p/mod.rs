@@ -289,7 +289,7 @@ fn subnet_of(ip: IpAddr) -> Vec<u8> {
     }
 }
 
-fn valid_addr_text(addr: &str) -> bool {
+pub(crate) fn valid_addr_text(addr: &str) -> bool {
     let Some((host, port)) = addr.rsplit_once(':') else {
         return false;
     };
@@ -1833,9 +1833,7 @@ mod tests {
         base.params.max_reorg_depth = 100;
         let mut long = base.clone();
         extend_past(&mut long, 1_000, 1);
-        let a = node(base, &[], |cfg| {
-            cfg.timing.settle = Duration::from_secs(10)
-        });
+        let a = node(base, &[], |cfg| cfg.timing.settle = Duration::from_secs(10));
         let asked = Arc::new(Mutex::new(Vec::new()));
         for number in 0..3 {
             let asked = Arc::clone(&asked);

@@ -30,8 +30,6 @@ services:
     command: ["node"]
     environment:
       NETWORK: ${NETWORK:-testnet}
-      # the genesis of a public network is built in; the image presets the devnet file
-      GENESIS_CONFIG: ""
       CHAIN_DATA: /data/chain.json
       RPC_BIND: 0.0.0.0:8081
       ALLOW_REMOTE_API: "1"
@@ -45,7 +43,8 @@ services:
       PRUNING: archive
       PLACES_DB: /places/city.mmdb
     ports:
-      - "${P2P_PORT:-9090}:9090"
+      # the port that every node of the testnet uses
+      - "${P2P_PORT:-19090}:9090"
     volumes:
       - chain-data:/data
       - places:/places:ro
