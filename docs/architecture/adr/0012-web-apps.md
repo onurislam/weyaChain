@@ -15,7 +15,7 @@ Explorer, wallet and miner were three pages of one site, served by the container
 4. Signing and hash search are the node's Rust code compiled to two WebAssembly modules. The Miner's module contains no signing code.
 5. A content security policy allows scripts only from the app itself and connections only to the API.
 6. The Explorer checks what it can: proof of work, the links between blocks, and that a block holds exactly the listed transactions. It says so only when the check passed.
-7. Miner and Nodes draw the network on a globe. Places come from a database file on the server. The API gives a city for a node and a country for a web miner, never an IP address, port or peer ID. A new block lights up at the node we first heard it from, which need not be where it was mined.
+7. Miner and Nodes draw the network on a globe. Places come from a database file on the server. The API gives a city for a node that announces an address and only a country for any other node and for a web miner, never an IP address, port or peer ID. A new block lights up at the node we first heard it from, which need not be where it was mined.
 8. The node answers address histories from its own index in `archive` mode. There is no separate indexer.
 
 ## Alternatives

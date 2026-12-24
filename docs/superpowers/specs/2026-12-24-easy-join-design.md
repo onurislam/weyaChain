@@ -1,6 +1,6 @@
 # Package D, part 1: anyone can open a node
 
-Status: proposed. Date: 2026-12-24.
+Status: accepted. Date: 2026-12-24.
 
 ## Why
 
