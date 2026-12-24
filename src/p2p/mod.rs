@@ -1828,10 +1828,14 @@ mod tests {
 
     #[test]
     fn blocks_come_from_several_peers_and_none_is_requested_twice() {
-        let base = base_chain("net-many", &Keypair::from_seed([7; 32]));
+        let mut base = base_chain("net-many", &Keypair::from_seed([7; 32]));
+        // The node could not undo so long a chain, so it waits until all three are connected.
+        base.params.max_reorg_depth = 100;
         let mut long = base.clone();
         extend_past(&mut long, 1_000, 1);
-        let a = node(base, &[], |_| {});
+        let a = node(base, &[], |cfg| {
+            cfg.timing.settle = Duration::from_secs(10)
+        });
         let asked = Arc::new(Mutex::new(Vec::new()));
         for number in 0..3 {
             let asked = Arc::clone(&asked);
