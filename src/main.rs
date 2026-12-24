@@ -1219,6 +1219,12 @@ Options of the node:\n\
   --verify normal|replay  how to check the stored chain at the start\n\
   --miner-address HEX, --config FILE\n\
 \n\
+Options of the faucet:\n\
+  --listen IP:PORT, --rpc HOST:PORT, --data FOLDER\n\
+  --amount UNITS          coins of one payout\n\
+  --per-network N         payouts to one network within 24 hours\n\
+  --per-day N             payouts to everybody within 24 hours\n\
+\n\
 Settings may also come from environment variables or a JSON config file; see docs/DEVNET.md."
     );
 }

@@ -169,7 +169,7 @@ function openWallet() {
     history.refresh(answer);
     drawHistory(answer, history);
     drawBalance();
-    faucet.offers(answer).then((offered) => { if (isCurrent() && account === answer) $('#faucet').hidden = !offered; });
+    faucet.offers(answer).then((offered) => { if (!isCurrent() || account !== answer) return; $('#faucet').hidden = !offered; if (!offered) $('#faucet-error').textContent = ''; });
     await drawProof(proof, address);
   };
   refresh = atMostEvery(1000, () => load().catch(() => {}));

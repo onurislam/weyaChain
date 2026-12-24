@@ -145,11 +145,11 @@ struct Funds {
     next_nonce: u64,
 }
 
-/// The newest block as seen by [`Mining`].
+/// The newest block.
 struct Tip {
     /// The faucet found it.
     own: bool,
-    age: u64,
+    time: u64,
 }
 
 /// Decides when the faucet mines.
@@ -161,13 +161,13 @@ struct Mining {
 
 impl Mining {
     /// The reason to mine now, if there is one.
-    fn wanted(&mut self, tip: &Tip, stock: u64, patience: u64) -> Option<&'static str> {
-        if !tip.own {
+    fn wanted(&mut self, own: bool, age: u64, stock: u64, patience: u64) -> Option<&'static str> {
+        if !own {
             self.alone = false;
         }
         // It then goes on over its own blocks. Adding one only now and then would pull the
         // difficulty down, and the next miner would find dozens of blocks within seconds.
-        self.alone |= tip.age >= patience;
+        self.alone |= age >= patience;
         if stock < self.full_stock {
             Some("filling up")
         } else {
@@ -180,7 +180,8 @@ fn refused(status: u16, reason: &str) -> Answer {
     (status, json!({ "error": reason }))
 }
 
-fn unreachable() -> Answer {
+fn no_node(error: Box<dyn std::error::Error>) -> Answer {
+    eprintln!("faucet: {error}");
     refused(503, "The faucet cannot reach the network right now.")
 }
 
@@ -262,19 +263,30 @@ impl Faucet {
         })
     }
 
-    /// The network and the account, if they allow a payout.
-    fn ready(&self) -> Result<(Network, Funds), Answer> {
-        let seen = self
-            .network()
-            .and_then(|network| Ok((network, self.funds()?)));
-        let (network, funds) = seen.map_err(|error| {
-            eprintln!("faucet: {error}");
-            unreachable()
-        })?;
+    fn tip(&self, network: &Network) -> R<Tip> {
+        let page = self.get(&format!("/block?height={}&offset=0", network.height))?;
+        let first = &page["transactions"][0];
+        Ok(Tip {
+            own: first["type"] == "coinbase" && first["to"] == self.address.as_str(),
+            time: page["header"]["timestamp"]
+                .as_u64()
+                .ok_or("/block has no timestamp")?,
+        })
+    }
+
+    /// The network, if the node has the whole chain.
+    fn synced(&self) -> Result<Network, Answer> {
+        let network = self.network().map_err(no_node)?;
         if network.syncing {
             let reason = "The faucet's node is still downloading the chain. Try again later.";
             return Err(refused(503, reason));
         }
+        Ok(network)
+    }
+
+    /// The account, if it allows a payout.
+    fn solvent(&self, network: &Network) -> Result<Funds, Answer> {
+        let funds = self.funds().map_err(no_node)?;
         if funds.waiting >= MAX_WAITING {
             let reason = "Many payouts wait for the next block. Try again in a minute.";
             return Err(refused(503, reason));
@@ -284,7 +296,7 @@ impl Faucet {
             let reason = "The faucet is filling up. Try again later.";
             return Err(refused(503, reason));
         }
-        Ok((network, funds))
+        Ok(funds)
     }
 
     /// `GET /faucet`
@@ -295,7 +307,11 @@ impl Faucet {
         };
         let reason = match exhausted {
             Some(_) => Some(json!("The faucet has given away all coins of today.")),
-            None => self.ready().err().map(|(_, body)| body["error"].clone()),
+            None => self
+                .synced()
+                .and_then(|network| self.solvent(&network))
+                .err()
+                .map(|(_, body)| body["error"].clone()),
         };
         let mut answer = json!({"amount": self.config.amount, "ready": reason.is_none()});
         if let Some(reason) = reason {
@@ -326,17 +342,17 @@ impl Faucet {
         client: IpAddr,
     ) -> Result<Answer, Answer> {
         let address = hex::encode(to);
-        let no_node = |error: Box<dyn std::error::Error>| {
-            eprintln!("faucet: {error}");
-            unreachable()
-        };
         let broken = |error: Box<dyn std::error::Error>| {
             eprintln!("faucet: cannot write the payouts: {error}");
             refused(500, "The faucet has a problem of its own. Try again later.")
         };
         let now = current_timestamp().map_err(|error| broken(error.into()))?;
-        // A payout that never arrived, or was on a chain that is gone, does not count.
-        if let Some(hash) = ledger.previous(&address, now).map(|p| p.hash.clone()) {
+        let network = self.synced()?;
+        // A payout that never arrived, or was on a chain that is gone, does not count. A node
+        // whose newest block is older than the payout may just not have its block yet.
+        if let Some(Payout { hash, time, .. }) = ledger.previous(&address, now).cloned()
+            && self.tip(&network).map_err(no_node)?.time > time
+        {
             let target = format!("/transaction?hash={hash}");
             match self.ask("GET", &target, None).map_err(no_node)? {
                 (200, _) => {}
@@ -352,7 +368,7 @@ impl Faucet {
             let body = json!({"error": refusal.reason, "retry_after": refusal.retry_after});
             (409, body)
         })?;
-        let (network, funds) = self.ready()?;
+        let funds = self.solvent(&network)?;
         let theirs = self
             .get(&format!("/balance?address={address}"))
             .map_err(no_node)?;
@@ -379,7 +395,8 @@ impl Faucet {
         };
         ledger.record(payout, client).map_err(broken)?;
         match self.ask("POST", "/transactions", Some(&body)) {
-            Ok((202, _)) => {}
+            // 409: an earlier attempt with the same transfer did arrive.
+            Ok((202 | 409, _)) => {}
             Ok((status, value)) => {
                 eprintln!("faucet: the node refused a payout with {status}: {value}");
                 ledger.forget(&hash).map_err(broken)?;
@@ -402,15 +419,10 @@ impl Faucet {
             return Ok(None);
         }
         let funds = self.funds()?;
-        let page = self.get(&format!("/block?height={}&offset=0", network.height))?;
-        let first = &page["transactions"][0];
-        let found = page["header"]["timestamp"].as_u64().unwrap_or(0);
-        let tip = Tip {
-            own: first["type"] == "coinbase" && first["to"] == self.address.as_str(),
-            age: current_timestamp()?.saturating_sub(found),
-        };
+        let tip = self.tip(&network)?;
+        let age = current_timestamp()?.saturating_sub(tip.time);
         let stock = funds.balance.saturating_add(funds.immature);
-        let wanted = mining.wanted(&tip, stock, PATIENCE * network.block_time);
+        let wanted = mining.wanted(tip.own, age, stock, PATIENCE * network.block_time);
         if wanted.is_some() {
             let config = miner::MinerConfig {
                 rpc: self.config.rpc.clone(),

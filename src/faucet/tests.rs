@@ -310,6 +310,80 @@ fn a_refused_payout_does_not_count() {
     assert_eq!(fs::read_to_string(file).unwrap(), "");
 }
 
+/// A stocked faucet that paid someone(1). While the switch is on, its node knows no
+/// transaction, and `tweak` changes what it says besides.
+fn forgetful(name: &str, tweak: fn(&str, &mut Value)) -> (Faucet, Arc<AtomicBool>) {
+    let (rpc, _) = node(name);
+    let on = Arc::new(AtomicBool::new(false));
+    let switch = Arc::clone(&on);
+    let rpc = front(
+        rpc,
+        Box::new(move |_, target, mut answer| {
+            if switch.load(Ordering::Relaxed) {
+                if target.starts_with("/transaction?") {
+                    answer.status = 404;
+                }
+                let mut body: Value = serde_json::from_slice(&answer.body).unwrap();
+                tweak(target, &mut body);
+                answer.body = body.to_string().into_bytes();
+            }
+            Some(answer)
+        }),
+    );
+    let faucet = faucet(name, rpc);
+    mine(&faucet, 4, &faucet.address);
+    assert_eq!(ask(&faucet, &someone(1), 1).0, 200);
+    mine(&faucet, 1, &someone(9));
+    on.store(true, Ordering::Relaxed);
+    (faucet, on)
+}
+
+#[test]
+fn a_node_without_the_newest_blocks_does_not_make_payouts_undone() {
+    let payouts = |faucet: &Faucet| {
+        let file = faucet.config.data.join("payouts.jsonl");
+        fs::read_to_string(file).unwrap().lines().count()
+    };
+    // It says that it is downloading the chain.
+    let (faucet, on) = forgetful("again-syncing", |target, body| {
+        if target == "/status" {
+            body["sync"] = json!({"height": 1, "target": 9});
+        }
+    });
+    assert_eq!(ask(&faucet, &someone(1), 1).0, 503);
+    assert_eq!(payouts(&faucet), 1);
+    on.store(false, Ordering::Relaxed);
+    assert_eq!(ask(&faucet, &someone(1), 1).0, 409);
+
+    // It does not know yet that it is behind, but its newest block is older than the payout.
+    let (faucet, _) = forgetful("again-old", |target, body| {
+        if target.starts_with("/block?") {
+            body["header"]["timestamp"] = json!(current_timestamp().unwrap() - 600);
+        }
+    });
+    assert_eq!(ask(&faucet, &someone(1), 1).0, 409);
+    assert_eq!(payouts(&faucet), 1);
+}
+
+#[test]
+fn a_transfer_that_the_node_has_already_counts_as_paid() {
+    let (rpc, state) = node("duplicate");
+    let rpc = front(
+        rpc,
+        Box::new(move |_, target, mut answer| {
+            if target == "/transactions" {
+                answer.status = 409;
+            }
+            Some(answer)
+        }),
+    );
+    let faucet = faucet("duplicate", rpc);
+    mine(&faucet, 4, &faucet.address);
+    assert_eq!(ask(&faucet, &someone(1), 1).0, 200);
+    assert_eq!(ask(&faucet, &someone(1), 1).0, 409);
+    assert_eq!(state.lock().unwrap().pool.len(), 1);
+}
+
 /// A node that says `status` about itself.
 fn claiming(name: &str, field: &'static str, value: Value) -> Faucet {
     let (rpc, _) = node(name);
@@ -405,7 +479,7 @@ fn it_takes_over_when_the_others_stop_and_leaves_when_they_return() {
         full_stock: 100,
         alone: false,
     };
-    let mut wanted = |own, age, stock| mining.wanted(&Tip { own, age }, stock, 120).is_some();
+    let mut wanted = |own, age, stock| mining.wanted(own, age, stock, 120).is_some();
     assert!(wanted(false, 5, 99), "the stock is low");
     assert!(!wanted(true, 5, 100));
     assert!(!wanted(false, 119, 100));

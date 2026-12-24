@@ -90,6 +90,10 @@ The faucet mines its own coins. On a new network the first payout takes up to an
 
 The volume `faucet-data` holds the key, which owns the coins in stock, and the payouts of the last day. If it is deleted, the coins are lost and the faucet starts over with a new key. Visitors' IP addresses are kept in memory only, so a restart forgets who came from which network.
 
+The faucet needs a node with `PRUNING=archive`, as in this file, or `full`. A pruned node forgets old transfers, and an address could then get coins again before the 24 hours are over.
+
+**If the server loses the other nodes for long.** The faucet cannot tell a network without miners from a lost connection and goes on mining. After more than 100 blocks of its own, about an hour, its node no longer accepts the chain of the others and logs that switching to it would discard too many blocks. The apps then show the wrong chain. Stop the services, delete the volume `chain-data` and deploy again; the node downloads the chain of the others. Any miner on a cut-off node has the same effect. If `/v1/network` lists no nodes although there should be some, stop the faucet until the connection is back.
+
 There is no faucet on the mainnet: the service refuses to run there. Remove it, and `FAUCET` from the gateway, if you set `NETWORK=mainnet`. Without `FAUCET` the wallet offers no coins.
 
 ## Containers

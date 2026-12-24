@@ -114,10 +114,10 @@ Requests are handled one after another:
 1. Check the limits, the node and the stock. The spendable stock is the balance minus what waiting payouts reserve.
 2. Sign a transfer with the next nonce and the minimum fee.
 3. Write the record to the disk, then send the transfer to the node.
-4. If the node refuses it, remove the record and answer 503.
+4. If the node refuses it, remove the record and answer 503. A transfer that it has already counts as taken.
 5. If the node does not answer, keep the record and return the hash. The transfer may have arrived.
 
-A record counts only as long as the node knows its transaction, pending or confirmed. If someone asks again and the first transfer has vanished, the record is dropped and a new payout is made. Paying twice by mistake is impossible while the first is still valid, because the next transfer takes the same nonce.
+A record counts only as long as the node knows its transaction, pending or confirmed. If someone asks again and the first transfer has vanished, the record is dropped and a new payout is made. The node is believed only when it is not downloading the chain and its newest block is younger than the payout. Otherwise it may just not have the block yet, and the address would be paid twice. Paying twice by mistake is impossible while the first is still valid, because the next transfer takes the same nonce.
 
 Step 1 asks the node with `/address` and `/transaction`. The second one finds confirmed transfers only on a node that keeps its history, as the Coolify and the devnet node do.
 

@@ -12,14 +12,16 @@ export function createFaucet(api, clock = Date.now) {
   let known = null;
   let asked = -Infinity;
   let missing = false;
+  let answer = null;
   return {
     /** Whether to offer coins to this account. A network without a faucet is asked only once. */
     async offers(account) {
       if (missing || (known && hasEnough(known, account))) return false;
       if (clock() - asked >= ASK_AGAIN) {
         asked = clock();
-        try { known = await api.get('faucet'); } catch (error) { known = null; missing = error.status === 404; }
+        answer = api.get('faucet').then((faucet) => { known = faucet; }, (error) => { known = null; missing = error.status === 404; });
       }
+      await answer;
       return known !== null && known.ready && !hasEnough(known, account);
     },
   };

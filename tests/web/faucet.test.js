@@ -59,6 +59,13 @@ test('a faucet that cannot pay or answer is asked again after a minute', async (
   assert.equal(api.calls, 3, 'a wallet with coins needs no faucet');
 });
 
+test('a second look while the first is on its way gets the same answer', async () => {
+  const api = fake(full);
+  const faucet = createFaucet(api);
+  assert.deepEqual(await Promise.all([faucet.offers(account(0)), faucet.offers(account(0))]), [true, true]);
+  assert.equal(api.calls, 1);
+});
+
 test('a refusal says how long to wait', () => {
   const text = (retry_after) => refusalText(Object.assign(new Error('Not now.'), { body: { retry_after } }));
   assert.equal(text(1), 'Not now. Try again in 1 minute.');
