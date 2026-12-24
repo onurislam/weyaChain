@@ -1,6 +1,6 @@
 # Package D, part 2: a faucet in the wallet
 
-Status: proposed. Date: 2026-12-24.
+Status: accepted. Date: 2026-12-24.
 
 ## Why
 
