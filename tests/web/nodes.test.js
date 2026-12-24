@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { countries, minersText, placeName, rows, summary } from '../../apps/nodes/view.js';
+import { countries, minersText, placeIn, placeName, rows, summary } from '../../apps/nodes/view.js';
+import { clusters } from '../../apps/shared/globe-math.js';
 
 const place = (city, country, code) => ({ city, country, code, lat: 1, lon: 2 });
 const view = {
@@ -31,6 +32,18 @@ test('totals and countries count this node too', () => {
   assert.equal(summary(list), '3 nodes in 2 countries, 2 behind');
   assert.equal(summary(rows({ self: view.self, nodes: [] })), '1 node in 1 country, up to date');
   assert.deepEqual(countries(list).map((item) => [item.code, item.count]), [['DE', 1], ['TR', 1], ['', 1]]);
+});
+
+test('a node at home has a country but no point on the globe', () => {
+  const home = { ...view.nodes[0], place: { city: null, country: 'Türkiye', code: 'TR', lat: null, lon: null } };
+  const nodes = [home, view.nodes[0]];
+  const list = rows({ self: view.self, nodes });
+  assert.equal(list[1].name, 'Türkiye');
+  assert.deepEqual(countries(list).map((item) => [item.code, item.count]), [['DE', 1], ['TR', 2]]);
+  assert.equal(clusters([home]).length, 0);
+  // choosing the country turns the globe to the node that has a place
+  assert.deepEqual(placeIn(list, 'TR'), view.nodes[0].place);
+  assert.equal(placeIn(rows({ self: view.self, nodes: [home] }), 'TR'), null);
 });
 
 test('missing names do not leave gaps', () => {

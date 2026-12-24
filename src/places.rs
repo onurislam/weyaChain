@@ -22,6 +22,18 @@ pub struct Place {
     pub lon: Option<f64>,
 }
 
+impl Place {
+    /// The same without the city, for a computer that may stand in somebody's home.
+    pub fn country_only(self) -> Place {
+        Place {
+            city: None,
+            lat: None,
+            lon: None,
+            ..self
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Record {
     city: Option<Named>,

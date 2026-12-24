@@ -1927,7 +1927,7 @@
             ]
           }
         },
-        "description": "Approximate, from DB-IP Lite. The position is that of the city"
+        "description": "Approximate, from DB-IP Lite. The position is that of the city. City and position are null for a node that announces no address, because it may be a computer at home"
       },
       "Sync": {
         "description": "The progress of a running download of blocks; null if there is none",

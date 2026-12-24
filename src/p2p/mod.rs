@@ -124,6 +124,8 @@ pub struct Health {
 
 #[derive(Default)]
 struct PeerInfo {
+    /// Whether it announces an address, as servers do.
+    public: bool,
     version: String,
     height: u64,
     tip: String,
@@ -470,7 +472,7 @@ impl Net {
         let nodes: Vec<_> = peers
             .iter()
             .map(|peer| {
-                let place = self.places.lookup(peer.addr.ip());
+                let place = self.place_of(peer);
                 let info = peer.info.lock().unwrap();
                 serde_json::json!({
                     "place": place,
@@ -492,6 +494,13 @@ impl Net {
             "nodes": nodes,
             "last_block": last_block,
         })
+    }
+
+    /// Where a peer is, as anybody may know it.
+    fn place_of(&self, peer: &Peer) -> Option<Place> {
+        let place = self.places.lookup(peer.addr.ip())?;
+        let public = peer.info.lock().unwrap().public;
+        Some(if public { place } else { place.country_only() })
     }
 
     /// The place of the address this node advertises.
@@ -785,6 +794,7 @@ impl Net {
             relay,
             requests,
             info: Mutex::new(PeerInfo {
+                public: their_hello.listen_addr.is_some(),
                 version: plain_version(their_hello.version.as_deref()),
                 height: their_hello.height,
                 tip: their_hello.tip_hash.clone(),
@@ -1285,7 +1295,7 @@ impl Session {
             crate::drop_used(&mut guard).ok();
             drop(guard);
             self.update_peer_tip(&block);
-            let place = self.net.places.lookup(self.peer.addr.ip());
+            let place = self.net.place_of(&self.peer);
             *self.net.newest.lock().unwrap() = Some((hash, place));
             // The sender would otherwise not learn that this node has the block too.
             let height = block.header.index;
@@ -2387,11 +2397,13 @@ mod tests {
         });
         let view = a.net.public_view(&hash, 1);
         assert_eq!(view["self"]["place"]["city"], "Reykjavik");
-        assert_eq!(view["nodes"][0]["place"]["code"], "IS");
+        // it announces no address: a computer at home
+        let country = serde_json::json!({"city": null, "country": "Iceland", "code": "IS", "lat": null, "lon": null});
+        assert_eq!(view["nodes"][0]["place"], country);
         assert_eq!(view["nodes"][0]["height"], 1);
         assert_eq!(view["nodes"][0]["inbound"], true);
         assert_eq!(view["nodes"][0]["version"], VERSION);
-        assert_eq!(view["last_block"]["place"]["city"], "Reykjavik");
+        assert_eq!(view["last_block"]["place"], country);
         assert_eq!(
             a.net.public_view(&[1; 32], 2)["last_block"],
             serde_json::Value::Null
@@ -2410,6 +2422,33 @@ mod tests {
             b.net.public_view(&hash, 1)["nodes"][0]["place"],
             serde_json::Value::Null
         );
+        a.net.stop();
+        b.net.stop();
+    }
+
+    #[test]
+    fn a_node_that_announces_an_address_is_shown_with_its_city() {
+        let chain = base_chain("net-city", &Keypair::from_seed([7; 32]));
+        let with_places = |cfg: &mut NetConfig| {
+            cfg.places = Some(crate::places::tests::test_file());
+        };
+        let a = node(chain.clone(), &[], with_places);
+        let b = node(chain.clone(), &[&a], |cfg| {
+            cfg.advertise = Some("127.0.0.1:9999".into());
+        });
+        wait_for("the connection", || a.net.peer_count() == 1);
+        let mut longer = chain.clone();
+        extend(&mut longer, 1, 1);
+        let block = longer.tip().unwrap();
+        let hash = block.header.hash();
+        b.state.lock().unwrap().chain = longer;
+        b.net.broadcast(&Message::NewBlock { block }, &[]);
+        wait_for("the block", || a.height() == 1);
+        let view = a.net.public_view(&hash, 1);
+        assert_eq!(view["nodes"][0]["place"]["city"], "Reykjavik");
+        assert_eq!(view["last_block"]["place"]["city"], "Reykjavik");
+        // itself, without an address
+        assert_eq!(view["self"]["place"], serde_json::Value::Null);
         a.net.stop();
         b.net.stop();
     }
