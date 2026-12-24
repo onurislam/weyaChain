@@ -9,6 +9,7 @@ mod api;
 mod config;
 mod dbcmd;
 mod events;
+mod faucet;
 mod gateway;
 mod http;
 mod httpc;
@@ -80,6 +81,7 @@ fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         "db" => dbcmd::run(&rest)?,
         "gateway" => gateway::run(&rest)?,
         "miner" => miner::run(&rest)?,
+        "faucet" => faucet::run(&rest)?,
         "healthcheck" => command_healthcheck(&rest)?,
         other => {
             return Err(format!("unknown command '{other}'; run 'weyachain-node help'").into());
@@ -1197,6 +1199,7 @@ Commands:\n\
   node | serve   run the node (the default)\n\
   gateway        public API gateway in front of a node\n\
   miner          standalone miner that talks to a node over RPC\n\
+  faucet         gives test coins to newcomers, behind the gateway\n\
   init           create the chain from the network genesis\n\
   status         print chain status (works while a node runs)\n\
   validate       replay the whole chain and compare with the stored state\n\

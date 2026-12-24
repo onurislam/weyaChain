@@ -12,6 +12,7 @@ type R<T> = Result<T, Box<dyn std::error::Error>>;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// How many nonce attempts between checks whether the node moved on to a newer tip.
 const STALE_CHECK_EVERY: u64 = 1 << 20;
+const GIVE_UP_CHECK_EVERY: u64 = 1 << 12;
 
 #[derive(Clone, Debug)]
 pub struct MinerConfig {
@@ -82,12 +83,12 @@ fn get_json(rpc: &str, target: &str) -> R<serde_json::Value> {
 pub enum Round {
     /// The node accepted the block (at this height).
     Accepted(u64),
-    /// The tip moved while searching, or the node rejected the block as stale.
+    /// The tip moved while searching, the caller gave up, or the node rejected the block as stale.
     Stale,
 }
 
-/// Fetches one template, mines it and submits it.
-pub fn mine_round(config: &MinerConfig) -> R<Round> {
+/// Fetches one template, mines it and submits it. `give_up` ends the search early.
+pub fn mine_round(config: &MinerConfig, give_up: &dyn Fn() -> bool) -> R<Round> {
     let job: Job = serde_json::from_value(get_json(
         &config.rpc,
         &format!("/mining-job?address={}", config.address),
@@ -95,16 +96,19 @@ pub fn mine_round(config: &MinerConfig) -> R<Round> {
     let parent = hex::encode(job.header.prev_hash);
     let mut header = job.header;
     let mut attempts = 0u64;
-    let mut moved = false;
+    let mut stopped = false;
     let mined = mine_block_with(&mut header, job.transactions, || {
+        if attempts.is_multiple_of(GIVE_UP_CHECK_EVERY) && give_up() {
+            stopped = true;
+        }
         attempts += 1;
         if attempts.is_multiple_of(STALE_CHECK_EVERY)
             && let Ok(status) = get_json(&config.rpc, "/status")
             && status["tip_hash"].as_str() != Some(parent.as_str())
         {
-            moved = true;
+            stopped = true;
         }
-        moved
+        stopped
     });
     let block = match mined {
         Ok(block) => block,
@@ -134,7 +138,7 @@ pub fn mine_round(config: &MinerConfig) -> R<Round> {
 pub fn run_loop(config: &MinerConfig, mut on_block: impl FnMut(u64)) -> R<u64> {
     let mut accepted = 0u64;
     while config.count.is_none_or(|count| accepted < count) {
-        match mine_round(config) {
+        match mine_round(config, &|| false) {
             Ok(Round::Accepted(height)) => {
                 accepted += 1;
                 on_block(height);
@@ -248,7 +252,7 @@ mod tests {
         let job: serde_json::Value =
             get_json(&addr, &format!("/mining-job?address={}", "ab".repeat(32))).unwrap();
         for height in 1..=2 {
-            let round = mine_round(&config(addr.clone(), None)).unwrap();
+            let round = mine_round(&config(addr.clone(), None), &|| false).unwrap();
             assert_eq!(round, Round::Accepted(height));
         }
         let mut header: BlockHeader = serde_json::from_value(job["header"].clone()).unwrap();
@@ -268,6 +272,16 @@ mod tests {
             "a block from an outdated template must lose fork choice"
         );
         assert_eq!(state.lock().unwrap().chain.height().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_search_ends_when_the_caller_gives_up() {
+        // The first attempt would already find a block.
+        let (addr, state) = node(0);
+        let config = config(addr, None);
+        assert_eq!(mine_round(&config, &|| true).unwrap(), Round::Stale);
+        assert_eq!(state.lock().unwrap().chain.height().unwrap(), 0);
+        assert_eq!(mine_round(&config, &|| false).unwrap(), Round::Accepted(1));
     }
 
     #[test]
@@ -295,6 +309,6 @@ mod tests {
         let dead = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = dead.local_addr().unwrap().to_string();
         drop(dead);
-        assert!(mine_round(&config(addr, Some(1))).is_err());
+        assert!(mine_round(&config(addr, Some(1)), &|| false).is_err());
     }
 }

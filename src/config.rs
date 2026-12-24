@@ -189,7 +189,7 @@ pub fn read_file_config(path: &Path) -> R<FileConfig> {
         .map_err(|e| format!("invalid config file {}: {e}", path.display()).into())
 }
 
-fn cli_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+pub fn cli_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.windows(2)
         .find(|pair| pair[0] == format!("--{name}"))
         .map(|pair| pair[1].as_str())
@@ -225,11 +225,16 @@ const OPTIONS: [&str; 11] = [
 
 /// Refuses what `resolve` would ignore: with a mistyped option a node would start and find nobody.
 pub fn check_options(args: &[String]) -> R<()> {
+    check_known(args, &OPTIONS)
+}
+
+/// Refuses arguments that are not one of `options` with a value.
+pub fn check_known(args: &[String], options: &[&str]) -> R<()> {
     const HELP: &str = "'weyachain-node help' lists the options";
     for pair in args.chunks(2) {
         let known = pair[0]
             .strip_prefix("--")
-            .is_some_and(|name| OPTIONS.contains(&name));
+            .is_some_and(|name| options.contains(&name));
         if !known {
             return Err(format!("unknown option '{}'; {HELP}", pair[0]).into());
         }
@@ -277,6 +282,12 @@ fn check_address(setting: &str, address: &str) -> R<()> {
         return Ok(());
     }
     Err(format!("{setting}: '{address}' is not an address of the form HOST:PORT").into())
+}
+
+/// The folder of the network's data in the user's own folder.
+pub fn network_folder(env: &dyn Fn(&str) -> Option<String>) -> R<PathBuf> {
+    let network = network_from(env("NETWORK"))?;
+    Ok(user_folder(std::env::consts::OS, env)?.join(network.name()))
 }
 
 /// Where the API of a node on this computer is, for the programs that use it.

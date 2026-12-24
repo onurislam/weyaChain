@@ -33,11 +33,23 @@ pub fn request(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> io::Result<Response> {
+    request_with(addr, method, target, body, "", timeout)
+}
+
+/// Like [`request`]. `extra_headers` are whole lines, each ending in CRLF.
+pub fn request_with(
+    addr: &str,
+    method: &str,
+    target: &str,
+    body: Option<&[u8]>,
+    extra_headers: &str,
+    timeout: Duration,
+) -> io::Result<Response> {
     let mut stream = connect(addr, timeout)?;
     let payload = body.unwrap_or_default();
     // One write for head and body: a server that answers early then never sees a half request.
     let mut message = format!(
-        "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}\r\n",
         payload.len()
     )
     .into_bytes();

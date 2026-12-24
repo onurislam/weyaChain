@@ -3,6 +3,7 @@
 /pkg
 /dist
 node_modules/
+.claude
 
 # local node data (chain databases, node keys, peer books, pending pools)
 /data/
